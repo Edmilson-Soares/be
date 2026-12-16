@@ -132,7 +132,7 @@ fn zone_text(out: &mut Buffer, offset: i64, colon: bool) {
     number(out, offset.abs() % 60, 2);
 }
 
-fn format(out: &mut Buffer, ms: i64, offset: i64, f: &[u8]) {
+pub(crate) fn format(out: &mut Buffer, ms: i64, offset: i64, f: &[u8]) {
     let p = parts_of(ms, offset);
     let mut i = 0;
     while i < f.len() {

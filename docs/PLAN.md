@@ -46,7 +46,7 @@ Without the `import`, the name does not exist. Names use `be:` (like `fogu:`), n
 | `be:io` | files, directories, paths (fs, path), processes, environment |
 | `be:net` | TCP and UDP (client and server), integrated into the scheduler |
 | `be:stream` | read and write streams with backpressure, common to files, sockets, HTTP and gRPC |
-| `be:http` | server and client, HTTP/1.1 and HTTP/2, with TLS |
+| `be:http` | server and client: HTTP/1.1 **done**; TLS and HTTP/2 after `be:tls` |
 | `be:protobuff` | Protocol Buffers (proto3): encoding, decoding and BÊ code generation from `.proto` |
 | `be:grpc` | server and client: unary and streaming in both directions, deadlines, cancellation, statuses |
 | `be:cli` | the same style and API as `fogu:cli`: prompts (`input`, `password`, `confirm`, `select`, `multiSelect`), colors and styles, terminal, spinners and bars, tables, arguments (needs lists, structs and errors, M3; and modules, M5) |
