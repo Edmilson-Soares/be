@@ -26,16 +26,36 @@ pub fn on_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 
 /// Compiles the program to verified BÊ IR; also returns the number of functions.
 pub fn compile(src: &str, file: &str) -> Result<(ir::Module, usize), String> {
-    on_large_stack(|| pipeline(src, file))
+    compile_file(src, file, false)
 }
 
-fn pipeline(src: &str, file: &str) -> Result<(ir::Module, usize), String> {
+/// The same; a `library` has no `main`.
+pub fn compile_file(src: &str, file: &str, library: bool) -> Result<(ir::Module, usize), String> {
+    on_large_stack(|| pipeline(src, file, library))
+}
+
+fn pipeline(src: &str, file: &str, library: bool) -> Result<(ir::Module, usize), String> {
     let mut sources = modules::Sources::default();
-    let program = modules::load(src, file, &mut sources).map_err(|d| sources.render(&d))?;
-    let show = |d| sources.render(&d);
-    let mut typed = check::check(&program).map_err(show)?;
-    own::check(&mut typed).map_err(show)?;
+    let (typed, functions) = analyse(src, file, library, &mut sources).map_err(|d| sources.render(&d))?;
     let module = lower::lower(&typed);
     crate::driver::check_ir(&module, "lowering")?;
-    Ok((module, program.functions.len()))
+    Ok((module, functions))
+}
+
+/// The first error of the program, for editors.
+pub fn diagnose(src: &str, file: &str, library: bool) -> Option<modules::Report> {
+    on_large_stack(|| {
+        let mut sources = modules::Sources::default();
+        analyse(src, file, library, &mut sources).err().map(|d| sources.report(&d))
+    })
+}
+
+/// Everything that can refuse a program; also returns the number of functions.
+fn analyse(src: &str, file: &str, library: bool, sources: &mut modules::Sources) -> Result<(check::TProgram, usize), crate::diag::Diagnostic> {
+    let dir = std::path::Path::new(file).parent().unwrap_or(std::path::Path::new(""));
+    let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+    let program = modules::load(src, file, library, &|name| crate::driver::packages::locate(dir, name), sources)?;
+    let mut typed = check::check(&program)?;
+    own::check(&mut typed)?;
+    Ok((typed, program.functions.len()))
 }

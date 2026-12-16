@@ -12,7 +12,7 @@ fn accepts(src: &str) {
 /// The message, and the text it points at.
 fn error(src: &str) -> (String, String) {
     let mut sources = modules::Sources::default();
-    let checked = modules::load(src, "t.bex", &mut sources).and_then(|p| check::check(&p));
+    let checked = modules::load(src, "t.bex", false, &|name| Err(format!("no package {name}")), &mut sources).and_then(|p| check::check(&p));
     let Err(d) = checked else { panic!("should be rejected: {src}") };
     (d.message, src[d.span.start..d.span.end].to_string())
 }
@@ -40,7 +40,7 @@ fn main_accepts(cases: &[&str]) {
 /// The types of the variables of `main`, in order.
 fn types(src: &str) -> String {
     let mut sources = modules::Sources::default();
-    let p = modules::load(src, "t.bex", &mut sources).unwrap_or_else(|d| panic!("{}", sources.render(&d)));
+    let p = modules::load(src, "t.bex", false, &|name| Err(format!("no package {name}")), &mut sources).unwrap_or_else(|d| panic!("{}", sources.render(&d)));
     let t = check::check(&p).unwrap_or_else(|d| panic!("{}", sources.render(&d)));
     t.main.locals.iter().map(|(name, ty)| format!("{name}:{}", ty.name())).collect::<Vec<_>>().join(" ")
 }

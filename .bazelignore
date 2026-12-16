@@ -3,3 +3,5 @@ target
 bin
 dist
 .git
+node_modules
+editors

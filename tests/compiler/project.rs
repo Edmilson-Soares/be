@@ -64,8 +64,8 @@ fn project_mistakes_are_reported() {
     let dir = Scratch::new("project_errors");
     let root = dir.path("");
     for (args, message) in [
-        (&["new"][..], "usage: be new <name>"),
-        (&["new", "a", "b"], "usage: be new <name>"),
+        (&["new"][..], "usage: be new <name> [--lib]"),
+        (&["new", "a", "b"], "usage: be new <name> [--lib]"),
         (&["new", "2x"], "invalid project name '2x'"),
         (&["new", "--help"], "invalid project name"),
         (&["init", "x"], "usage: be init"),
@@ -84,4 +84,39 @@ fn project_mistakes_are_reported() {
     // a file on the command line does not need the project
     dir.write("p.bex", "fn main() { print(1) }\n");
     assert_eq!(stdout(&at(&root, &["jit", "p.bex"])), "1\n");
+}
+
+/// What the editors use.
+#[test]
+fn check_as_json() {
+    let dir = Scratch::new("check_json");
+    let root = dir.path("");
+    let check = |args: &[&str], text: &str| {
+        let mut command = Command::new(std::fs::canonicalize(BE).unwrap());
+        let mut child = command
+            .args(["check", "--json", "--stdin"])
+            .args(args)
+            .current_dir(&root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.as_bytes()).unwrap();
+        let o = child.wait_with_output().unwrap();
+        (code(&o), stdout(&o))
+    };
+    assert_eq!(check(&["new.bex"], "fn main() { }\n"), (0, String::new()));
+    let (status, text) = check(&["new.bex"], "fn main() {\n    print(\"😀é\", \"x\" - 1)\n}\n");
+    assert_eq!(status, 1);
+    assert!(text.starts_with("{\"file\":\"new.bex\",\"line\":2,\"column\":18,\"endLine\":2,"), "{text}");
+    // a module has no `main`
+    assert_eq!(check(&["--lib", "m.bex"], "export fn f(): int { return 1 }\n"), (0, String::new()));
+    let (_, text) = check(&["--lib", "m.bex"], "export fn f(): int { return \"a\\\\b\" }\n");
+    assert!(text.contains("\"line\":1"), "{text}");
+    // an error in an imported file says which one
+    dir.write("bad.bex", "export fn f(): int { return true }\n");
+    let (_, text) = check(&["new.bex"], "import { f } from \"./bad\"\nfn main() { print(f()) }\n");
+    assert!(text.contains("\"file\":\"bad.bex\",\"line\":1"), "{text}");
+    let o = at(&root, &["run", "--json", "new.bex"]);
+    assert!(stderr(&o).contains("`--json` is only for `be check`"), "{}", stderr(&o));
 }

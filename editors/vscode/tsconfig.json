@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "target": "es2022", "module": "esnext", "moduleResolution": "bundler", "strict": true, "noEmit": true,
+    "allowImportingTsExtensions": true, "noUnusedLocals": true, "skipLibCheck": true, "types": ["node", "vscode"]
+  },
+  "include": ["src", "test"]
+}

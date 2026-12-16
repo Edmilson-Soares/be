@@ -8,6 +8,7 @@ mod ir;
 mod lexer;
 mod lowering;
 mod parser;
+mod packages;
 mod project;
 mod robust;
 

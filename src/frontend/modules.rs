@@ -23,6 +23,42 @@ pub struct Source {
     pub base: usize,
 }
 
+/// An error as an editor wants it: lines and columns start at 1, and a column counts UTF-16 units.
+#[derive(Debug, PartialEq)]
+pub struct Report {
+    pub file: String,
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    pub message: String,
+    pub note: Option<String>,
+}
+
+impl Report {
+    pub fn json(&self) -> String {
+        let text = |s: &str| {
+            let mut out = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' | '\\' => out.extend(['\\', c]),
+                    c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
+                    c => out.push(c),
+                }
+            }
+            out + "\""
+        };
+        format!(
+            "{{\"file\":{},\"line\":{},\"column\":{},\"endLine\":{},\"endColumn\":{},\"message\":{},\"note\":{}}}",
+            text(&self.file),
+            self.start.0,
+            self.start.1,
+            self.end.0,
+            self.end.1,
+            text(&self.message),
+            self.note.as_deref().map_or("null".to_string(), text)
+        )
+    }
+}
+
 /// The files that were read, to report each error in its own file.
 #[derive(Default)]
 pub struct Sources(Vec<Source>);
@@ -34,14 +70,32 @@ impl Sources {
         self.0.len() - 1
     }
 
-    pub fn render(&self, d: &Diagnostic) -> String {
+    /// The file of the error, and the error with positions in that file.
+    fn localize(&self, d: &Diagnostic) -> (&Source, Diagnostic) {
         let s = self.0.iter().rev().find(|s| s.base <= d.span.start).unwrap_or(&self.0[0]);
         let mut local = d.clone();
         local.span = Span::new(d.span.start - s.base, d.span.end.saturating_sub(s.base));
         local.related = d.related.map(|r| Span::new(r.start.saturating_sub(s.base), r.end.saturating_sub(s.base)));
         local.message = demangle(&local.message);
         local.note = local.note.map(|n| demangle(&n));
+        (s, local)
+    }
+
+    pub fn render(&self, d: &Diagnostic) -> String {
+        let (s, local) = self.localize(d);
         crate::diag::render_all(&[local], &s.path, &s.src)
+    }
+
+    pub fn report(&self, d: &Diagnostic) -> Report {
+        let (s, local) = self.localize(d);
+        let position = |offset: usize| {
+            let before = &s.src[..s.src.floor_char_boundary(offset)];
+            let line = before.rfind('\n').map_or(0, |i| i + 1);
+            (before.matches('\n').count() + 1, before[line..].encode_utf16().count() + 1)
+        };
+        let related = local.related.map(|r| position(r.start).0);
+        let note = local.note.map(|n| related.map_or(n.clone(), |line| n.replace("{line}", &line.to_string())));
+        Report { file: s.path.clone(), start: position(local.span.start), end: position(local.span.end), message: local.message, note }
     }
 }
 
@@ -90,7 +144,20 @@ struct Module {
     exports: HashMap<String, Symbol>,
 }
 
+/// An installed package: `import` finds it by name.
+pub struct Package {
+    pub root: PathBuf,
+    /// The file that `import ... from "name"` reads.
+    pub entry: PathBuf,
+}
+
+/// Finds a package by its name.
+pub type Locate<'a> = &'a dyn Fn(&str) -> Result<Package, String>;
+
 struct Loader<'a> {
+    locate: Locate<'a>,
+    /// The folders of the packages in use: the files of a package do not import anything outside it by path.
+    roots: Vec<PathBuf>,
     sources: &'a mut Sources,
     modules: Vec<Module>,
     /// Canonical path -> module; `None` while it is being loaded (cycle).
@@ -100,16 +167,20 @@ struct Loader<'a> {
 }
 
 /// Reads the entry and everything it imports.
-pub fn load(src: &str, file: &str, sources: &mut Sources) -> R<Program> {
+pub fn load(src: &str, file: &str, library: bool, locate: Locate, sources: &mut Sources) -> R<Program> {
     let entry = sources.add(file.to_string(), src.to_string());
     let mut program = parse(sources, entry)?;
-    let start = take_main(&mut program, sources.0[entry].base)?;
-    // last of all: the top-level variables come first
-    program.main.push(start);
+    if !library {
+        let start = take_main(&mut program, sources.0[entry].base)?;
+        // last of all: the top-level variables come first
+        program.main.push(start);
+    } else if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
+        return fail("a library has no 'main' function", f.span);
+    }
     if program.imports.is_empty() && program.exports.is_empty() {
         return Ok(program);
     }
-    let mut loader = Loader { sources, modules: Vec::new(), seen: HashMap::new(), targets: Vec::new() };
+    let mut loader = Loader { locate, roots: Vec::new(), sources, modules: Vec::new(), seen: HashMap::new(), targets: Vec::new() };
     let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
     loader.seen.insert(canonical.clone(), None);
     loader.module(program, entry, &canonical)?;
@@ -159,14 +230,14 @@ impl Loader<'_> {
             if targets.contains_key(&spec) {
                 continue;
             }
-            let file = resolve_path(path, &spec, span)?;
+            let file = self.resolve(path, &spec, span)?;
             let index = match self.seen.get(&file) {
                 Some(Some(i)) => *i,
                 Some(None) => return fail(format!("cyclic import: '{spec}' is already being loaded"), span),
                 None => {
                     let text = std::fs::read_to_string(&file)
                         .map_err(|e| Diagnostic::new(format!("cannot read '{spec}': {e}"), span))?;
-                    let shown = display_path(&self.sources.0[source].path, &spec);
+                    let shown = if is_path(&spec) { display_path(&self.sources.0[source].path, &spec) } else { file.display().to_string() };
                     let next = self.sources.add(shown, text);
                     let parsed = parse(self.sources, next)?;
                     if let Some(f) = parsed.functions.iter().find(|f| f.name == "main") {
@@ -184,21 +255,41 @@ impl Loader<'_> {
         self.seen.insert(path.to_path_buf(), Some(index));
         Ok(index)
     }
+
+    /// The file of `from "spec"`: `./file`, or `package`, or `package/file`.
+    fn resolve(&mut self, from: &Path, spec: &str, span: Span) -> R<PathBuf> {
+        if spec.starts_with("be:") {
+            return fail(format!("the standard module '{spec}' is not available yet"), span);
+        }
+        let file = if is_path(spec) {
+            from.parent().unwrap_or(Path::new(".")).join(spec)
+        } else {
+            let (name, inner) = spec.split_once('/').map_or((spec, None), |(name, inner)| (name, Some(inner)));
+            if crate::driver::project::check_name(name).is_err() {
+                return Err(Diagnostic::new(format!("'{spec}': a module path starts with './' or '../'"), span)
+                    .with_note("without them it is the name of a package"));
+            }
+            let package = (self.locate)(name).map_err(|e| Diagnostic::new(e, span))?;
+            if let Ok(root) = std::fs::canonicalize(&package.root) {
+                if !self.roots.contains(&root) {
+                    self.roots.push(root);
+                }
+            }
+            inner.map_or(package.entry, |inner| package.root.join(inner))
+        };
+        let found = if file.is_file() || file.extension().is_some() { file } else { file.with_extension("bex") };
+        let found = std::fs::canonicalize(found).map_err(|_| Diagnostic::new(format!("module '{spec}' not found"), span))?;
+        let root_of = |path: &Path| self.roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len());
+        let root = if is_path(spec) { root_of(from) } else { root_of(&found) };
+        if root.is_some_and(|r| !found.starts_with(r)) || (root.is_none() && !is_path(spec)) {
+            return fail(format!("'{spec}' is outside the package"), span);
+        }
+        Ok(found)
+    }
 }
 
-fn resolve_path(from: &Path, spec: &str, span: Span) -> R<PathBuf> {
-    if spec.starts_with("be:") {
-        return fail(format!("the standard module '{spec}' is not available yet"), span);
-    }
-    if !(spec.starts_with("./") || spec.starts_with("../")) {
-        return fail(format!("'{spec}': a module path starts with './' or '../'"), span);
-    }
-    let base = from.parent().unwrap_or(Path::new("."));
-    let mut file = base.join(spec);
-    if !file.is_file() && file.extension().is_none() {
-        file.set_extension("bex");
-    }
-    std::fs::canonicalize(&file).map_err(|_| Diagnostic::new(format!("module '{spec}' not found"), span))
+fn is_path(spec: &str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../")
 }
 
 /// Path shown in errors, relative to that of the importing file.

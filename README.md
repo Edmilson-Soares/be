@@ -23,6 +23,7 @@ The language is in development. What exists today is described by milestone:
 | `docs/M3.md` | structs, lists, maps, errors, optionals |
 | `docs/M4.md` | tasks, channels, `select` |
 | `docs/M5.md` | `main` and modules |
+| `docs/PACKAGES.md` | projects, `be add` and libraries from git |
 
 Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
 
@@ -54,11 +55,34 @@ The programs in `examples/` declare what they print in comments (`// expect-out:
 
 ## Releases
 
-Pushing a tag with the version that `be --version` prints builds, tests and publishes the compiler for Linux and macOS x86_64 (`.github/workflows/release.yml`). The version is `VERSION` in `src/driver/cli.rs`, and also in `Cargo.toml`:
+Pushing a tag with the version that `be --version` prints builds, tests and publishes the compiler for Linux and macOS, with the VS Code extension (`.github/workflows/release.yml`). The version is `VERSION` in `src/driver/cli.rs`, and also in `Cargo.toml`:
 
     git tag v0.5.0 && git push origin v0.5.0
 
 `scripts/package.sh macos-x86_64` makes the same package locally, in `dist/`. A program compiled with `be` needs a C compiler (`cc`) on the machine that builds it.
+
+| Platform | |
+|---|---|
+| `linux-x86_64`, `linux-arm64` | built on Ubuntu 24.04: needs glibc 2.39 or newer |
+| `macos-x86_64`, `macos-arm64` | |
+
+LLVM is inside the executable. Windows and 32-bit ARM need a port first (`docs/PLAN.md`).
+
+## Projects and packages
+
+    be new hello && cd hello
+    be run                          # no file: the project says where it starts
+    be add user/repo@^1.2.0         # a library from GitHub; also any git URL, an archive or ./folder
+
+The details are in `docs/PACKAGES.md`.
+
+## VS Code
+
+`editors/vscode` has the extension: highlighting, errors while typing, run, outline, definitions and completion.
+
+    cd editors/vscode && npm ci && npm run package && code --install-extension be-lang.vsix
+
+It finds `be` in the `PATH`, in `~/.be/bin/be` or in the setting `be.path`.
 
 ## Optimizer options
 

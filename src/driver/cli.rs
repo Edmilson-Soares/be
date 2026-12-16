@@ -13,6 +13,12 @@ be - experimental compiler (Rust + Inkwell + LLVM)
 USAGE:
     be new   <name>                         create a project in a new folder
     be init                                 create a project in this folder
+                                            (--lib, in both: a library, with exports and no main)
+    be add <source>...                      add packages to the project (also: be get)
+    be remove <name>...                     remove packages from the project
+    be install [--frozen]                   install the packages of be.toml (--frozen: be.lock must not change)
+    be update [name]...                     move to the latest versions that be.toml allows
+    be list                                 the packages of the project
     be check <file.bex>                     type-check only
     be build <file.bex> [-o out] [options]  compile to a native executable
     be run   <file.bex> [options]           build, run, exit with the program's exit code
@@ -22,9 +28,21 @@ USAGE:
 Inside a project (a folder with be.toml) the file can be omitted: `be run`, `be build`, `be check`.
 A program starts in `fn main()`.
 
+PACKAGES (be add):
+    user/repo                  GitHub; also gitlab:, bitbucket: and codeberg:
+    user/repo@^1.2.0           the highest tag v1.2.3 in the range (^ ~ 1.x \">=1.0.0 <2.0.0\")
+    user/repo#main             a branch, a tag or a commit
+    https://host/repo.git      any git repository (https, ssh, git@host:user/repo.git)
+    https://host/pkg.tar.gz    an archive
+    ./folder                   a local folder, used in place
+    name@<source>              another name for the imports
+
 OPTIONS:
     -O0 | -O1 | -O2 | -O3      LLVM optimisation level (default -O0)
     --emit <what>              tokens | ast | be-ir | llvm-ir | asm | obj | exe (default exe)
+    --json                     with check: the error as one line of JSON in stdout, for editors
+    --stdin                    with check: the text of <file> comes from stdin (it may not be saved yet)
+    --lib                      with check: the file is a module or a library, without main
     --stats                    print BÊ IR / LLVM IR metrics, pass statistics and phase times (stderr)
 PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg):
     --gvn                      also run global value numbering (optional)
@@ -44,6 +62,10 @@ struct Opts {
     emit: String,
     passes: Passes,
     stats: bool,
+    /// A library has no `main`: it can only be checked.
+    library: bool,
+    json: bool,
+    stdin: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
@@ -55,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let (mut input, mut output, mut opt, mut emit) = (None, None, 0u8, "exe".to_string());
     let (mut be_opt, mut ssa, mut gvn, mut sccp, mut stats) = (false, false, false, false, false);
     let (mut no_opt, mut no_ssa) = (false, false);
+    let (mut library, mut json, mut stdin) = (false, false, false);
     while let Some(a) = it.next() {
         match a.as_str() {
             "-O0" => opt = 0,
@@ -68,6 +91,10 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--no-ssa" => no_ssa = true,
             "--no-opt" => no_opt = true,
             "--stats" => stats = true,
+            "--json" | "--stdin" | "--lib" if cmd != "check" => return Err(format!("`{a}` is only for `be check`")),
+            "--json" => json = true,
+            "--stdin" => stdin = true,
+            "--lib" => library = true,
             "-o" => output = Some(PathBuf::from(it.next().ok_or("`-o` needs a path")?)),
             "--emit" => emit = it.next().ok_or("`--emit` needs a value")?.clone(),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
@@ -79,6 +106,10 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         None => {
             let here = std::env::current_dir().map_err(|e| e.to_string())?;
             let project = project::find(&here)?.ok_or("missing input file, and this is not a project (no be.toml)")?;
+            library |= project.is_library();
+            if library && cmd != "check" {
+                return Err(format!("'{}' is a library: it has nothing to run (use `be check`)", project.name));
+            }
             if cmd == "build" && emit == "exe" && output.is_none() {
                 std::fs::create_dir_all(project.root.join("build")).map_err(|e| e.to_string())?;
                 output = Some(project.executable());
@@ -96,7 +127,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         gvn,
         sccp,
     };
-    Ok(Opts { cmd, input, output, opt, emit, passes, stats })
+    Ok(Opts { cmd, input, output, opt, emit, passes, stats, library, json, stdin })
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
@@ -108,12 +139,20 @@ pub fn run(args: Vec<String>) -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if args[0] == "new" || args[0] == "init" {
+    const PROJECT: [&str; 11] = ["new", "init", "add", "get", "remove", "rm", "install", "i", "update", "up", "list"];
+    if PROJECT.contains(&args[0].as_str()) || args[0] == "ls" {
         let result = match (args[0].as_str(), &args[1..]) {
-            ("new", [name]) => project::create(name),
-            ("init", []) => project::init(),
-            ("new", _) => Err("usage: be new <name>".into()),
-            _ => Err("usage: be init (in the folder of the project)".into()),
+            ("new", [name]) => project::create(name, false),
+            ("new", [lib, name]) | ("new", [name, lib]) if lib == "--lib" => project::create(name, true),
+            ("init", []) => project::init(false),
+            ("init", [lib]) if lib == "--lib" => project::init(true),
+            ("new", _) => Err("usage: be new <name> [--lib]".into()),
+            ("init", _) => Err("usage: be init [--lib] (in the folder of the project)".into()),
+            ("add" | "get", packages) => packages::add(packages),
+            ("remove" | "rm", names) => packages::remove(names),
+            ("install" | "i", options) => packages::install(options),
+            ("update" | "up", names) => packages::update(names),
+            (_, options) => packages::list(options),
         };
         return match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -152,7 +191,8 @@ fn emit_text(opts: &Opts, text: String) -> Result<u8, String> {
 
 fn execute(opts: &Opts) -> Result<u8, String> {
     let file = opts.input.display().to_string();
-    let src = std::fs::read_to_string(&opts.input).map_err(|e| format!("{file}: {e}"))?;
+    let src = if opts.stdin { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(&opts.input) };
+    let src = src.map_err(|e| format!("{file}: {e}"))?;
     let name = file.clone();
 
     // the entry file only: nothing is checked and the imports are not read
@@ -166,8 +206,15 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         });
         return emit_text(opts, text.map_err(|d: crate::diag::Diagnostic| d.render(&name, &src))?);
     }
+    if opts.json {
+        let report = crate::frontend::diagnose(&src, &file, opts.library);
+        if let Some(report) = &report {
+            println!("{}", report.json());
+        }
+        return Ok(report.is_some() as u8);
+    }
     let t0 = std::time::Instant::now();
-    let (mut module, nfunctions) = crate::frontend::compile(&src, &name)?;
+    let (mut module, nfunctions) = crate::frontend::compile_file(&src, &name, opts.library)?;
     let t_front = t0.elapsed();
     let before = crate::ir::metrics::Metrics::of(&module);
     let mut t_opt = None;

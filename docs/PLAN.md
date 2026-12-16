@@ -15,7 +15,7 @@ A professional compiler with Fogu's syntax (`../fogulang/lang/docs/grammar.md`),
 | Base | BÊ IR, its passes and the LLVM backend, with a new frontend (`docs/ARCHITECTURE.md`) |
 | Backend | official LLVM 19.1.7, installed in `.toolchain/` |
 | Builds | Bazel (requested as "blaze"), on top of Cargo |
-| Platforms | macOS x86_64 and Linux x86_64 (Lima VM `ubuntu`) |
+| Platforms | macOS and Linux, x86_64 and arm64; x86_64 is tested here (Linux in the Lima VM `ubuntu`), arm64 only in GitHub Actions |
 
 ## Language
 
@@ -25,7 +25,7 @@ A professional compiler with Fogu's syntax (`../fogulang/lang/docs/grammar.md`),
 - Control: `if`, `while`, `loop`, `for in`, `match`, `defer`, `break`, `continue`.
 - Errors as values: `error`, `?`, destructuring, `?.`, `??`.
 - Concurrency: `be f()` launches a task (the place of Fogu's `fg f()`), with `chan`, `select`, `timeout` and deadlock detection.
-- Modules: `import` / `export` between files; packages later.
+- Modules: `import` / `export` between files; packages from git, archives and folders (`docs/PACKAGES.md`).
 
 ## Standard library
 
@@ -97,12 +97,19 @@ Ownership: a channel **moves** the value; an `emit` **lends it** to the listener
 
 ## Tools
 
-`be run | build | check | fmt | test`, and a VS Code extension.
+`be run | build | check | fmt | test`, and a VS Code extension (`editors/vscode`). `fmt` and `test` do not exist yet.
 
 ## Architecture of what is missing
 
 - **IR:** add `f64`, pointers, indirect calls and checked arithmetic. SSA, GVN, SCCP and the verifiers come to cover them.
 - **Runtime:** library linked into each executable, with a documented internal ABI (in M1 it is C; it moves to Rust in M2): `memory`, `string`, `error`, `task`, `channel`, `sync`, `io`, `net`, `platform/{linux,macos}`.
+
+## Platforms that Fogu has and BÊ does not
+
+| Platform | What is missing |
+|---|---|
+| Windows x86_64, x86 | the runtime uses `ucontext`, `mmap` and `sigaltstack` for the tasks (Windows has fibers, `VirtualAlloc` and exception handlers); the driver links with `cc` and Unix options; `be add` uses `tar` and `HOME` |
+| Linux armv7 | a 32-bit LLVM and compiler, and the runtime checked with 32-bit pointers; GitHub has no machine to test it |
 
 ## Open decisions
 
