@@ -39,6 +39,7 @@ pub const PRELUDE: &str = "be:prelude";
 pub const METHODS: &[&str] = &[
     "upper", "lower", "trim", "trim_start", "trim_end", "split", "lines", "chars", "contains", "starts_with", "ends_with",
     "index_of", "last_index_of", "replace", "repeat", "slice", "pad_start", "pad_end", "join", "first", "last",
+    "map", "filter", "find", "find_index", "any", "all", "each", "reduce", "sort", "reverse", "concat",
 ];
 
 /// The last parameter of its functions is the place of the call, which `modules` adds.

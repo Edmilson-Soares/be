@@ -163,6 +163,8 @@ pub struct Function {
     pub params: Vec<Param>,
     pub ret: Option<(String, Span)>,
     pub body: Vec<Stmt>,
+    /// `(x) => value`: the body is only the `return` of the value.
+    pub short: bool,
     pub span: Span,
 }
 

@@ -771,7 +771,7 @@ impl Func<'_> {
             TKind::Nil => {}
             TKind::Some(a) => self.expr(a, mode)?,
             TKind::MakeChan(a) | TKind::Recv(a) | TKind::Close(a) => self.expr(a, Mode::Borrow)?,
-            TKind::Unwrap(a) | TKind::CloneOpt(a) => self.expr(a, Mode::Borrow)?,
+            TKind::Unwrap(a) | TKind::CloneOpt(a) | TKind::Copy(a) => self.expr(a, Mode::Borrow)?,
             TKind::Coalesce(a, b) => {
                 // the result keeps whichever it chooses: both sides are moved
                 let mode = if e.ty.is_compound() { Mode::Consume } else { mode };
@@ -952,7 +952,7 @@ pub fn contains(e: &TExpr, hit: &dyn Fn(&TKind) -> bool) -> bool {
         TKind::Call(_, args) | TKind::Extern(_, args) | TKind::Closure(_, args) => args.iter().any(|a| contains(a, hit)),
         TKind::Load(_) | TKind::Move(_) | TKind::AddrOf(_) => false,
         TKind::MakeError(a) | TKind::IsSome(a) | TKind::ErrorMessage(a) | TKind::Try(a, _) => contains(a, hit),
-        TKind::Some(a) | TKind::Unwrap(a) | TKind::CloneOpt(a) => contains(a, hit),
+        TKind::Some(a) | TKind::Unwrap(a) | TKind::CloneOpt(a) | TKind::Copy(a) => contains(a, hit),
         TKind::MakeChan(a) | TKind::Recv(a) | TKind::Close(a) => contains(a, hit),
         TKind::Coalesce(a, b) => contains(a, hit) || contains(b, hit),
         TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Str(_) | TKind::Nil => false,

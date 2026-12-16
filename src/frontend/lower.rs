@@ -83,6 +83,9 @@ struct Module_ {
     list_drops: HashMap<Type, usize>,
     list_prints: HashMap<Type, usize>,
     map_drops: HashMap<Type, usize>,
+    /// The functions that copy structs, lists and maps, and the fields of each struct.
+    copies: HashMap<Type, usize>,
+    fields: Vec<Vec<Type>>,
     map_prints: HashMap<Type, usize>,
     chan_drops: HashMap<Type, usize>,
     /// The functions that are values, and for each type the function that calls them.
@@ -135,6 +138,8 @@ pub fn lower(p: &TProgram) -> Module {
         list_drops: HashMap::new(),
         list_prints: HashMap::new(),
         map_drops: HashMap::new(),
+        copies: HashMap::new(),
+        fields: p.structs.clone(),
         map_prints: HashMap::new(),
         chan_drops: HashMap::new(),
         closures: p.closures.clone(),
@@ -629,6 +634,90 @@ impl FnLower<'_> {
         }
     }
 
+    /// A copy of a value, with everything inside it; channels and functions are shared.
+    fn copy(&mut self, t: Type, v: Value) -> Value {
+        match t {
+            Type::Optional(inner) if inner.is_owned() => self.copy(*inner, v),
+            Type::Optional(_) => self.rt("be_opt_copy", &[Ty::I64], Ty::I64, vec![v]),
+            Type::String | Type::Error => self.rt("be_str_maybe_copy", &[Ty::Str], Ty::Str, vec![v]),
+            Type::Chan(_) | Type::Fn(_) => {
+                self.share(t, v.clone());
+                v
+            }
+            Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) => {
+                let callee = self.copy_function(t);
+                let dst = self.temp();
+                let name = self.m.funcs[callee].name.clone();
+                self.emit(Inst::Call { dst: Some(dst), callee, name, args: vec![v] });
+                Value::Temp(dst)
+            }
+            _ => v,
+        }
+    }
+
+    fn copy_function(&mut self, t: Type) -> usize {
+        if let Some(&id) = self.m.copies.get(&t) {
+            return id;
+        }
+        let id = self.m.funcs.len();
+        // registered before its body: a type may refer to itself
+        self.m.copies.insert(t, id);
+        self.generate_with(&format!("$copy${id}"), vec![Ty::I64], Ty::I64, |l| {
+            let from = Value::Param(0);
+            let some = l.cmp(CmpKind::Ne, Ty::I64, from.clone(), Value::ConstInt(0, Ty::I64));
+            let (start, end) = (l.new_block(), l.new_block());
+            l.terminate(Term::CondBr { cond: some, then_bb: start, else_bb: end });
+            l.cur = start;
+            let int = |n: usize| Value::ConstInt(n as i64, Ty::I64);
+            let new = match t {
+                Type::Struct(i, _) => {
+                    let fields = l.m.fields[i as usize].clone();
+                    let new = l.rt("be_struct_new", &[Ty::I64], Ty::I64, vec![int(fields.len())]);
+                    for (k, field) in fields.into_iter().enumerate() {
+                        let addr = l.field_addr(from.clone(), k);
+                        let v = l.peek(field, addr);
+                        let v = l.copy(field, v);
+                        let addr = l.field_addr(new.clone(), k);
+                        l.poke(field, addr, v);
+                    }
+                    new
+                }
+                Type::List(elem) | Type::Array(elem, _) => {
+                    let n = l.rt("be_list_len", &[Ty::I64], Ty::I64, vec![from.clone()]);
+                    let new = l.rt("be_list_new", &[Ty::I64], Ty::I64, vec![n]);
+                    let list = new.clone();
+                    l.each(from.clone(), |l, _, addr| {
+                        let v = l.peek(*elem, addr);
+                        let v = l.copy(*elem, v);
+                        let addr = l.rt("be_list_grow", &[Ty::I64], Ty::I64, vec![list]);
+                        l.poke(*elem, addr, v);
+                    });
+                    new
+                }
+                Type::Map(key, value) => {
+                    let text = int(usize::from(*key == Type::String));
+                    let new = l.rt("be_map_new", &[Ty::I64], Ty::I64, vec![text]);
+                    let map = new.clone();
+                    l.count("be_map_len", from.clone(), |l, i| {
+                        let k = l.map_key(from.clone(), *key, i.clone());
+                        let raw = l.raw(*key, &k);
+                        let addr = l.map_value_at(from.clone(), i);
+                        let v = l.peek(*value, addr);
+                        let v = l.copy(*value, v);
+                        let addr = l.rt("be_map_put", &[Ty::I64, Ty::I64], Ty::I64, vec![map, raw]);
+                        l.poke(*value, addr, v);
+                    });
+                    new
+                }
+                _ => unreachable!("only structs, lists and maps have a function"),
+            };
+            l.terminate(Term::Ret(Some(new)));
+            l.cur = end;
+            l.terminate(Term::Ret(Some(Value::ConstInt(0, Ty::I64))));
+        });
+        id
+    }
+
     /// Generates (once per element type) the function that frees or prints a list.
     fn list_function(&mut self, elem: Type, print: bool) -> (usize, String) {
         let cache = if print { &self.m.list_prints } else { &self.m.list_drops };
@@ -852,7 +941,7 @@ impl FnLower<'_> {
                     let mut args = Vec::new();
                     for (k, (t, want)) in c.kept.iter().zip(wants).enumerate() {
                         let addr = l.field_addr(Value::Param(0), 2 + k);
-                        args.push(if matches!(want, Type::Ref(..)) { addr } else { l.peek(*t, addr) });
+                        args.push(if matches!(want, Type::Ref(..)) && !matches!(t, Type::Ref(..)) { addr } else { l.peek(*t, addr) });
                         if t.is_shared() {
                             let v = args[k].clone();
                             l.share(*t, v);
@@ -1201,9 +1290,13 @@ impl FnLower<'_> {
     }
 
     fn raw_key(&mut self, k: &TExpr, v: &Value) -> Value {
-        if k.ty.is_text() {
+        self.raw(k.ty, v)
+    }
+
+    fn raw(&mut self, t: Type, v: &Value) -> Value {
+        if t.is_text() {
             self.rt("__be_p2i", &[Ty::Str], Ty::I64, vec![v.clone()])
-        } else if k.ty == Type::Bool {
+        } else if t == Type::Bool {
             self.rt("__be_b2i", &[Ty::Bool], Ty::I64, vec![v.clone()])
         } else {
             v.clone()
@@ -1494,6 +1587,10 @@ impl FnLower<'_> {
                 } else {
                     self.rt("be_str_maybe_copy", &[Ty::Str], Ty::Str, vec![v])
                 }
+            }
+            TKind::Copy(a) => {
+                let v = self.expr(a);
+                self.copy(e.ty, v)
             }
             TKind::MakeChan(capacity) => {
                 let n = self.expr(capacity);
