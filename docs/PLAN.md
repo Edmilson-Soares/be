@@ -155,7 +155,9 @@ A C compiler will only be needed for the C files of `[link]`.
 
 Request: tasks on several cores (M:N), in the style of Fogu and efficient for BÊ. The first part is **done**, with `BE_CORES` (`docs/M4.md`): the scheduler of each core, channels between cores, and the compiler choosing the tasks (`src/frontend/cores.rs`). Without the variable a program uses one core.
 
-Missing, in this order: sockets on every core, for `be:http`; files and names without stopping a core; an option in the program or in `be.toml`; deciding whether several cores become the default, which changes the order of what tasks print.
+Sockets and `be:http` on every core are **done** too.
+
+Missing, in this order: files and names without stopping a core; an option in the program or in `be.toml`; deciding whether several cores become the default, which changes the order of what tasks print.
 
 Fogu has one interpreter, scheduler and reactor for each thread (`sync.Worker`), a task never leaves the thread where it started, and values cross as copies. BÊ keeps the first two and does not need the copies: a task already receives only copies or values that it owns, so it can start on any core with the same `be f(x)`.
 

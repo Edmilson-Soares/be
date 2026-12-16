@@ -22,5 +22,15 @@ for f in "$dir"/*.bex; do
   done
   echo "done $name"
 done
+# the network with several cores, some times: what could go wrong depends on the moment
+for name in net http signal json; do
+  $be build "$dir/$name.bex" -o "$tmp/$name" >/dev/null || fail=1
+  for n in 2 4 4 4 16; do
+    BE_CORES=$n BE_MEMCHECK=1 "$tmp/$name" </dev/null >"$tmp/out" 2>"$tmp/err"; got=$?
+    [ $got = 0 ] && cmp -s "$tmp/out" "$dir/$name.out" && grep -qx "be: 0 strings live" "$tmp/err" \
+      || { echo "FAIL $name (BE_CORES=$n): exit $got"; diff "$dir/$name.out" "$tmp/out" | head -10; head -5 "$tmp/err"; fail=1; }
+  done
+done
+echo "done cores"
 rm -rf "$tmp"
 exit $fail
