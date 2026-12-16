@@ -23,7 +23,7 @@ The language is in development. What exists today is described by milestone:
 | `docs/M3.md` | structs, lists, maps, errors, optionals |
 | `docs/M4.md` | tasks, channels, `select` |
 | `docs/M5.md` | `main` and modules |
-| `docs/STDLIB.md` | the standard modules: `be:math`, `be:test` |
+| `docs/STDLIB.md` | the standard modules: `be:math`, `be:io`, `be:json`, `be:time`, `be:test` |
 | `docs/PACKAGES.md` | projects, `be add` and libraries from git |
 
 Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
@@ -56,7 +56,7 @@ The programs in `examples/` declare what they print in comments (`// expect-out:
 
 ## Releases
 
-Pushing a tag with the version that `be --version` prints builds, tests and publishes the compiler for Linux and macOS, with the VS Code extension (`.github/workflows/release.yml`). The version is `VERSION` in `src/driver/cli.rs`, and also in `Cargo.toml`:
+Pushing a tag with the version that `be --version` prints builds, tests and publishes the compiler for Linux, macOS and Windows, with the VS Code extension (`.github/workflows/release.yml`). The version is `VERSION` in `src/driver/cli.rs`, and also in `Cargo.toml`:
 
     git tag v0.5.0 && git push origin v0.5.0
 
@@ -64,8 +64,9 @@ Pushing a tag with the version that `be --version` prints builds, tests and publ
 
 | Platform | |
 |---|---|
-| `linux-x86_64`, `linux-arm64` | built on Ubuntu 24.04: needs glibc 2.39 or newer |
+| `linux-x86_64`, `linux-arm64` | need glibc 2.35 or newer: Ubuntu 22.04, Debian 12 |
 | `macos-x86_64`, `macos-arm64` | |
+| `windows-x86_64` | a `.zip`; programs need MinGW-w64 (`gcc`) or `clang` |
 
 Download the file of your platform from [Releases](https://github.com/Edmilson-Soares/be/releases):
 
@@ -75,7 +76,11 @@ Download the file of your platform from [Releases](https://github.com/Edmilson-S
 
 The executables are not signed by Apple: macOS blocks one that was downloaded with a browser until `xattr -d com.apple.quarantine ~/.be/bin/be`.
 
-LLVM is inside the executable. Windows and 32-bit ARM need a port first (`docs/PLAN.md`).
+On Windows, extract the `.zip` and put `be.exe` in a folder of the `Path`. For the programs, `winget install BrechtSanders.WinLibs.POSIX.UCRT` installs MinGW-w64.
+
+LLVM is inside the executable. 32-bit ARM needs a port first (`docs/PLAN.md`).
+
+To build the compiler itself on Windows, in Git Bash, with Rust, the C++ tools of Visual Studio, `clang-cl` and 7-Zip: `scripts/setup_llvm.sh` and then `CC=clang-cl scripts/install.sh` (Cargo: Bazel is not set up for Windows).
 
 ## Projects and packages
 

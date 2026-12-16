@@ -109,7 +109,7 @@ Ownership: a channel **moves** the value; an `emit` **lends it** to the listener
 
 | Platform | What is missing |
 |---|---|
-| Windows x86_64, x86 | the runtime uses `ucontext`, `mmap` and `sigaltstack` for the tasks (Windows has fibers, `VirtualAlloc` and exception handlers); the driver links with `cc` and Unix options; `be add` uses `tar` and `HOME` |
+| Windows x86 (32-bit) and arm64 | x86_64 is done (fibers, MinGW-w64 or clang to link); the others need an LLVM and a machine to test them |
 | Linux armv7 | a 32-bit LLVM and compiler, and the runtime checked with 32-bit pointers; GitHub has no machine to test it |
 
 ## Open decisions

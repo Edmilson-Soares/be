@@ -1,6 +1,7 @@
 //! The examples and the bench programs in every configuration, and the command line.
 
 use super::*;
+use std::env::consts::EXE_SUFFIX;
 
 /// Small N for the programs in `bench/programs`: the tests do not measure performance.
 const SMALL_N: [(&str, &str); 6] = [
@@ -178,7 +179,9 @@ fn build_and_run_give_native_programs() {
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     files.sort();
-    assert_eq!(files, ["fails.bex", "named", "ok", "ok.bex"]);
+    let mut expected = ["fails.bex", "ok.bex", &format!("named{EXE_SUFFIX}"), &format!("ok{EXE_SUFFIX}")].map(String::from);
+    expected.sort();
+    assert_eq!(files, expected);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// The tag of a release is `v` and this; also in Cargo.toml and Cargo.lock.
-const VERSION: &str = "0.5.0-beta.1";
+const VERSION: &str = "0.5.0-beta.2";
 
 const USAGE: &str = "\
 be - experimental compiler (Rust + Inkwell + LLVM)
@@ -22,8 +22,8 @@ USAGE:
     be list                                 the packages of the project
     be check <file.bex>                     type-check only
     be build <file.bex> [-o out] [options]  compile to a native executable
-    be run   <file.bex> [options]           build, run, exit with the program's exit code
-    be jit   <file.bex> [options]           run main() through the LLVM JIT
+    be run   <file.bex> [options] [-- args] build, run, exit with the program's exit code
+    be jit   <file.bex> [options] [-- args] run main() through the LLVM JIT
     be test [path]... [-t text] [--timeout 30s]
                                             run the functions test_* of the files *.test.bex
     be --version                            print the version
@@ -55,6 +55,8 @@ PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg
     --be-opt, --ssa           explicit forms of the default; they override --no-opt / --no-ssa
                                (--gvn and --sccp need SSA)
     -o <path>                  output file (text outputs go to stdout without it)
+
+The C compiler that links the programs is the first of cc, clang and gcc, or the one in BE_CC.
 ";
 
 struct Opts {
@@ -71,6 +73,8 @@ struct Opts {
     stdin: bool,
     /// For `be test`: the function that takes the place of `main`.
     test: Option<String>,
+    /// For the program: what comes after `--`.
+    args: Vec<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
@@ -82,7 +86,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let (mut input, mut output, mut opt, mut emit) = (None, None, 0u8, "exe".to_string());
     let (mut be_opt, mut ssa, mut gvn, mut sccp, mut stats) = (false, false, false, false, false);
     let (mut no_opt, mut no_ssa) = (false, false);
-    let (mut library, mut json, mut stdin, mut test) = (false, false, false, None);
+    let (mut library, mut json, mut stdin, mut test, mut program_args) = (false, false, false, None, Vec::new());
     while let Some(a) = it.next() {
         match a.as_str() {
             "-O0" => opt = 0,
@@ -101,6 +105,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--json" => json = true,
             "--stdin" => stdin = true,
             "--lib" => library = true,
+            "--" if cmd == "run" || cmd == "jit" => program_args = it.by_ref().cloned().collect(),
             "-o" => output = Some(PathBuf::from(it.next().ok_or("`-o` needs a path")?)),
             "--emit" => emit = it.next().ok_or("`--emit` needs a value")?.clone(),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
@@ -133,7 +138,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         gvn,
         sccp,
     };
-    Ok(Opts { cmd, input, output, opt, emit, passes, stats, library, json, stdin, test })
+    Ok(Opts { cmd, input, output, opt, emit, passes, stats, library, json, stdin, test, args: program_args })
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
@@ -299,14 +304,15 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             Ok(0)
         }
         ("jit", _) => {
-            let code = with_llvm(&module, opts.opt, |m, _| llvm::jit_main(m, opts.opt))?;
+            let run = || with_llvm(&module, opts.opt, |m, _| llvm::jit_main(m, opts.opt));
+            let code = crate::frontend::runtime::with_program_args(&opts.args, run)?;
             if opts.test.is_none() {
                 eprintln!("[be] jit: main returned {code}");
             }
             Ok((code & 0xff) as u8)
         }
         ("build", "exe") => {
-            let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension(""));
+            let out = executable_name(opts.output.clone().unwrap_or_else(|| opts.input.with_extension("")));
             build_executable(&module, opts.opt, &out)?;
             eprintln!("wrote {}", out.display());
             Ok(0)
@@ -314,17 +320,17 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         ("run", "exe") => {
             let dir = std::env::temp_dir().join(format!("be-run-{}", std::process::id()));
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let exe = dir.join("a.out");
+            let exe = dir.join(if cfg!(windows) { "a.exe" } else { "a.out" });
             let built = build_executable(&module, opts.opt, &exe);
-            let status = built.and_then(|_| Command::new(&exe).status().map_err(|e| e.to_string()));
+            let status = built.and_then(|_| Command::new(&exe).args(&opts.args).status().map_err(|e| e.to_string()));
             let _ = std::fs::remove_dir_all(&dir);
             let status = status?;
-            match status.code() {
-                Some(c) => {
+            match (status.code(), crash(&status)) {
+                (Some(c), None) => {
                     eprintln!("[be] exit code: {c}");
                     Ok(c as u8)
                 }
-                None => Err("program terminated by a signal".into()),
+                (_, why) => Err(format!("program terminated by the system: {}", why.unwrap_or_default())),
             }
         }
         (cmd, emit) => Err(format!("unsupported combination: `{cmd}` with `--emit {emit}`")),

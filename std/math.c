@@ -1,10 +1,14 @@
 /* The C side of be:math (std/math.bex). Linked only into the programs that import it. */
 #define _DEFAULT_SOURCE 1
 #define _DARWIN_C_SOURCE 1
+#define _CRT_RAND_S 1
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#if !defined(_WIN32)
 #include <time.h>
 #include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/random.h>
 #endif
@@ -57,12 +61,20 @@ void be_math_seed(int64_t n) {
 
 static uint64_t rotate(uint64_t x, int n) { return x << n | x >> (64 - n); }
 
+static int64_t entropy(void) {
+#if defined(_WIN32)
+    unsigned a = 0, b = 0;
+    rand_s(&a);
+    rand_s(&b);
+    return (int64_t)((uint64_t)a << 32 | b);
+#else
+    int64_t n;
+    return getentropy(&n, sizeof n) == 0 ? n : (int64_t)time(NULL) ^ (int64_t)getpid() << 32;
+#endif
+}
+
 static uint64_t next(void) {
-    if (!seeded) {
-        int64_t n;
-        if (getentropy(&n, sizeof n) != 0) n = (int64_t)time(NULL) ^ (int64_t)getpid() << 32;
-        be_math_seed(n);
-    }
+    if (!seeded) be_math_seed(entropy());
     uint64_t out = rotate(state[1] * 5, 7) * 9, t = state[1] << 17;
     state[2] ^= state[0];
     state[3] ^= state[1];

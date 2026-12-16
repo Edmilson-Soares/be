@@ -4,13 +4,14 @@ use super::integration::code;
 use super::*;
 
 fn at(dir: &Path, args: &[&str]) -> Output {
-    Command::new(std::fs::canonicalize(BE).unwrap()).args(args).current_dir(dir).output().unwrap()
+    Command::new(be::driver::canonicalize(Path::new(BE)).unwrap()).args(args).current_dir(dir).output().unwrap()
 }
 
 /// The output without the times, which change.
 fn clean(o: &Output) -> String {
     let text = stdout(o);
     let line = |l: &str| l.rsplit_once([' ', '(']).filter(|_| l.ends_with(" ms)") || l.ends_with(" ms]")).map_or(l.to_string(), |_| l[..l.rfind(['(', '[']).unwrap()].trim_end().to_string());
+    let line = |l: &str| if l.ends_with(".test.bex") { line(l).replace('\\', "/") } else { line(l) };
     text.lines().map(line).collect::<Vec<_>>().join("\n")
 }
 

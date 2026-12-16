@@ -9,7 +9,7 @@ A standard module is imported by name, `import math from "be:math"` or `import {
 - `src/frontend/stdlib.rs` lists the modules, and `src/frontend/runtime.rs` the C functions for the JIT.
 - The tests are in `tests/std`, for JIT and native, with the check of leaks. Where Fogu has the same function, the expected output comes from it.
 
-Still missing for the next modules: receiving a `String` or a `value, error` pair from C, and closing resources at the end of a scope (files, sockets).
+C gives text to a module in a buffer of its own (`String(p)` copies it) and an error as a message that the module puts in `error(...)`. Still missing for the next modules: closing resources at the end of a scope (files, sockets) and waiting for the system without stopping the other tasks.
 
 ## `be:math`
 
@@ -40,6 +40,109 @@ A mistake in the arguments (`factorial(-1)`, `clamp` with `lo > hi`, `mean` of a
 | `min` and `max` of any number of values or of a list | of two values |
 | `sign(2.5)` is `1.0` | `1` |
 | `choice(list)`, `shuffle(list)` | do not exist yet: `list[math.randomInt(0, len(list) - 1)]` |
+
+## `be:io`
+
+Files, folders, paths, the environment and processes, in one module. Names are UTF-8 and paths are written with `/`, also on Windows, where `\` is accepted too.
+
+| | |
+|---|---|
+| `readText(path)` `readLines(path)` | `(String, error)`, `(list<String>, error)`; the lines have no endings (`\n` or `\r\n`) |
+| `writeText(path, text)` `append(path, text)` | `writeText` creates the file or replaces it |
+| `exists` `isFile` `isDir` | `bool`; links are followed |
+| `stat(path)` | `(Stat, error)`: `size`, `isFile`, `isDir`, `modified` (ms since 1970) |
+| `list(path)` | the names inside a folder, sorted |
+| `mkdir(path)` | and those above it; an existing folder is not an error |
+| `remove(path)` `removeAll(path)` | `remove`: a file or an empty folder. A link is removed, not what it points to |
+| `copy(from, to)` `move(from, to)` | `copy` is for files; what `to` had is replaced |
+| `join(a, b)` `normalize(p)` `isAbsolute(p)` `dirname(p)` `basename(p)` `extname(p)` | only text: the file may not exist |
+| `absolute(p)` `real(p)` | from the working folder; `real` resolves links and gives an error if the file does not exist |
+| `cwd()` `chdir(path)` `tempDir()` | |
+| `env(name): String?` `setEnv(name, value)` | |
+| `args(): list<String>` | `be run app.bex -- a b`; without the name of the program |
+| `run(program, args)` | `(Output, error)`: `ok`, `code`, `stdout`, `stderr`. A code that is not 0 is not an error. No shell reads the arguments; on Windows `.bat` and `.cmd` are refused, because they cannot receive any argument safely |
+| `readLine(): String?` | `nil` at the end of the input |
+| `write(text)` `writeError(text)` | without the end of the line |
+| `exit(code)` `pid()` `cores()` `os()` `arch()` | `os`: `linux`, `macos`, `windows`; `arch`: `x86_64`, `aarch64` |
+
+- A file with a zero byte is not text, and reading it is an error. There are no binary files yet.
+- `normalize`, and so `join`, do not keep a path inside a folder: `join("data", "../x")` is `x`.
+- Reading a file, `readLine` and `run` stop all the tasks until they finish.
+- An empty list of arguments needs a type: `const none: list<String> = []`.
+
+### Differences from Fogu
+
+Fogu has `fogu:fs`, `fogu:path`, `fogu:process` and `fogu:system`. `join` has two arguments, `basename("..")` is `..` instead of nothing, and there are no streams, `glob`, `writeAtomic`, `spawn` or options for `run` yet.
+
+## `be:json`
+
+```
+import * as json from "be:json"
+
+fn main() {
+    const d = json.parse("{\"user\": {\"name\": \"Ana\", \"tags\": [\"a\", \"b\"]}}")?
+    print(d.text("user.name")?, d.text("user.tags[0]")?, d.size("user.tags")?)
+
+    let o = json.object()
+    o.setText("name", "Rui")
+    o.setInt("age", 30)
+    print(o.stringify())        // {"name":"Rui","age":30}
+}
+```
+
+A value is read with the path to it: `user.tags[0]`, `[-1]` for the last one, `["a key"]` for a key with `.` or `[`, and `""` for the value itself.
+
+| | |
+|---|---|
+| `json.parse(text)` | `(Json, error)`; the error says the line and column. Up to 200 levels |
+| `d.text(path)` `d.int(path)` `d.float(path)` `d.bool(path)` | the value and an error, if there is nothing there or it is of another type; `float` also reads an int |
+| `d.size(path)` `d.keys(path)` | of an array or object; of an object, in order |
+| `d.kind(path)` | `null`, `bool`, `int`, `float`, `text`, `array`, `object`, or `""` if there is nothing |
+| `d.has(path)` | also true for a `null` |
+| `d.get(path)` | `(Json, error)`: a copy of that part |
+| `json.object()` `json.array()` `json.ofText(x)` `ofInt` `ofFloat` `ofBool` `ofNull()` | new values |
+| `o.setText(key, x)` `setInt` `setFloat` `setBool` `setNull(key)` `o.set(key, value)` `o.remove(key)` | of an object; `set` takes the value |
+| `a.push(value)` | of an array |
+| `d.stringify()` `d.pretty()` | in one line; with two spaces for each level |
+
+- Whole numbers that fit are `int`; the others are `float`. NaN and infinity are written as `null`.
+- `set` on what is not an object, or `push` on what is not an array, ends the program.
+- A text with `\u0000` or half of a surrogate pair is an error.
+
+### Differences from Fogu
+
+Fogu gives maps and lists (`data.name`), which need values of any type. Keys keep their order, and `1e999` is an error instead of `null`.
+
+## `be:time`
+
+| | |
+|---|---|
+| `now(): int` `monotonic(): float` | ms since 1970; seconds from a fixed point, which never go back |
+| `sleep(ms)` | the other tasks go on |
+| `utc()` `local()` `at(ms)` | a `Date`: now in UTC, now in the zone of the system, and an instant in UTC |
+| `date(year, month, day, hour, minute, second)` | `(Date, error)`, in UTC |
+| `parse(text)` | `(Date, error)` from ISO 8601: `2026-11-04`, `2026-11-04 12:30`, `2026-11-04T12:30:05.25+01:00`; UTC if there is no zone |
+| `parseFormat(text, format)` | with the codes of `format` |
+| `localOffset(ms)` | minutes east of UTC in the zone of the system, at that instant |
+| `isLeapYear(year)` `daysInMonth(year, month)` | |
+| `SECOND` `MINUTE` `HOUR` `DAY` | in ms |
+
+A `Date` is an instant (`ms`) and an `offset` from UTC in minutes. It also has `year`, `month` (1 to 12), `day`, `hour`, `minute`, `second`, `millis` and `weekday` (0 is Sunday). They are for reading: changing one does not change the others.
+
+| | |
+|---|---|
+| `d.format(codes)` | `%Y %y %m %d %e %H %I %M %S %3f %p %A %a %B %b %j %V %G %u %w %z %:z %Z %s %F %T %%`, with names in English |
+| `d.iso()` | `2026-11-04T12:30:05.250Z`, or with `+01:00` |
+| `d.dayOfYear()` `d.week()` | `week` is the one of ISO 8601 |
+| `d.add(ms)` `d.addMonths(n)` `d.addYears(n)` | a new date; from 31 January, one month later is the last day of February |
+| `d.startOfDay()` `d.startOfMonth()` `d.startOfYear()` | |
+| `d.utc()` `d.local()` `d.withOffset(minutes)` | the same instant |
+
+A date keeps its offset: `addMonths` on a local date does not follow a change to summer time (`d.local()` again does). Two dates are compared by `ms`. A new date has a name before it is used: `const next = d.addMonths(1)` and then `next.iso()`.
+
+### Differences from Fogu
+
+There are no named zones (`America/Sao_Paulo`). `add({ months: 1 })` is `addMonths(1)`, `startOf("month")` is `startOfMonth()`, `toISOString()` is `utc()` and `iso()`, and the week and the day of the year are methods.
 
 ## `be:test` and `be test`
 

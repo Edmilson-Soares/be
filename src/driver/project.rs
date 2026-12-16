@@ -27,7 +27,7 @@ impl Project {
 
     /// The executable that `be build` writes.
     pub fn executable(&self) -> PathBuf {
-        self.root.join("build").join(&self.name)
+        super::executable_name(self.root.join("build").join(&self.name))
     }
 }
 
@@ -229,7 +229,7 @@ mod tests {
     fn reads_the_manifest() {
         let p = parse("# app\nname = \"hello\" # here\nversion = \"0.1.0\"\nentry = \"app.bex\"\n", Path::new("/p")).unwrap();
         assert_eq!(p.entry, Path::new("/p/app.bex"));
-        assert_eq!(p.executable(), Path::new("/p/build/hello"));
+        assert_eq!(p.executable(), Path::new("/p/build/hello").with_extension(std::env::consts::EXE_EXTENSION));
         assert_eq!(parse("name = \"a\"", Path::new("/p")).unwrap().entry, Path::new("/p/src/main.bex"));
     }
 

@@ -5,13 +5,14 @@ pub mod packages;
 pub mod project;
 pub mod semver;
 pub mod tests;
+pub mod toolchain;
 
 use crate::codegen::llvm::{self, LlvmBackend};
 use crate::ir;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::targets::TargetMachine;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Verifies the BÊ IR; an error here is a defect in the compiler, not in the program.
@@ -123,10 +124,20 @@ pub fn with_llvm<R>(
     opt: u8,
     f: impl FnOnce(&Module<'_>, &TargetMachine) -> Result<R, String>,
 ) -> Result<R, String> {
+    with_llvm_for(ir, opt, None, f)
+}
+
+/// For another target than the default one of LLVM (`Toolchain::triple`).
+pub fn with_llvm_for<R>(
+    ir: &ir::Module,
+    opt: u8,
+    triple: Option<&str>,
+    f: impl FnOnce(&Module<'_>, &TargetMachine) -> Result<R, String>,
+) -> Result<R, String> {
     let ctx = Context::create();
     let backend = LlvmBackend::new(&ctx, "be");
     backend.lower_module(ir)?;
-    let machine = llvm::target_machine(opt)?;
+    let machine = llvm::target_machine(opt, triple)?;
     llvm::prepare_module(&backend.module, &machine, opt)?;
     f(&backend.module, &machine)
 }
@@ -164,8 +175,9 @@ pub fn jit_run_passes(src: &str, opt: u8, p: &Passes) -> Result<i32, String> {
 
 /// Compiles to a native executable at `out`.
 pub fn build_executable(ir: &ir::Module, opt: u8, out: &Path) -> Result<(), String> {
+    let compiler = toolchain::find()?;
     let obj = out.with_extension("o");
-    with_llvm(ir, opt, |m, machine| llvm::write_object(m, machine, &obj))?;
+    with_llvm_for(ir, opt, compiler.triple, |m, machine| llvm::write_object(m, machine, &obj))?;
     // the C runtime is only compiled and linked when the program uses it
     let runtime = ir.funcs.iter().any(|f| f.external && f.name.starts_with("be_"))
         || ir.funcs.iter().any(|f| f.external && f.name.starts_with("__be_"));
@@ -180,7 +192,7 @@ pub fn build_executable(ir: &ir::Module, opt: u8, out: &Path) -> Result<(), Stri
     }
     let files: Vec<_> = sources.iter().map(|(extension, _)| out.with_extension(extension)).collect();
     let written = files.iter().zip(&sources).try_for_each(|(file, (_, text))| std::fs::write(file, text).map_err(|e| format!("{}: {e}", file.display())));
-    let result = written.and_then(|_| link(&obj, &files, out));
+    let result = written.and_then(|_| compiler.link(&obj, &files, out));
     let _ = std::fs::remove_file(&obj);
     for file in files {
         let _ = std::fs::remove_file(file);
@@ -188,21 +200,24 @@ pub fn build_executable(ir: &ir::Module, opt: u8, out: &Path) -> Result<(), Stri
     result
 }
 
-fn link(obj: &Path, sources: &[std::path::PathBuf], out: &Path) -> Result<(), String> {
-    let mut last = String::new();
-    for linker in ["cc", "clang", "gcc"] {
-        let mut cmd = Command::new(linker);
-        cmd.arg(obj);
-        if !sources.is_empty() {
-            cmd.arg("-O2").args(sources).arg("-lm");
-        }
-        match cmd.arg("-o").arg(out).output() {
-            Ok(o) if o.status.success() => return Ok(()),
-            Ok(o) => {
-                return Err(format!("linker `{linker}` failed:\n{}", String::from_utf8_lossy(&o.stderr)))
-            }
-            Err(e) => last = format!("could not run `{linker}`: {e}"),
-        }
+/// `canonicalize`, without the `\\?\` that Windows puts before the drive and few programs accept.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let full = std::fs::canonicalize(path)?;
+    let plain = full.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| p.as_bytes().get(1) == Some(&b':'));
+    Ok(plain.map_or(full.clone(), PathBuf::from))
+}
+
+/// The name that an executable has on this system.
+pub fn executable_name(path: PathBuf) -> PathBuf {
+    if cfg!(windows) && path.extension().is_none() { path.with_extension("exe") } else { path }
+}
+
+/// Why the system ended a process, if it did not end by itself.
+pub fn crash(status: &std::process::ExitStatus) -> Option<String> {
+    match status.code() {
+        None => Some(status.to_string()),
+        // an exception that nothing handled, such as 0xC0000005
+        Some(c) if cfg!(windows) && c as u32 >= 0xC000_0000 => Some(format!("exception {:#X}", c as u32)),
+        Some(_) => None,
     }
-    Err(format!("no linker available ({last})"))
 }

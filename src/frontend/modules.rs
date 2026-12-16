@@ -7,6 +7,7 @@
 use super::ast::*;
 use super::{check, lexer, parser, stdlib};
 use crate::diag::{Diagnostic, Span};
+use crate::driver::canonicalize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -223,7 +224,7 @@ pub fn load(src: &str, file: &str, start: Start, locate: Locate, sources: &mut S
         return Ok(program);
     }
     let mut loader = Loader { locate, roots: Vec::new(), sources, modules: Vec::new(), seen: HashMap::new(), targets: Vec::new() };
-    let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
+    let canonical = canonicalize(Path::new(file)).unwrap_or_else(|_| PathBuf::from(file));
     loader.seen.insert(canonical.clone(), None);
     loader.module(program, entry, &canonical)?;
     link(loader.modules, loader.targets, loader.sources)
@@ -323,7 +324,7 @@ impl Loader<'_> {
                     .with_note("without them it is the name of a package"));
             }
             let package = (self.locate)(name).map_err(|e| Diagnostic::new(e, span))?;
-            if let Ok(root) = std::fs::canonicalize(&package.root) {
+            if let Ok(root) = canonicalize(&package.root) {
                 if !self.roots.contains(&root) {
                     self.roots.push(root);
                 }
@@ -331,7 +332,7 @@ impl Loader<'_> {
             inner.map_or(package.entry, |inner| package.root.join(inner))
         };
         let found = if file.is_file() || file.extension().is_some() { file } else { file.with_extension("bex") };
-        let found = std::fs::canonicalize(found).map_err(|_| Diagnostic::new(format!("module '{spec}' not found"), span))?;
+        let found = canonicalize(&found).map_err(|_| Diagnostic::new(format!("module '{spec}' not found"), span))?;
         let root_of = |path: &Path| self.roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len());
         let root = if is_path(spec) { root_of(from) } else { root_of(&found) };
         if root.is_some_and(|r| !found.starts_with(r)) || (root.is_none() && !is_path(spec)) {

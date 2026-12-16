@@ -11,7 +11,7 @@ struct World {
 impl World {
     fn new(tag: &str) -> World {
         let dir = Scratch::new(tag);
-        let w = World { be: std::fs::canonicalize(BE).unwrap(), dir };
+        let w = World { be: be::driver::canonicalize(Path::new(BE)).unwrap(), dir };
         w.ok("", &["new", "app"]);
         w
     }
@@ -72,7 +72,8 @@ impl World {
     }
 
     fn url(&self, name: &str) -> String {
-        format!("git+file://{}", std::fs::canonicalize(self.dir.path(name)).unwrap().display())
+        let path = be::driver::canonicalize(&self.dir.path(name)).unwrap().display().to_string().replace('\\', "/");
+        format!("git+file:///{}", path.trim_start_matches('/'))
     }
 
     fn main(&self, text: &str) {

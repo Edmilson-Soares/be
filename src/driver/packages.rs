@@ -221,10 +221,12 @@ fn write_lock(root: &Path, lock: &Lock) -> Result<(), String> {
     done.map_err(|e| format!("{}: {e}", file.display()))
 }
 
+const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
 /// `~/.be/packages`; `BE_HOME` replaces `~/.be`.
 fn store() -> Result<PathBuf, String> {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let base = set("BE_HOME").or_else(|| set("HOME").map(|h| h.join(".be"))).ok_or("neither HOME nor BE_HOME is set")?;
+    let base = set("BE_HOME").or_else(|| set(HOME).map(|h| h.join(".be"))).ok_or_else(|| format!("neither {HOME} nor BE_HOME is set"))?;
     Ok(std::path::absolute(base).map_err(|e| e.to_string())?.join("packages"))
 }
 
@@ -318,7 +320,8 @@ fn unpack(url: &str, dir: &Path) -> Result<PathBuf, String> {
     let (file, files) = (dir.join("package.tar.gz"), dir.join("files"));
     std::fs::create_dir(&files).map_err(|e| e.to_string())?;
     run(Command::new("curl").args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o"]).arg(&file).arg("--").arg(url))?;
-    run(Command::new("tar").arg("-xzf").arg(&file).arg("-C").arg(&files))?;
+    // relative: some versions of tar take the `C:` of Windows for the name of a machine
+    run(Command::new("tar").args(["-xzf", "package.tar.gz", "-C", "files"]).current_dir(dir))?;
     let top: Vec<_> = std::fs::read_dir(&files).map_err(|e| e.to_string())?.flatten().collect();
     match &top[..] {
         [one] if one.file_type().is_ok_and(|t| t.is_dir()) => Ok(one.path()),

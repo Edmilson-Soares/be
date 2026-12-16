@@ -9,7 +9,7 @@ use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
-    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
+    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType};
 use inkwell::values::{
@@ -386,9 +386,10 @@ pub fn opt_level(n: u8) -> OptimizationLevel {
     }
 }
 
-pub fn target_machine(opt: u8) -> Result<TargetMachine, String> {
+/// `triple`: the target, if it is not the default one of this LLVM.
+pub fn target_machine(opt: u8, triple: Option<&str>) -> Result<TargetMachine, String> {
     Target::initialize_native(&InitializationConfig::default())?;
-    let triple = TargetMachine::get_default_triple();
+    let triple = triple.map_or_else(TargetMachine::get_default_triple, TargetTriple::create);
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
     target
         .create_target_machine(&triple, "generic", "", opt_level(opt), RelocMode::PIC, CodeModel::Default)
@@ -415,19 +416,81 @@ pub fn write_asm(module: &Module<'_>, machine: &TargetMachine, path: &Path) -> R
     machine.write_to_file(module, FileType::Assembly, path).map_err(|e| e.to_string())
 }
 
+/// What the generated code expects from the C library of Microsoft, which the JIT cannot find by itself.
+#[cfg(windows)]
+fn windows_symbols() {
+    use std::ffi::c_void;
+    extern "C" {
+        fn __chkstk();
+        fn memcpy(to: *mut c_void, from: *const c_void, n: usize) -> *mut c_void;
+        fn memmove(to: *mut c_void, from: *const c_void, n: usize) -> *mut c_void;
+        fn memset(to: *mut c_void, value: i32, n: usize) -> *mut c_void;
+        static _fltused: i32;
+    }
+    let symbols = [
+        (c"__chkstk", __chkstk as *const ()),
+        (c"_fltused", &raw const _fltused as *const ()),
+        (c"memcpy", memcpy as *const ()),
+        (c"memmove", memmove as *const ()),
+        (c"memset", memset as *const ()),
+    ];
+    for (name, address) in symbols {
+        unsafe { inkwell::llvm_sys::support::LLVMAddSymbol(name.as_ptr(), address as *mut _) };
+    }
+}
+
+/// A function of the C library that programs declare with `extern fn`. All come from the same one: the
+/// process has several, and what one allocates another cannot free. POSIX names have a `_` there.
+#[cfg(windows)]
+fn c_function(name: &str) -> Option<usize> {
+    use std::ffi::{c_char, c_void, CString};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    let library = unsafe { LoadLibraryA(c"ucrtbase.dll".as_ptr()) };
+    if library.is_null() {
+        return None;
+    }
+    [name.to_string(), format!("_{name}")].into_iter().find_map(|n| {
+        let n = CString::new(n).ok()?;
+        let address = unsafe { GetProcAddress(library, n.as_ptr()) };
+        (!address.is_null()).then_some(address as usize)
+    })
+}
+
 /// Runs `main` directly through the LLVM Execution Engine.
 pub fn jit_main(module: &Module<'_>, opt: u8) -> Result<i32, String> {
     Target::initialize_native(&InitializationConfig::default())?;
+    #[cfg(windows)]
+    windows_symbols();
     let ee = module.create_jit_execution_engine(opt_level(opt)).map_err(|e| e.to_string())?;
     for (name, addr) in crate::frontend::runtime::symbols() {
         if let Some(f) = module.get_function(name) {
             ee.add_global_mapping(&f, addr);
         }
     }
-    unsafe {
+    #[cfg(windows)]
+    for f in module.get_functions().filter(|f| f.count_basic_blocks() == 0) {
+        let name = f.get_name().to_string_lossy();
+        if !name.starts_with("be_") && !name.starts_with("llvm.") {
+            if let Some(address) = c_function(&name) {
+                ee.add_global_mapping(&f, address);
+            }
+        }
+    }
+    let code = unsafe {
         let main = ee
             .get_function::<unsafe extern "C" fn() -> i32>("main")
             .map_err(|e| format!("JIT: {e}"))?;
-        Ok(main.call())
+        main.call()
+    };
+    // that library has its own buffers for what the program wrote with its functions
+    #[cfg(windows)]
+    if let Some(address) = c_function("fflush") {
+        let flush: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 = unsafe { std::mem::transmute(address) };
+        unsafe { flush(std::ptr::null_mut()) };
     }
+    Ok(code)
 }

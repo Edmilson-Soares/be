@@ -1,0 +1,69 @@
+# Windows x86_64. With Cargo: Bazel is not set up for it. build.yml calls this one.
+name: windows
+
+on:
+  workflow_call:
+  push:
+    branches: [windows]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc # explicit, or llvm-sys looks for static system libraries
+      CC: clang-cl # the runtime uses functions that Microsoft's compiler does not have
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: LLVM 19 from the cache
+        id: llvm
+        uses: actions/cache@v6
+        with:
+          path: .toolchain/llvm
+          key: llvm-windows-x86_64-${{ hashFiles('scripts/setup_llvm.sh') }}
+      - name: LLVM 19
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: scripts/setup_llvm.sh
+
+      - name: Cargo cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-windows-x86_64-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-windows-x86_64-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: The programs of the examples, with MinGW and with clang
+        run: |
+          gcc -dumpmachine; clang -dumpmachine
+          status=0
+          BE_CC=gcc scripts/smoke.sh target/x86_64-pc-windows-msvc/release/be.exe || status=1
+          BE_CC=clang scripts/smoke.sh target/x86_64-pc-windows-msvc/release/be.exe || status=1
+          exit $status
+
+      - name: Test
+        run: cargo test --release --locked --no-fail-fast
+
+      - name: Test the standard modules
+        if: success() || failure()
+        run: BE=$PWD/target/x86_64-pc-windows-msvc/release/be.exe sh tests/std/run.sh
+
+      - name: Package
+        run: scripts/package.sh windows-x86_64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: be-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
