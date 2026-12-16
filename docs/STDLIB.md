@@ -49,6 +49,8 @@ Files, folders, paths, the environment and processes, in one module. Names are U
 |---|---|
 | `readText(path)` `readLines(path)` | `(String, error)`, `(list<String>, error)`; the lines have no endings (`\n` or `\r\n`) |
 | `writeText(path, text)` `append(path, text)` | `writeText` creates the file or replaces it |
+| `writeAtomic(path, text)` | the same as `writeText`, but the file has the old text or the new one, never a part, even if the power goes. For what a program cannot lose |
+| `fsync(path)` | when it returns, what was written to the file is on the disk. Of a folder, its names: after a new file or a `move` |
 | `exists` `isFile` `isDir` | `bool`; links are followed |
 | `stat(path)` | `(Stat, error)`: `size`, `isFile`, `isDir`, `modified` (ms since 1970) |
 | `list(path)` | the names inside a folder, sorted |

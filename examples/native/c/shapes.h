@@ -1,0 +1,1 @@
+#define CENTS 100

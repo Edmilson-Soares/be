@@ -96,19 +96,25 @@ fn windows_triple(machine: &str) -> Option<&'static str> {
 
 impl Toolchain {
     pub fn link(&self, object: &Path, sources: &[PathBuf], out: &Path) -> Result<(), String> {
+        self.link_with(object, sources, &[], out)
+    }
+
+    /// `native`: the arguments for the libraries of `[link]`.
+    pub(super) fn link_with(&self, object: &Path, sources: &[PathBuf], native: &[String], out: &Path) -> Result<(), String> {
         let msvc = self.triple.is_some_and(|t| t.ends_with("msvc"));
         let mut command = Command::new(&self.command);
         command.args(&self.arguments).arg(object);
+        command.args(native);
         if !sources.is_empty() {
             command.arg("-O2").args(sources);
-            if !msvc {
-                command.arg("-lm");
-            }
             if self.system == System::Windows && !msvc {
                 command.arg("-lws2_32"); // be:net; with clang, std/net.c says it
             } else if self.system == System::Linux {
                 command.arg("-pthread"); // be:net, before glibc 2.34
             }
+        }
+        if !msvc && !(sources.is_empty() && native.is_empty()) {
+            command.arg("-lm");
         }
         // the same main stack as on the other systems
         if self.system == System::Windows {
@@ -118,12 +124,70 @@ impl Toolchain {
                 command.args(["-Wl,--stack,8388608", "-static"]);
             }
         }
-        let o = command.arg("-o").arg(out).output().map_err(|e| format!("could not run `{}`: {e}", self.command))?;
+        command.arg("-o").arg(out);
+        self.run(command, "linker")
+    }
+
+    /// For the programs that take the C compiler in a variable, such as `CC`.
+    pub(super) fn command_line(&self) -> String {
+        std::iter::once(&self.command).chain(&self.arguments).map(String::as_str).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Go makes its library with the `ar` of this system, which does not know what the objects for Windows
+    /// have. With zig, another one takes its place, with an index of the functions.
+    pub(super) fn index_archive(&self, library: &Path) -> Result<(), String> {
+        if self.command != "zig" {
+            return Ok(());
+        }
+        let fail = |e: std::io::Error| format!("{}: {e}", library.display());
+        let new = library.with_extension("new.a");
+        let script = library.with_extension("ar");
+        std::fs::write(&script, format!("CREATE {}\nADDLIB {}\nSAVE\nEND\n", new.display(), library.display())).map_err(fail)?;
+        let mut command = Command::new("zig");
+        command.args(["ar", "--format=gnu", "-M"]).stdin(std::fs::File::open(&script).map_err(fail)?);
+        self.run(command, "archiver")?;
+        let _ = std::fs::remove_file(&script);
+        std::fs::rename(&new, library).map_err(fail)
+    }
+
+    /// A C file of `[link]`; `include` is the folder of its headers.
+    pub(super) fn compile(&self, source: &Path, include: &Path, out: &Path) -> Result<(), String> {
+        let mut command = Command::new(&self.command);
+        command.args(&self.arguments).args(["-O2", "-c"]).arg("-I").arg(include);
+        if self.system != System::Windows {
+            command.arg("-fPIC"); // `be jit` makes a shared library of it
+        }
+        command.arg(source).arg("-o").arg(out);
+        self.run(command, "C compiler")
+    }
+
+    /// For the JIT.
+    pub(super) fn link_shared(&self, source: &Path, native: &[String], out: &Path) -> Result<(), String> {
+        let mut command = Command::new(&self.command);
+        command.args(&self.arguments).args(super::native::shared_arguments(self.system)).arg(source).args(native).arg("-o").arg(out);
+        if !self.triple.is_some_and(|t| t.ends_with("msvc")) {
+            command.arg("-lm");
+            if self.system == System::Windows {
+                command.arg("-static");
+            }
+        }
+        self.run(command, "linker")
+    }
+
+    fn run(&self, mut command: Command, what: &str) -> Result<(), String> {
+        let o = command.output().map_err(|e| format!("could not run `{}`: {e}", self.command))?;
         if o.status.success() {
             return Ok(());
         }
         // Microsoft's linker writes its errors to stdout
-        Err(format!("linker `{}` failed:\n{}{}", self.command, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let missing = ["Undefined symbols", "undefined reference", "undefined symbol", "unresolved external"];
+        let note = if missing.iter().any(|m| text.contains(m)) {
+            "\n  no library has a function that the program declares with `extern fn`: see [link] in docs/PACKAGES.md\n"
+        } else {
+            ""
+        };
+        Err(format!("{what} `{}` failed:\n{text}{note}", self.command))
     }
 }
 

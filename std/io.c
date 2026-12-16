@@ -448,6 +448,82 @@ int64_t be_io_write(const char *path, const char *data, int64_t append) {
     return ok ? 1 : fail(path, strerror(errno));
 }
 
+/* What was written to the file, or the names in the folder, are on the disk when it returns. */
+int64_t be_io_fsync(const char *path) {
+#if defined(_WIN32)
+    if (be_io_kind(path) == 2) return 1; /* the system does it by itself for the names */
+    wchar_t *w = wide(path);
+    HANDLE f = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    int64_t ok = f != INVALID_HANDLE_VALUE || fail_last(path);
+    free(w);
+    if (!ok) return 0;
+    ok = FlushFileBuffers(f) ? 1 : fail_last(path);
+    CloseHandle(f);
+    return ok;
+#else
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return fail_last(path);
+#if defined(__APPLE__)
+    /* there, fsync leaves the data in the memory of the disk; not every file system has the other */
+    int done = fcntl(f, F_FULLFSYNC) == 0 || fsync(f) == 0;
+#else
+    int done = fsync(f) == 0;
+#endif
+    /* some file systems do not do it for folders */
+    int64_t ok = done || (errno == EINVAL && be_io_kind(path) == 2) ? 1 : fail_last(path);
+    close(f);
+    return ok;
+#endif
+}
+
+/* The file has the old text or the new one, never a part: also if the power goes. */
+int64_t be_io_write_atomic(const char *path, const char *data) {
+    static unsigned count;
+    size_t n = strlen(path), name = n;
+#if defined(_WIN32)
+    while (name && path[name - 1] != '/' && path[name - 1] != '\\' && path[name - 1] != ':') name--;
+#else
+    while (name && path[name - 1] != '/') name--;
+#endif
+    if (name == n) return fail(n ? path : "''", "is not the name of a file");
+    if (be_io_kind(path) == 2) return fail(path, strerror(EISDIR));
+    char *temporary = malloc(n + 48), *folder = malloc(name + 2);
+    if (!temporary || !folder) be_die_error("out of memory");
+    /* in the same folder, or the rename would be a copy */
+    snprintf(temporary, n + 48, "%.*s.%s.%lld-%u.tmp", (int)name, path, path + name, (long long)be_io_pid(), count++);
+    if (name) memcpy(folder, path, name);
+    strcpy(folder + name, name ? "" : ".");
+    int64_t ok = be_io_write(temporary, data, 0);
+#if !defined(_WIN32)
+    struct stat s;
+    if (ok && stat(path, &s) == 0) chmod(temporary, s.st_mode & 07777);
+#endif
+    ok = ok && be_io_fsync(temporary);
+#if defined(_WIN32)
+    if (ok) {
+        wchar_t *a = wide(temporary), *b = wide(path);
+        if (!MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ok = fail_last(path);
+        free(a);
+        free(b);
+    }
+#else
+    if (ok && rename(temporary, path) != 0) ok = fail_last(path);
+#endif
+    if (ok) {
+        ok = be_io_fsync(folder);
+    } else {
+        /* the first problem is the one to tell */
+        Text first = problem;
+        problem = (Text){0};
+        be_io_remove(temporary);
+        free(problem.at);
+        problem = first;
+    }
+    free(temporary);
+    free(folder);
+    return ok;
+}
+
 int64_t be_io_list(const char *path) {
     clear_items();
     if (!list_folder(path)) return 0;

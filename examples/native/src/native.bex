@@ -1,0 +1,18 @@
+// The only file that calls C: the others use safe functions.
+
+extern fn engine_add(a: int, b: int): int
+extern fn engine_top_word(text: str): *u8
+extern fn engine_free(text: *u8)
+extern fn shapes_circle(radius: float): int
+
+export fn add(a: int, b: int): int { unsafe { return engine_add(a, b) } }
+export fn circle(radius: float): int { unsafe { return shapes_circle(radius) } }
+
+export fn topWord(text: str): String {
+    unsafe {
+        const p = engine_top_word(text)
+        const word = String(p)      // a copy
+        engine_free(p)
+        return word
+    }
+}

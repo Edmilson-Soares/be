@@ -12,6 +12,8 @@ extern fn be_io_modified(): int
 extern fn be_io_read(path: str): int
 extern fn be_io_split_lines()
 extern fn be_io_write(path: str, text: str, append: int): int
+extern fn be_io_fsync(path: str): int
+extern fn be_io_write_atomic(path: str, text: str): int
 extern fn be_io_list(path: str): int
 extern fn be_io_mkdir(path: str): int
 extern fn be_io_remove(path: str): int
@@ -82,6 +84,18 @@ export fn writeText(path: str, text: str) {
 
 export fn append(path: str, text: str) {
     unsafe { check(be_io_write(path, text, 1))? }
+    return nil, nil
+}
+
+// What was written is on the disk, and not only in the memory of the system. Of a folder, its names.
+export fn fsync(path: str) {
+    unsafe { check(be_io_fsync(path))? }
+    return nil, nil
+}
+
+// Like writeText, but the file has the old text or the new one, never a part, even if the power goes.
+export fn writeAtomic(path: str, text: str) {
+    unsafe { check(be_io_write_atomic(path, text))? }
     return nil, nil
 }
 

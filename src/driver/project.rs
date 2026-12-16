@@ -1,7 +1,8 @@
 //! Projects: `be new`, `be init` and the `be.toml` file.
 //!
 //! `be.toml` says where a program starts, so that `be run` needs no file. It is a small subset of
-//! TOML: one `key = "value"` per line, the section `[dependencies]` (see `packages`), and comments.
+//! TOML: one `key = "value"` per line, the sections `[dependencies]` (see `packages`) and `[link]`
+//! (see `native`), and comments.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,13 +11,15 @@ pub const MANIFEST: &str = "be.toml";
 const ENTRY: &str = "src/main.bex";
 const LIBRARY: &str = "src/lib.bex";
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Project {
     pub root: PathBuf,
     pub name: String,
     pub entry: PathBuf,
     /// Name in the imports -> where it comes from.
     pub dependencies: BTreeMap<String, String>,
+    /// Name of a native library -> where it comes from.
+    pub link: BTreeMap<String, String>,
 }
 
 impl Project {
@@ -168,6 +171,7 @@ fn section_of(line: &str) -> Option<&str> {
 fn parse(text: &str, root: &Path) -> Result<Project, String> {
     let (mut name, mut entry) = (None, ENTRY.to_string());
     let mut dependencies = BTreeMap::new();
+    let mut link = BTreeMap::new();
     for e in entries(text)? {
         let fail = |message: String| Err(format!("{}: {message}", e.line));
         match (e.section, e.key) {
@@ -186,11 +190,20 @@ fn parse(text: &str, root: &Path) -> Result<Project, String> {
                 }
                 dependencies.insert(package.to_string(), e.value.to_string());
             }
-            (other, _) => return fail(format!("unknown section '[{other}]' (dependencies)")),
+            ("link", library) => {
+                // it becomes part of a path and of the arguments of the linker, such as `stdc++`
+                let valid = library.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && library.chars().all(|c| c.is_ascii_alphanumeric() || "-_+.".contains(c));
+                if !valid {
+                    return fail(format!("invalid library name '{library}'"));
+                }
+                link.insert(library.to_string(), e.value.to_string());
+            }
+            (other, _) => return fail(format!("unknown section '[{other}]' (dependencies, link)")),
         }
     }
     let name = name.ok_or("1: missing 'name'")?;
-    Ok(Project { root: root.to_path_buf(), name, entry: root.join(entry), dependencies })
+    Ok(Project { root: root.to_path_buf(), name, entry: root.join(entry), dependencies, link })
 }
 
 /// The text of `be.toml` with one dependency more, changed, or less; the rest stays as the person wrote it.
@@ -260,6 +273,15 @@ mod tests {
         assert_eq!(p.dependencies["y"], "./y");
         assert!(parse("name = \"a\"\n[dependencies]\nx = \"1\"\nx = \"2\"", Path::new("/p")).unwrap_err().starts_with("4: 'x' is repeated"));
         assert!(parse("name = \"a\"\n[deps]\nx = \"1\"", Path::new("/p")).unwrap_err().contains("unknown section"));
+    }
+
+    #[test]
+    fn libraries() {
+        let p = parse("name = \"a\"\n[link]\nstdc++ = \"system\"\nx = \"./x.c\"\n", Path::new("/p")).unwrap();
+        assert_eq!((p.link["stdc++"].as_str(), p.link["x"].as_str()), ("system", "./x.c"));
+        for bad in ["-x", "a b", "../x", ""] {
+            assert!(parse(&format!("name = \"a\"\n[link]\n{bad} = \"system\""), Path::new("/p")).unwrap_err().starts_with("3: invalid library name"), "{bad}");
+        }
     }
 
     #[test]

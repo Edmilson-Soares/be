@@ -59,6 +59,15 @@ jobs:
         if: success() || failure()
         run: BE=$PWD/target/x86_64-pc-windows-msvc/release/be.exe sh tests/std/run.sh
 
+      - name: A project with Rust and C, with MinGW and with clang
+        if: success() || failure()
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          status=0
+          BE_CC=gcc scripts/native.sh target/x86_64-pc-windows-msvc/release/be.exe || status=1
+          BE_CC=clang scripts/native.sh target/x86_64-pc-windows-msvc/release/be.exe || status=1
+          exit $status
+
       - name: Package
         run: scripts/package.sh windows-x86_64
 

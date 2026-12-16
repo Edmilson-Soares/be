@@ -54,11 +54,60 @@ import * as extra from "greet/src/extra" // another file of the package
 
 Names with `-` are fine in an import (`from "my-lib"`). A file of a package cannot import by path anything outside it.
 
+## Code in C, Rust, Zig, Go and other languages
+
+`extern fn` declares a function with the C calling convention, and `[link]` says which library has it:
+
+```
+# be.toml
+[link]
+engine = "./engine"        # a folder with Cargo.toml: Rust
+count = "./count.zig"      # Zig
+calc = "./calc"            # a folder with go.mod: Go
+shapes = "./c"             # a folder with .c files; "./c/shapes.c" is only one
+old = "./libs/libold.a"    # a static library, of any language
+sqlite3 = "system"         # a library of the machine, by its name
+greet = "package"          # allows the native code of a downloaded package
+```
+
+```
+// engine/src/lib.rs
+#[no_mangle]
+pub extern "C" fn engine_add(a: i64, b: i64) -> i64 { a + b }
+```
+
+```
+// src/main.bex
+extern fn engine_add(a: int, b: int): int
+
+fn main() {
+    unsafe { print(engine_add(2, 3)) }
+}
+```
+
+| | What the library writes |
+|---|---|
+| Rust | `#[no_mangle] pub extern "C" fn add(a: i64, b: i64) -> i64` |
+| Zig | `export fn add(a: i64, b: i64) i64` |
+| Go | `//export add` before `func add(a int64, b int64) int64`, with `import "C"` and an empty `func main()` |
+| C++ | `extern "C" long long add(long long a, long long b)`, in a static library |
+
+There is no `extern "rust"` nor `extern "go"`: languages have no fixed way to call their own functions, and all of them use the C convention to talk to the others. The types on each side must match (`int` is `i64`, `float` is `f64`, `str` is a `const char *`, text from C is `*u8`); nobody checks it. `docs/M2.md` has the rules, and `examples/native` a complete project with Rust and C.
+
+- It works in `be run`, `be jit`, `be build` and `be test`. `be check` compiles no library.
+- Rust needs `cargo`, and nothing in `Cargo.toml` besides the package: the kind of library is chosen by `be`. C needs the compiler that already links the programs, and is compiled with `-O2` and the folder as the place of its headers.
+- What is compiled stays in `build/native/`, and is compiled again when a file of the folder changes.
+- Zig needs `zig`, and Go needs `go`. A program has at most one Go library: each one brings a complete Go runtime, with its threads and garbage collector. On Windows, Go needs MinGW-w64.
+- While one of these functions runs, the other tasks of BÊ wait.
+- A `system` library is searched with `pkg-config`, if it knows the name, and else with `-l<name>`.
+- With `be build --target`, each library must exist for that system: C is compiled for it; Rust needs `rustup target add <target>`; Zig and Go do it by themselves.
+- The native code of a package from git or an archive is not built until the project allows it, because to compile Rust runs programs of its author. A package cannot use files outside it.
+
 ## `be.lock` and the store
 
 `be.lock` has the source, the commit and the SHA-256 of the files of each package, also of those that other packages ask for. Keep it in git. The files are in `~/.be/packages/<name>@<commit>` (`BE_HOME` replaces `~/.be`), shared by all projects. `be install` verifies them against the lock. Local folders are not verified.
 
-- Nothing of a package is executed when it is installed.
+- Nothing of a package is executed when it is installed, and its native code is only compiled if the project allows it (`[link]`).
 - `be run`, `build` and `check` never use the network: a missing package says `run 'be install'`.
 - Private repositories use the credentials that git already has; nothing is asked, and a URL with a password is refused.
 - Each name has one version in a project. What the project asks for wins, then the first package that asks; a different version gives a warning. Two different repositories with the same name are an error, until the project chooses one.

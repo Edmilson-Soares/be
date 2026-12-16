@@ -178,6 +178,10 @@ pub fn run(args: &[String]) -> Result<bool, String> {
             (_, filter) => format!("no test has '{filter}' in its name"),
         });
     }
+    // once for all: the tests run at the same time
+    for folder in tests.iter().map(|t| Path::new(&t.file)).collect::<std::collections::BTreeSet<_>>() {
+        super::native::prepare(folder)?;
+    }
     let start = Instant::now();
     let failed = run_all(&tests, options.timeout)?;
     let broken = if broken > 0 { format!(", {broken} file(s) that do not compile") } else { String::new() };

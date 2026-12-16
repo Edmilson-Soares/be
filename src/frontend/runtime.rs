@@ -40,11 +40,11 @@ symbols!(
     be_math_sqrt, be_math_tan, be_math_tanh, be_math_trunc, be_math_ushr,
     // be:io
     be_io_arch, be_io_args, be_io_argument, be_io_basename, be_io_chdir, be_io_command, be_io_copy,
-    be_io_cores, be_io_cwd, be_io_dirname, be_io_env, be_io_exit, be_io_exit_code, be_io_extname,
+    be_io_cores, be_io_cwd, be_io_dirname, be_io_env, be_io_exit, be_io_exit_code, be_io_extname, be_io_fsync,
     be_io_is_absolute, be_io_item, be_io_item_count, be_io_kind, be_io_list, be_io_mkdir, be_io_modified,
     be_io_move, be_io_normalize, be_io_os, be_io_pid, be_io_print, be_io_problem, be_io_read, be_io_read_line,
     be_io_real, be_io_remove, be_io_remove_all, be_io_run, be_io_set_env, be_io_size, be_io_split_lines,
-    be_io_stderr, be_io_temp_dir, be_io_text, be_io_write,
+    be_io_stderr, be_io_temp_dir, be_io_text, be_io_write, be_io_write_atomic,
     // be:json
     be_json_fail, be_json_integer, be_json_next, be_json_number, be_json_out, be_json_out_line,
     be_json_out_raw, be_json_out_start, be_json_out_text, be_json_path, be_json_problem, be_json_start,

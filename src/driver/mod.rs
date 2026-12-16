@@ -5,6 +5,7 @@ pub mod packages;
 pub mod project;
 pub mod semver;
 pub mod tests;
+pub mod native;
 mod target;
 pub mod toolchain;
 
@@ -180,12 +181,13 @@ pub fn jit_run_passes(src: &str, opt: u8, p: &Passes) -> Result<i32, String> {
 
 /// Compiles to a native executable at `out`.
 pub fn build_executable(ir: &ir::Module, opt: u8, out: &Path) -> Result<(), String> {
-    build_executable_for(ir, opt, None, out)
+    build_executable_for(ir, opt, None, None, out)
 }
 
-/// For another system or processor (`--target`).
-fn build_executable_for(ir: &ir::Module, opt: u8, target: Option<&'static target::Target>, out: &Path) -> Result<(), String> {
+/// For another system or processor (`--target`), with the libraries of the project that has `input`.
+fn build_executable_for(ir: &ir::Module, opt: u8, target: Option<&'static target::Target>, input: Option<&Path>, out: &Path) -> Result<(), String> {
     let compiler = toolchain::find_for(target)?;
+    let native = input.map_or(Ok(Vec::new()), |i| native::for_program(ir, i, &compiler, target))?;
     let obj = out.with_extension("o");
     with_llvm_for(ir, opt, compiler.triple, |m, machine| llvm::write_object(m, machine, &obj))?;
     // the C runtime is only compiled and linked when the program uses it
@@ -202,7 +204,7 @@ fn build_executable_for(ir: &ir::Module, opt: u8, target: Option<&'static target
     }
     let files: Vec<_> = sources.iter().map(|(extension, _)| out.with_extension(extension)).collect();
     let written = files.iter().zip(&sources).try_for_each(|(file, (_, text))| std::fs::write(file, text).map_err(|e| format!("{}: {e}", file.display())));
-    let result = written.and_then(|_| compiler.link(&obj, &files, out));
+    let result = written.and_then(|_| compiler.link_with(&obj, &files, &native, out));
     let _ = std::fs::remove_file(&obj);
     for file in files {
         let _ = std::fs::remove_file(file);
