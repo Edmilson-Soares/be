@@ -1,0 +1,17 @@
+// `while true` without `break` does not need a `return` after it
+fn next(n: int): int {
+    let i = n
+    while true {
+        i += 1
+        if i % 7 == 0 { return i }
+    }
+}
+fn main() {
+    print(next(1), next(7))
+    let i = 0
+    while true {
+        i += 1
+        if i == 3 { break }
+    }
+    print(i)
+}

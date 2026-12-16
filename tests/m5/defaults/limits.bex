@@ -1,0 +1,16 @@
+const MOST = 10
+const NAME: String = "none"
+const PLACES: list<int> = [1, 2]
+
+fn half(n: int): int { return n / 2 }
+
+// the default values are of this module, wherever `new` is
+export struct Limits {
+    most: int = MOST * 2
+    low: int = half(MOST)
+    name: String = String(NAME)
+    first: int = PLACES[1]
+    f: fn(int): int = fn(x) { return x + MOST }
+}
+
+export fn make(): Limits { return new Limits() }

@@ -606,7 +606,9 @@ impl Parser {
             return self.if_stmt();
         } else if self.eat_word("while") {
             let cond = self.expr()?;
-            StmtKind::While { cond, body: self.block()? }
+            let body = self.block()?;
+            // the checker knows that it only ends with `break`
+            if matches!(cond.kind, ExprKind::Bool(true)) { StmtKind::Loop { body } } else { StmtKind::While { cond, body } }
         } else if self.is_word("loop") && matches!(self.peek_at(1), Tok::Punct("{")) {
             self.bump();
             StmtKind::Loop { body: self.block()? }

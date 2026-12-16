@@ -1,0 +1,8 @@
+struct Sum { total: int = 0
+    add(n: int) { self.total += n } }
+struct Box { sums: list<Sum> = []
+    more() { self.sums[0].add(1) } }
+fn main() {
+    const b = new Box()
+    b.more()
+}
