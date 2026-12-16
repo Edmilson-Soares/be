@@ -210,6 +210,8 @@ pub struct Program {
     pub modules: Vec<String>,
     /// Names used in the functions without a name: a top-level variable with one of them is a global.
     pub inner_names: std::collections::HashSet<String>,
+    /// The `const` of the imported modules: text in them is copied by who reads it, and never moved.
+    pub constants: std::collections::HashSet<String>,
 }
 
 /// `import d from "p"`, `import * as n from "p"`, `import { a, b as c } from "p"`.

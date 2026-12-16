@@ -1,0 +1,2 @@
+export const RED: String = "red"
+export const BOTH: String = RED + "+blue"

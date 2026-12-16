@@ -92,6 +92,8 @@ fn dead() -> State {
 struct Func<'a> {
     locals: &'a [(String, Type)],
     signatures: &'a [Vec<Type>],
+    /// Globals with the text of a `const` of an imported module.
+    constants: &'a HashSet<usize>,
     /// `String` globals.
     volatile: &'a HashSet<usize>,
     globals: &'a [Type],
@@ -113,6 +115,7 @@ pub fn check(p: &mut TProgram) -> R<()> {
     // reading a global `String` always gives a copy: it is never borrowed
     let volatile: HashSet<usize> = (0..p.globals.len()).filter(|&g| p.globals[g] == Type::String).collect();
     let globals = p.globals.clone();
+    let constants = p.constants.clone();
     for f in p.functions.iter_mut().chain(std::iter::once(&mut p.main)) {
         let refs = f
             .params
@@ -135,6 +138,7 @@ pub fn check(p: &mut TProgram) -> R<()> {
             signatures: &signatures,
             volatile: &volatile,
             globals: &globals,
+            constants: &constants,
             ret: match f.ret {
                 Type::Fallible(t) => *t,
                 t => t,
@@ -673,6 +677,12 @@ impl Func<'_> {
                 }
             }
             TKind::Load(Place::Global(g)) => {
+                if consume && self.constants.contains(g) {
+                    // who reads it receives a copy
+                    let read = TExpr { kind: TKind::Load(Place::Global(*g)), ty: e.ty, span };
+                    e.kind = TKind::Convert(Box::new(read));
+                    return Ok(());
+                }
                 if consume {
                     return Err(Diagnostic::new("cannot move out of a variable that functions use", span)
                         .with_note("copy it with String(...)"));

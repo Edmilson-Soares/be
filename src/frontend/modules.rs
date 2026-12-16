@@ -461,6 +461,7 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
         prelude,
         modules: modules.iter().map(|m| m.path.clone()).collect(),
         inner_names: HashSet::new(),
+        constants: HashSet::new(),
     };
     let mut externs: HashMap<String, String> = HashMap::new();
     let mut mains: Vec<Vec<Stmt>> = Vec::new();
@@ -514,6 +515,12 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
         let mut p = modules[m].program.clone();
         let uses = r.program(&mut p)?;
         all.inner_names.extend(r.inner_names.take());
+        if m != entry {
+            all.constants.extend(p.main.iter().filter_map(|s| match &s.kind {
+                StmtKind::Let { name, mutable: false, .. } => Some(name.clone()),
+                _ => None,
+            }));
+        }
         // of the standard modules, only what is used goes into the program; the checker looks for the
         // functions of the prelude by itself
         if modules[m].standard && prelude != Some(m) {

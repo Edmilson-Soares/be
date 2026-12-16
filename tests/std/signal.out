@@ -1,0 +1,8 @@
+job abc
+3
+once 1
+SIGUSR1
+SIGHUP
+no more
+held 8
+true 6

@@ -2,6 +2,7 @@
 
 pub mod io;
 pub mod process;
+pub mod signal;
 
 use std::ffi::OsString;
 use std::io::Error;
