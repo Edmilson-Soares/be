@@ -3,6 +3,7 @@
 use super::{name, path_text, reason};
 use crate::buffer::Buffer;
 use crate::global::Global;
+use crate::runtime::{self, bytes::view};
 use crate::runtime::output::{be_flush, Stream};
 use crate::runtime::text::{bytes, Str};
 use std::ffi::{c_int, OsString};
@@ -104,20 +105,29 @@ pub unsafe extern "C" fn be_io_kind(p: Str) -> i64 {
     }
 }
 
-fn read(p: &[u8], out: &mut Vec<u8>) -> Done {
+fn read(p: &[u8], out: &mut Vec<u8>, binary: bool) -> Done {
     if path(p).is_dir() {
         return Err(problem(p, "is a folder"));
     }
     out.clear();
     File::open(path(p)).at(p)?.read_to_end(out).at(p)?;
-    if out.contains(&0) {
-        return Err(problem(p, "is not text: it has a zero byte"));
+    if !binary && out.contains(&0) {
+        return Err(problem(p, "is not text: it has a zero byte (readBytes takes any file)"));
     }
     Ok(())
 }
 #[no_mangle]
 pub unsafe extern "C" fn be_io_read(p: Str) -> i64 {
-    tell(read(bytes(p), &mut TEXT.get().0))
+    tell(read(bytes(p), &mut TEXT.get().0, false))
+}
+/// A file with any bytes; `be_io_data` gives them.
+#[no_mangle]
+pub unsafe extern "C" fn be_io_read_bytes(p: Str) -> i64 {
+    tell(read(bytes(p), &mut TEXT.get().0, true))
+}
+#[no_mangle]
+pub unsafe extern "C" fn be_io_data() -> i64 {
+    runtime::bytes::new(&std::mem::take(&mut TEXT.get().0))
 }
 
 /// The lines of what was read, without their endings.
@@ -136,8 +146,8 @@ fn write(p: &[u8], data: &[u8], append: bool) -> Done {
     options.open(path(p)).and_then(|mut f| f.write_all(data)).at(p)
 }
 #[no_mangle]
-pub unsafe extern "C" fn be_io_write(p: Str, data: Str, append: i64) -> i64 {
-    tell(write(bytes(p), bytes(data), append != 0))
+pub unsafe extern "C" fn be_io_write(p: Str, data: i64, append: i64) -> i64 {
+    tell(write(bytes(p), view(data), append != 0))
 }
 
 /// What was written to the file, or the names in the folder, are on the disk when it returns.
@@ -202,8 +212,8 @@ fn write_atomic(p: &[u8], data: &[u8]) -> Done {
     sync(if folder.is_empty() { b"." } else { folder })
 }
 #[no_mangle]
-pub unsafe extern "C" fn be_io_write_atomic(p: Str, data: Str) -> i64 {
-    tell(write_atomic(bytes(p), bytes(data)))
+pub unsafe extern "C" fn be_io_write_atomic(p: Str, data: i64) -> i64 {
+    tell(write_atomic(bytes(p), view(data)))
 }
 
 fn names(p: &[u8]) -> Done<Vec<Vec<u8>>> {

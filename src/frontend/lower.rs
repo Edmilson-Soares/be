@@ -34,7 +34,7 @@ fn code(t: Type) -> &'static str {
         Type::Optional(inner) if inner.is_owned() => code(*inner),
         Type::Optional(_) => "i64",
         Type::Ref(..) | Type::Ptr(..) => "p",
-        Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) => "i64",
+        Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Bytes => "i64",
         Type::Unit | Type::Unknown => "v",
     }
 }
@@ -61,7 +61,7 @@ fn ir_ty(t: Type) -> Ty {
     match t {
         // all integers and `char` take 64 bits in the IR; the range is checked
         // addresses travel as integers
-        Type::Int | Type::Sized(_) | Type::Char | Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Chan(_) | Type::Fn(_) => Ty::I64,
+        Type::Int | Type::Sized(_) | Type::Char | Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Bytes | Type::Chan(_) | Type::Fn(_) => Ty::I64,
         Type::Float | Type::F32 => Ty::F64,
         Type::Bool => Ty::Bool,
         Type::Str | Type::String | Type::Error => Ty::Str,
@@ -403,6 +403,10 @@ impl FnLower<'_> {
                 }
                 self.poke(value.ty, addr, v);
             }
+            TStmt::SetIndex(obj, index, value) if obj.ty == Type::Bytes => {
+                let args = [obj, index, value].map(|e| self.expr(e)).to_vec();
+                self.rt("be_bytes_set", &[Ty::I64, Ty::I64, Ty::I64], Ty::Unit, args);
+            }
             TStmt::SetIndex(obj, index, value) => {
                 let mark = self.held.len();
                 // from left to right; the place is looked up last, because the value can change the list
@@ -631,6 +635,9 @@ impl FnLower<'_> {
                 let (callee, name) = self.map_function(t, false);
                 self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
             }
+            Type::Bytes => {
+                self.rt("be_bytes_free", &[Ty::I64], Ty::Unit, vec![v]);
+            }
             _ => {
                 self.rt("be_str_drop", &[Ty::Str], Ty::Unit, vec![v]);
             }
@@ -643,6 +650,7 @@ impl FnLower<'_> {
             Type::Optional(inner) if inner.is_owned() => self.copy(*inner, v),
             Type::Optional(_) => self.rt("be_opt_copy", &[Ty::I64], Ty::I64, vec![v]),
             Type::String | Type::Error => self.rt("be_str_maybe_copy", &[Ty::Str], Ty::Str, vec![v]),
+            Type::Bytes => self.rt("be_bytes_copy", &[Ty::I64], Ty::I64, vec![v]),
             Type::Chan(_) | Type::Fn(_) => {
                 self.share(t, v.clone());
                 v
@@ -1366,6 +1374,7 @@ impl FnLower<'_> {
                 self.cur = end;
                 Value::Unit
             }
+            Type::Bytes => self.rt("be_print_bytes", &[Ty::I64], Ty::Unit, vec![v]),
             Type::Error => self.rt("be_print_error", &[Ty::Str], Ty::Unit, vec![v]),
             Type::Sized(IntKind::U64 | IntKind::Usize) => self.rt("be_print_uint", &[Ty::I64], Ty::Unit, vec![v]),
             Type::Char => self.rt("be_print_char", &[Ty::I64], Ty::Unit, vec![v]),
@@ -1512,6 +1521,7 @@ impl FnLower<'_> {
                 let empty = self.m.string("");
                 self.rt("be_str_copy", &[Ty::Str], Ty::Str, vec![empty])
             }
+            Type::Bytes => self.rt("be_bytes_zeros", &[Ty::I64], Ty::I64, vec![Value::ConstInt(0, Ty::I64)]),
             Type::Error => self.rt("be_str_none", &[], Ty::Str, vec![]),
             Type::Optional(inner) => self.none(*inner),
             _ => Value::ConstInt(0, Ty::I64),
@@ -1749,6 +1759,11 @@ impl FnLower<'_> {
                 self.held.pop();
                 h
             }
+            TKind::Index(object, index) if object.ty == Type::Bytes => {
+                let h = self.expr(object);
+                let i = self.expr(index);
+                self.rt("be_bytes_get", &[Ty::I64, Ty::I64], Ty::I64, vec![h, i])
+            }
             TKind::Index(list, index) => {
                 let addr = self.at(list, index);
                 self.peek(e.ty, addr)
@@ -1841,6 +1856,18 @@ impl FnLower<'_> {
                 let i = self.expr(i);
                 let Type::Map(key, _) = map.ty else { unreachable!("checked: a map") };
                 self.map_key(h, *key, i)
+            }
+            TKind::Push(object, value) if object.ty == Type::Bytes => {
+                let h = self.expr(object);
+                let v = self.expr(value);
+                if value.ty == Type::Int {
+                    self.rt("be_bytes_push", &[Ty::I64, Ty::I64], Ty::Unit, vec![h, v]);
+                } else {
+                    let other = self.peek(Type::Bytes, v.clone());
+                    self.rt("be_bytes_append", &[Ty::I64, Ty::I64], Ty::Unit, vec![h, other]);
+                    self.release(value, v);
+                }
+                Value::Unit
             }
             TKind::Push(list, value) => {
                 let h = self.expr(list);
@@ -1941,6 +1968,8 @@ impl FnLower<'_> {
                     self.rt("be_chan_len", &[Ty::I64], Ty::I64, vec![v.clone()])
                 } else if matches!(a.ty, Type::Map(..)) {
                     self.rt("be_map_len", &[Ty::I64], Ty::I64, vec![v.clone()])
+                } else if a.ty == Type::Bytes {
+                    self.rt("be_bytes_len", &[Ty::I64], Ty::I64, vec![v.clone()])
                 } else if a.ty.element().is_some() {
                     self.rt("be_list_len", &[Ty::I64], Ty::I64, vec![v.clone()])
                 } else {
@@ -2021,6 +2050,14 @@ impl FnLower<'_> {
         let u64t = Type::Sized(IntKind::U64);
         if let (Ptr(..), String) = (from, to) {
             return self.rt("be_str_from_ptr", &[Ty::I64], Ty::Str, vec![v]);
+        }
+        match (from, to) {
+            (Bytes, _) => return v,
+            (Sized(IntKind::Usize), Bytes) => return v,
+            (t, Bytes) if t.is_text() => return self.rt("be_bytes_from_text", &[Ty::Str], Ty::I64, vec![v]),
+            (Int, Bytes) => return self.rt("be_bytes_zeros", &[Ty::I64], Ty::I64, vec![v]),
+            (_, Bytes) => return self.rt("be_bytes_from_list", &[Ty::I64], Ty::I64, vec![v]),
+            _ => {}
         }
         if from == Error {
             return self.rt("be_error_text", &[Ty::Str], Ty::Str, vec![v]);
@@ -2112,6 +2149,11 @@ impl FnLower<'_> {
             _ => "pow",
         };
         match ty {
+            Type::Bytes => {
+                let same = self.rt("be_bytes_equal", &[Ty::I64, Ty::I64], Ty::I64, vec![x, y]);
+                let wanted = if op == Eq { CmpKind::Ne } else { CmpKind::Eq };
+                self.cmp(wanted, Ty::I64, same, Value::ConstInt(0, Ty::I64))
+            }
             Type::Str | Type::String => match cmp {
                 Some(k) => {
                     let r = self.rt("be_str_cmp", &[Ty::Str, Ty::Str], Ty::I64, vec![x, y]);

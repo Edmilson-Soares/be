@@ -18,6 +18,19 @@ extern fn be_text_replace(s: str, old: str, by: str)
 extern fn be_text_repeat(s: str, n: int)
 extern fn be_text_slice(s: str, from: int, to: int)
 extern fn be_text_pad(s: str, n: int, by: str, start: int)
+extern fn be_bytes_problem(): *u8
+extern fn be_bytes_decode(s: str, encoding: str): usize
+extern fn be_bytes_text(b: usize, encoding: str): *u8
+extern fn be_bytes_clear(b: usize)
+extern fn be_bytes_fill(b: usize, v: int)
+extern fn be_bytes_slice(b: usize, from: int, to: int): usize
+extern fn be_bytes_find(b: usize, part: usize, from: int): int
+extern fn be_bytes_starts(b: usize, part: usize): int
+extern fn be_bytes_ends(b: usize, part: usize): int
+extern fn be_bytes_read(b: usize, at: int, size: int, signed: int, big: int): int
+extern fn be_bytes_write(b: usize, at: int, size: int, signed: int, v: int, big: int)
+extern fn be_bytes_read_float(b: usize, at: int, size: int, big: int): float
+extern fn be_bytes_write_float(b: usize, at: int, size: int, v: float, big: int)
 extern fn be_text_begin()
 extern fn be_text_add(s: str)
 
@@ -238,3 +251,99 @@ fn list_sort_by(l, f) {
     for i in order { all.push(be_copy(l[i])) }
     return all
 }
+
+// The methods of bytes, and `bytes(text, encoding)`. `be_handle(b)` is what a native function takes,
+// and `be_own(h)` the new bytes that it gives.
+fn bytes_decode(s: str, encoding: str): (bytes, error) {
+    unsafe {
+        const made = be_bytes_decode(s, encoding)
+        if made == 0 { return nil, error(String(be_bytes_problem())) }
+        return be_own(made), nil
+    }
+}
+// What is not UTF-8 becomes U+FFFD, and so does a zero, which a text cannot have.
+fn bytes_text(b: &bytes): String { return bytes_text_to(b, "utf8") }
+fn bytes_text_to(b: &bytes, encoding: str): String { unsafe { return String(be_bytes_text(be_handle(b), encoding)) } }
+fn bytes_hex(b: &bytes): String { return bytes_text_to(b, "hex") }
+fn bytes_base64(b: &bytes): String { return bytes_text_to(b, "base64") }
+fn bytes_to_list(b: &bytes): list<int> {
+    let all: list<int> = []
+    for x in b { all.push(x) }
+    return all
+}
+fn bytes_clear(b: &mut bytes) { unsafe { be_bytes_clear(be_handle(b)) } }
+fn bytes_fill(b: &mut bytes, value: int) { unsafe { be_bytes_fill(be_handle(b), value) } }
+fn bytes_slice(b: &bytes, from: int): bytes { return bytes_slice_to(b, from, len(b)) }
+fn bytes_slice_to(b: &bytes, from: int, to: int): bytes {
+    unsafe { return be_own(be_bytes_slice(be_handle(b), from, to)) }
+}
+fn bytes_concat(b: &bytes, other: &bytes): bytes {
+    let all = be_copy(b)
+    all.append(other)
+    return all
+}
+fn bytes_reverse(b: &bytes): bytes {
+    const n = len(b)
+    let all = bytes(n)
+    for i, x in b { all[n - 1 - i] = x }
+    return all
+}
+// -1 if it is not there.
+fn bytes_index_of(b: &bytes, part: &bytes): int { return bytes_index_of_to(b, part, 0) }
+fn bytes_index_of_to(b: &bytes, part: &bytes, from: int): int {
+    unsafe { return be_bytes_find(be_handle(b), be_handle(part), from) }
+}
+fn bytes_contains(b: &bytes, part: &bytes): bool { return bytes_index_of_to(b, part, 0) >= 0 }
+fn bytes_starts_with(b: &bytes, part: &bytes): bool { unsafe { return be_bytes_starts(be_handle(b), be_handle(part)) != 0 } }
+fn bytes_ends_with(b: &bytes, part: &bytes): bool { unsafe { return be_bytes_ends(be_handle(b), be_handle(part)) != 0 } }
+// With an empty `by`, all of it.
+fn bytes_split(b: &bytes, by: &bytes): list<bytes> {
+    let all: list<bytes> = []
+    let from = 0
+    while len(by) > 0 {
+        const at = bytes_index_of_to(b, by, from)
+        if at < 0 { break }
+        all.push(bytes_slice_to(b, from, at))
+        from = at + len(by)
+    }
+    all.push(bytes_slice_to(b, from, len(b)))
+    return all
+}
+
+// A number at a position, from its smallest byte unless `big`.
+fn bytes_read_u8(b: &bytes, at: int): int { return bytes_read_u8_to(b, at, false) }
+fn bytes_read_u8_to(b: &bytes, at: int, big: bool): int { unsafe { return be_bytes_read(be_handle(b), at, 1, 0, int(big)) } }
+fn bytes_write_u8(b: &mut bytes, at: int, value: int) { bytes_write_u8_to(b, at, value, false) }
+fn bytes_write_u8_to(b: &mut bytes, at: int, value: int, big: bool) { unsafe { be_bytes_write(be_handle(b), at, 1, 0, value, int(big)) } }
+fn bytes_read_i8(b: &bytes, at: int): int { return bytes_read_i8_to(b, at, false) }
+fn bytes_read_i8_to(b: &bytes, at: int, big: bool): int { unsafe { return be_bytes_read(be_handle(b), at, 1, 1, int(big)) } }
+fn bytes_write_i8(b: &mut bytes, at: int, value: int) { bytes_write_i8_to(b, at, value, false) }
+fn bytes_write_i8_to(b: &mut bytes, at: int, value: int, big: bool) { unsafe { be_bytes_write(be_handle(b), at, 1, 1, value, int(big)) } }
+fn bytes_read_u16(b: &bytes, at: int): int { return bytes_read_u16_to(b, at, false) }
+fn bytes_read_u16_to(b: &bytes, at: int, big: bool): int { unsafe { return be_bytes_read(be_handle(b), at, 2, 0, int(big)) } }
+fn bytes_write_u16(b: &mut bytes, at: int, value: int) { bytes_write_u16_to(b, at, value, false) }
+fn bytes_write_u16_to(b: &mut bytes, at: int, value: int, big: bool) { unsafe { be_bytes_write(be_handle(b), at, 2, 0, value, int(big)) } }
+fn bytes_read_i16(b: &bytes, at: int): int { return bytes_read_i16_to(b, at, false) }
+fn bytes_read_i16_to(b: &bytes, at: int, big: bool): int { unsafe { return be_bytes_read(be_handle(b), at, 2, 1, int(big)) } }
+fn bytes_write_i16(b: &mut bytes, at: int, value: int) { bytes_write_i16_to(b, at, value, false) }
+fn bytes_write_i16_to(b: &mut bytes, at: int, value: int, big: bool) { unsafe { be_bytes_write(be_handle(b), at, 2, 1, value, int(big)) } }
+fn bytes_read_u32(b: &bytes, at: int): int { return bytes_read_u32_to(b, at, false) }
+fn bytes_read_u32_to(b: &bytes, at: int, big: bool): int { unsafe { return be_bytes_read(be_handle(b), at, 4, 0, int(big)) } }
+fn bytes_write_u32(b: &mut bytes, at: int, value: int) { bytes_write_u32_to(b, at, value, false) }
+fn bytes_write_u32_to(b: &mut bytes, at: int, value: int, big: bool) { unsafe { be_bytes_write(be_handle(b), at, 4, 0, value, int(big)) } }
+fn bytes_read_i32(b: &bytes, at: int): int { return bytes_read_i32_to(b, at, false) }
+fn bytes_read_i32_to(b: &bytes, at: int, big: bool): int { unsafe { return be_bytes_read(be_handle(b), at, 4, 1, int(big)) } }
+fn bytes_write_i32(b: &mut bytes, at: int, value: int) { bytes_write_i32_to(b, at, value, false) }
+fn bytes_write_i32_to(b: &mut bytes, at: int, value: int, big: bool) { unsafe { be_bytes_write(be_handle(b), at, 4, 1, value, int(big)) } }
+fn bytes_read_i64(b: &bytes, at: int): int { return bytes_read_i64_to(b, at, false) }
+fn bytes_read_i64_to(b: &bytes, at: int, big: bool): int { unsafe { return be_bytes_read(be_handle(b), at, 8, 1, int(big)) } }
+fn bytes_write_i64(b: &mut bytes, at: int, value: int) { bytes_write_i64_to(b, at, value, false) }
+fn bytes_write_i64_to(b: &mut bytes, at: int, value: int, big: bool) { unsafe { be_bytes_write(be_handle(b), at, 8, 1, value, int(big)) } }
+fn bytes_read_f32(b: &bytes, at: int): float { return bytes_read_f32_to(b, at, false) }
+fn bytes_read_f32_to(b: &bytes, at: int, big: bool): float { unsafe { return be_bytes_read_float(be_handle(b), at, 4, int(big)) } }
+fn bytes_write_f32(b: &mut bytes, at: int, value: float) { bytes_write_f32_to(b, at, value, false) }
+fn bytes_write_f32_to(b: &mut bytes, at: int, value: float, big: bool) { unsafe { be_bytes_write_float(be_handle(b), at, 4, value, int(big)) } }
+fn bytes_read_f64(b: &bytes, at: int): float { return bytes_read_f64_to(b, at, false) }
+fn bytes_read_f64_to(b: &bytes, at: int, big: bool): float { unsafe { return be_bytes_read_float(be_handle(b), at, 8, int(big)) } }
+fn bytes_write_f64(b: &mut bytes, at: int, value: float) { bytes_write_f64_to(b, at, value, false) }
+fn bytes_write_f64_to(b: &mut bytes, at: int, value: float, big: bool) { unsafe { be_bytes_write_float(be_handle(b), at, 8, value, int(big)) } }

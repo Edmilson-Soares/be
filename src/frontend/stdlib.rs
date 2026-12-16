@@ -40,6 +40,9 @@ pub const METHODS: &[&str] = &[
     "upper", "lower", "trim", "trim_start", "trim_end", "split", "lines", "chars", "contains", "starts_with", "ends_with",
     "index_of", "last_index_of", "replace", "repeat", "slice", "pad_start", "pad_end", "join", "first", "last",
     "map", "filter", "find", "find_index", "any", "all", "each", "reduce", "sort", "reverse", "concat",
+    "text", "hex", "base64", "to_list", "append", "fill", "clear",
+    "read_u8", "read_i8", "read_u16", "read_i16", "read_u32", "read_i32", "read_i64", "read_f32", "read_f64",
+    "write_u8", "write_i8", "write_u16", "write_i16", "write_u32", "write_i32", "write_i64", "write_f32", "write_f64",
 ];
 
 /// The last parameter of its functions is the place of the call, which `modules` adds.

@@ -65,6 +65,12 @@ pub unsafe extern "C" fn be_list_pop(h: i64) -> i64 {
     (*l).items.add((*l).length as usize) as i64
 }
 
+/// The elements, while no one changes the list.
+pub unsafe fn items<'a>(h: i64) -> &'a [i64] {
+    let l = h as *const List;
+    if (*l).length == 0 { &[] } else { std::slice::from_raw_parts((*l).items, (*l).length as usize) }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn be_list_len(h: i64) -> i64 {
     (*(h as *const List)).length

@@ -15,7 +15,8 @@ extern fn be_http_persistent(): int
 extern fn be_http_is_quiet(id: int): int
 extern fn be_http_start(line: str): int
 extern fn be_http_header(name: str, value: str): int
-extern fn be_http_send(id: int, body: str, what: int, close: int): int
+extern fn be_http_body(): usize
+extern fn be_http_send(id: int, body: str, data: usize, what: int, close: int): int
 extern fn be_http_url(url: str): int
 extern fn be_http_join(url: str, to: str)
 extern fn be_http_target(target: str): int
@@ -94,13 +95,17 @@ export struct Request {
     params: map<String, String> = {}        // the `:id` of the route; the rest of the path is in "*"
     query: map<String, String> = {}         // of a name that is repeated, the last one
     headers: map<String, String> = {}       // the names in lower case
-    body: String = ""
+    body: String = ""                       // empty if it has a zero byte: that one is in `data`
+    data: bytes
     peer: String = ""
 
     header(name: str): String? { return found(&self.headers, name) }
+    // The body, whatever it is.
+    bytes(): bytes { return whole(self.body, &self.data) }
 
     // An error here, returned by the handler, is answered with 400.
     json(): (data.Json, error) {
+        if len(self.data) > 0 { return nil, problem(415, "the body is not text: it has a zero byte") }
         const value, err = data.parse(self.body)
         if err { return nil, problem(400, err.message) }
         return value, nil
@@ -121,13 +126,21 @@ export struct Request {
     }
 }
 
+fn whole(body: str, data: &bytes): bytes {
+    if len(data) > 0 { return data.clone() }
+    return bytes(body)
+}
+
 // What a server answers, and what a client receives.
 export struct Response {
     status: int = 200
     headers: map<String, String> = {}       // the names in lower case
     cookies: list<String> = []              // each one as in `Set-Cookie`
-    body: String = ""
+    body: String = ""                       // empty if it has a zero byte: that one is in `data`
+    data: bytes                             // sent instead of `body`, if it has something
 
+    // The body, whatever it is.
+    bytes(): bytes { return whole(self.body, &self.data) }
     ok(): bool { return self.status >= 200 && self.status < 300 }
     header(name: str): String? { return found(&self.headers, name) }
     json(): (data.Json, error) { return data.parse(self.body)?, nil }
@@ -144,6 +157,12 @@ export fn reply(status: int, kind: str, body: str): Response {
 export fn text(body: str): Response { return reply(200, "text/plain; charset=utf-8", body) }
 export fn html(body: str): Response { return reply(200, "text/html; charset=utf-8", body) }
 export fn json(value: &data.Json): Response { return reply(200, "application/json", value.stringify()) }
+// Any bytes, such as an image: `http.binary("image/png", picture)`.
+export fn binary(kind: str, data: &bytes): Response {
+    let r = reply(200, kind, "")
+    r.data = data.clone()
+    return r
+}
 // Without a body: `http.empty(204)`.
 export fn empty(status: int): Response { return reply(status, "", "") }
 export fn redirect(to: str): Response {
@@ -299,11 +318,11 @@ fn respond(id: int, r: &Response, head: bool, close: int): bool {
     let body = r.status == 204 || r.status == 304 ? 0 : (head ? 1 : 2)
     unsafe {
         if r.status >= 200 && r.status <= 999 && begin(`HTTP/1.1 ${r.status} ${reason}`, &r.headers, &r.cookies) {
-            return be_http_send(id, r.body, body, close) != 0 && close != 1
+            return be_http_send(id, r.body, be_handle(r.data), body, close) != 0 && close != 1
         }
         stderr.writeLine("http: the answer has a status or a header that is not valid")
         be_http_start("HTTP/1.1 500 Internal Server Error")
-        return be_http_send(id, "", 1, close) != 0 && close != 1
+        return be_http_send(id, "", 0, 1, close) != 0 && close != 1
     }
 }
 
@@ -335,7 +354,8 @@ fn serve(app: int, conn: tcp.Stream, limit: int, most: int, answers: fn(&mut Req
         unsafe { if be_http_persistent() == 0 { close = 1 } }
         req.method = item(0)
         const target = item(1)
-        req.body = item(3)
+        unsafe { req.data = be_own(be_http_body()) }
+        if len(req.data) == 0 { req.body = item(3) }
         req.peer = String(peer)
         let none: list<String> = []
         req.headers = readHeaders(&mut none)
@@ -463,6 +483,7 @@ export struct Call {
     url: String = ""
     headers: map<String, String> = {}
     body: String = ""
+    data: bytes                             // sent instead of `body`, if it has something
 }
 
 export fn request(method: str, url: str): Call {
@@ -503,6 +524,7 @@ export struct Client {
         for name, value in call.headers { headers[name.lower()] = String(value) }
         let method = String(call.method)
         let body = String(call.body)
+        let data = call.data.clone()
         let followed = 0
         while true {
             let valid = 0
@@ -511,7 +533,7 @@ export struct Client {
             const host = item(0)
             const address = item(1)
             const target = item(2)
-            const r = exchange(self, method, host, address, target, &headers, body)?
+            const r = exchange(self, method, host, address, target, &headers, body, &data)?
             const to = r.headers.get("location", "")
             const moved = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308
             if !moved || to == "" || self.redirects == 0 { return r, nil }
@@ -520,6 +542,7 @@ export struct Client {
             if r.status < 307 && method != "GET" && method != "HEAD" {
                 method = "GET"
                 body = ""
+                data.clear()
                 headers.remove("content-type")
             }
             unsafe { be_http_join(url, to) }
@@ -566,7 +589,7 @@ fn kept(c: &mut Client, address: str): int {
     return id
 }
 
-fn exchange(c: &mut Client, method: str, host: str, address: str, target: str, headers: &map<String, String>, body: str): (Response, error) {
+fn exchange(c: &mut Client, method: str, host: str, address: str, target: str, headers: &map<String, String>, body: str, data: &bytes): (Response, error) {
     // the server can close a kept connection at this moment, and then nobody knows if it did what was asked:
     // only what changes nothing is asked again
     const again = method == "GET" || method == "HEAD"
@@ -587,8 +610,8 @@ fn exchange(c: &mut Client, method: str, host: str, address: str, target: str, h
                 conn.close()
                 return nil, error("the method or a header is not valid")
             }
-            const length = body != "" || method == "POST" || method == "PUT" || method == "PATCH"
-            const sent = be_http_send(conn.id, body, length ? 2 : 0, 0)
+            const length = body != "" || len(data) > 0 || method == "POST" || method == "PUT" || method == "PATCH"
+            const sent = be_http_send(conn.id, body, be_handle(data), length ? 2 : 0, 0)
             const unsent = sent == 0 ? why() : ""
             // a server can refuse a body before it has all of it: the answer is there
             status = be_http_read(conn.id, method == "HEAD" ? RESPONSE_TO_HEAD : RESPONSE, c.maxBody, c.timeout)
@@ -601,7 +624,8 @@ fn exchange(c: &mut Client, method: str, host: str, address: str, target: str, h
             }
             let r = new Response()
             r.status = be_http_status()
-            r.body = item(3)
+            r.data = be_own(be_http_body())
+            if len(r.data) == 0 { r.body = item(3) }
             r.headers = readHeaders(&mut r.cookies)
             if be_http_persistent() != 0 && sent != 0 && c.idle.len() < 8 {
                 let idle = new Idle()

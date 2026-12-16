@@ -28,6 +28,10 @@ symbols!(
     be_list_new, be_list_grow, be_list_at, be_list_pop, be_list_len, be_list_free,
     be_map_new, be_map_find, be_map_at, be_map_put, be_map_remove, be_map_len,
     be_map_key_addr, be_map_value_addr, be_map_free,
+    be_bytes_zeros, be_bytes_from_text, be_bytes_from_list, be_bytes_copy, be_bytes_free, be_bytes_len, be_bytes_get,
+    be_bytes_set, be_bytes_push, be_bytes_append, be_bytes_clear, be_bytes_fill, be_bytes_equal, be_bytes_slice,
+    be_bytes_find, be_bytes_starts, be_bytes_ends, be_print_bytes, be_bytes_decode, be_bytes_problem, be_bytes_text,
+    be_bytes_read, be_bytes_write, be_bytes_read_float, be_bytes_write_float,
     // be:test
     be_test_fail,
     // be:math
@@ -46,7 +50,7 @@ symbols!(
     be_io_glob, be_io_is_absolute, be_io_is_inside, be_io_item, be_io_item_count, be_io_kind, be_io_list, be_io_mkdir, be_io_modified,
     be_io_move, be_io_normalize, be_io_os, be_io_pid, be_io_print, be_io_problem, be_io_read, be_io_stdin_take, be_io_is_terminal,
     be_io_real, be_io_remove, be_io_remove_all, be_io_set_env, be_io_size, be_io_split_lines, be_io_stem,
-    be_io_stderr, be_io_temp_dir, be_io_text, be_io_write, be_io_write_atomic,
+    be_io_stderr, be_io_temp_dir, be_io_text, be_io_write, be_io_write_atomic, be_io_read_bytes, be_io_data,
     // be:json
     be_json_fail, be_json_integer, be_json_next, be_json_number, be_json_out, be_json_out_line,
     be_json_out_raw, be_json_out_start, be_json_out_text, be_json_path, be_json_problem, be_json_start,
@@ -55,10 +59,10 @@ symbols!(
     be_net_accept, be_net_address, be_net_bind, be_net_close, be_net_connect, be_net_finish, be_net_is_open,
     be_net_listen, be_net_next_line, be_net_problem, be_net_read, be_net_read_all, be_net_read_bytes,
     be_net_read_line, be_net_receive, be_net_resolve, be_net_send, be_net_sender, be_net_set_timeout,
-    be_net_text, be_net_udp_connect, be_net_write,
+    be_net_read_some, be_net_data, be_net_text, be_net_udp_connect, be_net_write,
     // be:http
     be_http_busy, be_http_close, be_http_is_closed, be_http_server, be_http_encode, be_http_form, be_http_header, be_http_is_quiet, be_http_item, be_http_item_count, be_http_join, be_http_persistent,
-    be_http_problem, be_http_read, be_http_send, be_http_start, be_http_status, be_http_target, be_http_url,
+    be_http_problem, be_http_read, be_http_body, be_http_send, be_http_start, be_http_status, be_http_target, be_http_url,
     // be:signal
     be_signal_name, be_signal_next, be_signal_watch,
     // the methods of text
