@@ -4,7 +4,7 @@ use super::{OVERFLOW, STACK_BYTES};
 use crate::runtime::task::{self, Task};
 use std::arch::naked_asm;
 use std::ffi::{c_int, c_void};
-use std::ptr::{addr_of_mut, null_mut};
+use std::ptr::null_mut;
 
 const GUARD_BYTES: usize = 64 * 1024;
 const ALL_BYTES: usize = STACK_BYTES + GUARD_BYTES;
@@ -27,6 +27,12 @@ impl Stack {
         }
         let base: *mut u8 = base.cast();
         Some(Stack { pointer: first(base.add(ALL_BYTES).cast()), base })
+    }
+
+    /// For another task; `false` if it cannot be used again.
+    pub unsafe fn reuse(&mut self) -> bool {
+        self.pointer = first(self.base.add(ALL_BYTES).cast());
+        true
     }
 
     pub unsafe fn free(&mut self) {
@@ -120,12 +126,11 @@ unsafe extern "C" fn fault(signal: c_int, info: *mut libc::siginfo_t, _context: 
     libc::signal(signal, libc::SIG_DFL);
 }
 
-/// The signal runs on a stack of its own: the one of the task has no room.
+/// The signal runs on a stack of its own, one for each thread: the one of the task has no room.
 pub unsafe fn watch_stacks(_main: *mut Task) {
     const SIZE: usize = 64 * 1024;
-    static mut STACK: [u8; SIZE] = [0; SIZE];
     let mut other: libc::stack_t = std::mem::zeroed();
-    other.ss_sp = addr_of_mut!(STACK).cast();
+    other.ss_sp = Box::leak(vec![0u8; SIZE].into_boxed_slice()).as_mut_ptr().cast();
     other.ss_size = SIZE;
     libc::sigaltstack(&other, null_mut());
     let mut action: libc::sigaction = std::mem::zeroed();
@@ -134,4 +139,40 @@ pub unsafe fn watch_stacks(_main: *mut Task) {
     libc::sigemptyset(&mut action.sa_mask);
     libc::sigaction(libc::SIGSEGV, &action, null_mut());
     libc::sigaction(libc::SIGBUS, &action, null_mut());
+}
+
+/// Wakes a thread that is waiting for the system in `poll`.
+pub struct Bell {
+    read: c_int,
+    write: c_int,
+}
+
+impl Bell {
+    pub fn new() -> Option<Bell> {
+        let mut ends = [0; 2];
+        unsafe {
+            if libc::pipe(ends.as_mut_ptr()) != 0 {
+                return None;
+            }
+            for end in ends {
+                libc::fcntl(end, libc::F_SETFL, libc::O_NONBLOCK);
+                libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        Some(Bell { read: ends[0], write: ends[1] })
+    }
+
+    /// What `poll` can wait for.
+    pub fn handle(&self) -> Option<i64> {
+        Some(self.read.into())
+    }
+
+    pub fn ring(&self) {
+        unsafe { libc::write(self.write, [1u8].as_ptr().cast(), 1) };
+    }
+
+    pub fn quiet(&self) {
+        let mut bytes = [0u8; 64];
+        while unsafe { libc::read(self.read, bytes.as_mut_ptr().cast(), bytes.len()) } > 0 {}
+    }
 }

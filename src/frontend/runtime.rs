@@ -19,7 +19,7 @@ symbols!(
     be_float_to_int, be_ipow, be_fpow, be_fmod, be_print_uint, be_print_char, be_char_to_str,
     be_int_to_char, be_uint_to_str, be_str_to_uint, be_float_to_uint, be_upow,
     be_str_copy, be_str_none, be_str_drop, be_mem_report,
-    be_opt_copy, be_str_maybe_copy, be_spawn, be_chan_new, be_chan_retain, be_chan_release, be_chan_drain,
+    be_opt_copy, be_str_maybe_copy, be_spawn, be_spawn_free, be_count, be_chan_new, be_chan_retain, be_chan_release, be_chan_drain,
     be_chan_free, be_chan_send, be_chan_receive, be_chan_close, be_chan_len, be_select_new,
     be_select_receive, be_select_send, be_select_timeout, be_select_wait, be_select_received, be_select_free,
     be_chan_send_s, be_chan_receive_s, be_chan_drain_s, be_select_send_s, be_select_received_s, be_err_set, be_err_take, be_error_message, be_error_text, be_print_error, be_die_error,

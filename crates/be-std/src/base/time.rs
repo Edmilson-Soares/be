@@ -1,8 +1,9 @@
 //! `be:time`: the clocks, the zone of the system, and dates as text.
 
 use crate::buffer::Buffer;
-use crate::global::Global;
+use crate::per_thread;
 use crate::runtime::text::{bytes, Str};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[no_mangle]
@@ -15,8 +16,8 @@ pub extern "C" fn be_time_now() -> i64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn be_time_monotonic() -> f64 {
-    static START: Global<Option<Instant>> = Global::new(None);
-    START.get().get_or_insert_with(Instant::now).elapsed().as_secs_f64()
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 /// Days since 1970-01-01 in the Gregorian calendar (the algorithm of Howard Hinnant).
@@ -186,7 +187,7 @@ pub(crate) fn format(out: &mut Buffer, ms: i64, offset: i64, f: &[u8]) {
 
 #[no_mangle]
 pub unsafe extern "C" fn be_time_format(ms: i64, offset: i64, f: Str) -> Str {
-    static TEXT: Global<Buffer> = Global::new(Buffer::new());
+    per_thread! { static TEXT: Buffer = Buffer::new(); }
     let text = TEXT.get();
     text.0.clear();
     format(text, ms, offset, bytes(f));
@@ -195,8 +196,8 @@ pub unsafe extern "C" fn be_time_format(ms: i64, offset: i64, f: Str) -> Str {
 
 // ---- from text ----
 
-/// The instant, and the zone in minutes.
-static PARSED: Global<(i64, i64)> = Global::new((0, 0));
+// The instant, and the zone in minutes.
+per_thread! { static PARSED: (i64, i64) = (0, 0); }
 #[no_mangle]
 pub unsafe extern "C" fn be_time_parsed_ms() -> i64 {
     PARSED.get().0

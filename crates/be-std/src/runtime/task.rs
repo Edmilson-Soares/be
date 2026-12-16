@@ -1,26 +1,160 @@
-//! Tasks. They are cooperative and all run on the same thread, like the `fg` of Fogu: one runs until it
-//! waits, for a channel, the time or the system. So there are no data races.
+//! Tasks. They are cooperative: one runs until it waits, for a channel, the time or the system.
+//!
+//! Each core has a thread with its own tasks, timers and turns, and a task stays where it started: what
+//! a core has needs no locks. With one core, which is the default, everything runs on the thread of the
+//! program, like the `fg` of Fogu. With `BE_CORES`, the tasks that the compiler knows to be independent
+//! (`be_spawn_free`) go to a queue, and whichever core has nothing to do starts them.
 
 use super::memory::{raw, raw_free};
-use super::output::{be_flush, die};
-use super::system::{self, Stack};
-use std::ptr::{addr_of_mut, null_mut};
+use super::output::{be_flush, die, Stream};
+use super::system::{self, Bell, Stack};
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::ptr::{null_mut, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Task {
     pub stack: Stack,
+    core: *mut Core,
     entry: Option<extern "C" fn(i64)>,
     argument: i64,
     next: *mut Task,
-    /// All the live tasks.
+    /// All the live tasks of the core.
     prior: *mut Task,
     pub later: *mut Task,
+}
+
+impl Task {
+    const fn new(stack: Stack, core: *mut Core) -> Task {
+        Task { stack, core, entry: None, argument: 0, next: null_mut(), prior: null_mut(), later: null_mut() }
+    }
+}
+
+/// A task that has not started.
+struct Start {
+    entry: extern "C" fn(i64),
+    argument: i64,
+}
+// Safety: its argument has only copies and what it owns.
+unsafe impl Send for Start {}
+
+/// What the other cores leave for this one.
+#[derive(Default)]
+struct Inbox {
+    /// Tasks of this core that another one woke.
+    woken: Vec<usize>,
+    starts: Vec<Start>,
+    /// It sleeps in `poll`, and not in the condition.
+    polling: bool,
+    /// It sleeps without a time and without waiting for the system: only another core can wake it.
+    forever: bool,
+}
+
+pub struct Core {
+    main: Task,
+    current: *mut Task,
+    first: *mut Task,
+    last: *mut Task,
+    finished: *mut Task,
+    timers: *mut Timer,
+    all: *mut Task,
+    waits: *mut Wait,
+    turns: u32,
+    polled: Vec<Poll>,
+    /// Stacks of tasks that ended, for the next ones.
+    spare: Vec<Stack>,
+    /// Values made here minus those freed here.
+    pub live: i64,
+    /// What was printed since the last line, while several cores run.
+    pub line: Vec<u8>,
+    number: usize,
+    inbox: Mutex<Inbox>,
+    /// There is something in `inbox`.
+    mail: AtomicBool,
+    asleep: AtomicBool,
+    condition: Condvar,
+    bell: Option<Bell>,
+}
+
+const SPARE: usize = 64;
+const MOST: usize = 256;
+
+static CORES: [AtomicPtr<Core>; MOST] = [const { AtomicPtr::new(null_mut()) }; MOST];
+static COUNT: AtomicUsize = AtomicUsize::new(1);
+static SEVERAL: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// How many cores sleep `forever`.
+static FOREVER: AtomicUsize = AtomicUsize::new(0);
+static QUEUE: Mutex<VecDeque<Start>> = Mutex::new(VecDeque::new());
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// The program has ended: the cores stop at the next turn.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static STOPPED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CORE: Cell<*mut Core> = const { Cell::new(null_mut()) };
+}
+
+/// The core of this thread.
+#[inline]
+pub fn core() -> *mut Core {
+    let c = CORE.get();
+    if c.is_null() { first_core() } else { c }
+}
+
+#[cold]
+fn first_core() -> *mut Core {
+    let c = new_core(0);
+    CORE.set(c);
+    CORES[0].store(c, Release);
+    c
+}
+
+fn new_core(number: usize) -> *mut Core {
+    let c = Box::into_raw(Box::new(Core {
+        main: Task::new(Stack::NONE, null_mut()),
+        current: null_mut(),
+        first: null_mut(),
+        last: null_mut(),
+        finished: null_mut(),
+        timers: null_mut(),
+        all: null_mut(),
+        waits: null_mut(),
+        turns: 0,
+        polled: Vec::new(),
+        spare: Vec::new(),
+        live: 0,
+        line: Vec::new(),
+        number,
+        inbox: Mutex::default(),
+        mail: AtomicBool::new(false),
+        asleep: AtomicBool::new(false),
+        condition: Condvar::new(),
+        bell: None,
+    }));
+    unsafe {
+        (*c).main.core = c;
+        (*c).current = &raw mut (*c).main;
+    }
+    c
+}
+
+/// Do several cores run? Once they do, it does not go back.
+#[inline]
+pub fn several() -> bool {
+    SEVERAL.load(Relaxed)
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// An operation that waits: a simple one or a `select`. It is in the stack of its task.
 pub struct Op {
     task: *mut Task,
-    pub fired: bool,
+    fired: AtomicBool,
     /// Which of the things that it waits for happened.
     pub chosen: i64,
     /// The channel where it was sending was closed.
@@ -29,8 +163,19 @@ pub struct Op {
 }
 
 impl Op {
+    /// Only one of the things that it waits for happens: `true` for the one that arrives first, which
+    /// then says what happened and calls `wake`.
+    pub unsafe fn claim(op: *mut Op) -> bool {
+        if several() {
+            return !(*op).fired.swap(true, AcqRel);
+        }
+        let before = (*op).fired.load(Relaxed);
+        (*op).fired.store(true, Relaxed);
+        !before
+    }
+
     pub unsafe fn new() -> Op {
-        Op { task: CURRENT, fired: false, chosen: 0, closed: false, received: 0 }
+        Op { task: (*core()).current, fired: AtomicBool::new(false), chosen: 0, closed: false, received: 0 }
     }
 }
 
@@ -45,63 +190,73 @@ impl Timer {
     pub const NONE: Timer = Timer { deadline: 0, op: null_mut(), index: 0, next: null_mut() };
 }
 
-static mut MAIN: Task = Task { stack: Stack::NONE, entry: None, argument: 0, next: null_mut(), prior: null_mut(), later: null_mut() };
-static mut CURRENT: *mut Task = addr_of_mut!(MAIN);
-static mut READY_FIRST: *mut Task = null_mut();
-static mut READY_LAST: *mut Task = null_mut();
-static mut FINISHED: *mut Task = null_mut();
-static mut TIMERS: *mut Timer = null_mut();
-static mut ALL: *mut Task = null_mut();
-static mut STARTED: bool = false;
-
 /// Has any task existed?
 pub fn started() -> bool {
-    unsafe { STARTED }
+    STARTED.load(Relaxed)
 }
 
-/// The tasks besides the main one, for the handler of stack overflows.
+/// The tasks of this core besides the main one, for the handler of stack overflows.
+#[cfg(unix)]
 pub unsafe fn all() -> *mut Task {
-    ALL
+    (*core()).all
 }
 
+#[cfg(windows)]
 pub unsafe fn in_main() -> bool {
-    CURRENT == addr_of_mut!(MAIN)
+    let c = core();
+    (*c).current == &raw mut (*c).main
 }
 
 fn now() -> i64 {
-    static mut START: Option<Instant> = None;
-    let start = unsafe { *addr_of_mut!(START) };
-    let start = start.unwrap_or_else(|| {
-        let now = Instant::now();
-        unsafe { START = Some(now) };
-        now
-    });
-    start.elapsed().as_nanos() as i64
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
 
-unsafe fn make_ready(t: *mut Task) {
+unsafe fn make_ready(c: *mut Core, t: *mut Task) {
     (*t).next = null_mut();
-    if READY_LAST.is_null() {
-        READY_FIRST = t;
+    if (*c).last.is_null() {
+        (*c).first = t;
     } else {
-        (*READY_LAST).next = t;
+        (*(*c).last).next = t;
     }
-    READY_LAST = t;
+    (*c).last = t;
 }
 
+/// The task of an operation that was claimed goes on. After this, the operation may not exist.
 pub unsafe fn wake(op: *mut Op, index: i64) {
-    (*op).fired = true;
     (*op).chosen = index;
-    make_ready((*op).task);
+    let t = (*op).task;
+    let there = (*t).core;
+    if !several() || there == core() {
+        make_ready(there, t);
+    } else {
+        ring(&*there, |inbox| inbox.woken.push(t as usize));
+    }
+}
+
+/// Leaves something for another core, and wakes it.
+fn ring(c: &Core, leave: impl FnOnce(&mut Inbox)) {
+    let mut inbox = locked(&c.inbox);
+    leave(&mut inbox);
+    c.mail.store(true, SeqCst);
+    if std::mem::take(&mut inbox.forever) {
+        FOREVER.fetch_sub(1, SeqCst);
+    }
+    if c.asleep.swap(false, SeqCst) {
+        match (&c.bell, inbox.polling) {
+            (Some(bell), true) => bell.ring(),
+            _ => c.condition.notify_one(),
+        }
+    }
 }
 
 pub unsafe fn add_timer(t: *mut Timer, after: i64, op: *mut Op, index: i64) {
-    t.write(Timer { deadline: now().saturating_add(after), op, index, next: TIMERS });
-    TIMERS = t;
+    t.write(Timer { deadline: now().saturating_add(after), op, index, next: (*core()).timers });
+    (*core()).timers = t;
 }
 
 pub unsafe fn remove_timer(t: *mut Timer) {
-    let mut place = addr_of_mut!(TIMERS);
+    let mut place = &raw mut (*core()).timers;
     while !(*place).is_null() {
         if *place == t {
             *place = (*t).next;
@@ -113,9 +268,9 @@ pub unsafe fn remove_timer(t: *mut Timer) {
 
 unsafe fn expire_timers() {
     let now = now();
-    let mut t = TIMERS;
+    let mut t = (*core()).timers;
     while !t.is_null() {
-        if !(*(*t).op).fired && (*t).deadline <= now {
+        if (*t).deadline <= now && Op::claim((*t).op) {
             wake((*t).op, (*t).index);
         }
         t = (*t).next;
@@ -124,9 +279,9 @@ unsafe fn expire_timers() {
 
 unsafe fn next_deadline() -> Option<i64> {
     let mut next = None;
-    let mut t = TIMERS;
+    let mut t = (*core()).timers;
     while !t.is_null() {
-        if !(*(*t).op).fired {
+        if !(*(*t).op).fired.load(Relaxed) {
             next = Some(next.map_or((*t).deadline, |n: i64| n.min((*t).deadline)));
         }
         t = (*t).next;
@@ -151,32 +306,43 @@ struct Wait {
     op: *mut Op,
     next: *mut Wait,
 }
-static mut WAITS: *mut Wait = null_mut();
-static mut POLLER: Option<Poller> = None;
+static POLLER: OnceLock<Poller> = OnceLock::new();
 
 pub fn set_poller(p: Poller) {
-    unsafe { POLLER = Some(p) }
+    let _ = POLLER.set(p);
 }
 
-/// Wakes the tasks whose handle is ready.
-unsafe fn poll_system(time: Option<Duration>) {
-    static mut ITEMS: Vec<Poll> = Vec::new();
-    let items = &mut *addr_of_mut!(ITEMS);
+/// Wakes the tasks whose handle is ready. With a bell, the other cores can end the wait.
+unsafe fn poll_system(c: *mut Core, time: Option<Duration>, bell: Option<&Bell>) {
+    let items = &mut *(&raw mut (*c).polled);
     items.clear();
-    let mut w = WAITS;
+    let mut w = (*c).waits;
     while !w.is_null() {
         items.push(Poll { handle: (*w).handle, writing: (*w).writing, ready: false });
         w = (*w).next;
     }
-    if let Some(poller) = POLLER {
+    let mut time = time;
+    if let Some(bell) = bell {
+        match bell.handle() {
+            Some(handle) => items.push(Poll { handle, writing: false, ready: false }),
+            None => time = Some(time.map_or(Duration::from_millis(1), |t| t.min(Duration::from_millis(1)))),
+        }
+    }
+    if let Some(poller) = POLLER.get() {
         poller(items, time);
     }
-    let mut w = WAITS;
+    let mut w = (*c).waits;
     for item in items {
-        if item.ready && !(*(*w).op).fired {
+        if w.is_null() {
+            break; // the bell
+        }
+        if item.ready && Op::claim((*w).op) {
             wake((*w).op, 1);
         }
         w = (*w).next;
+    }
+    if let Some(bell) = bell {
+        bell.quiet();
     }
 }
 
@@ -186,7 +352,7 @@ pub unsafe fn wait_system(handle: i64, writing: bool, ms: i64) -> i64 {
     let op = &raw mut op;
     let mut wait = Wait { handle, writing, op, next: null_mut() };
     let wait = &raw mut wait;
-    let mut end = addr_of_mut!(WAITS);
+    let mut end = &raw mut (*core()).waits;
     while !(*end).is_null() {
         end = &raw mut (**end).next;
     }
@@ -197,7 +363,7 @@ pub unsafe fn wait_system(handle: i64, writing: bool, ms: i64) -> i64 {
         add_timer(timer, ms.saturating_mul(1_000_000), op, 0);
     }
     schedule();
-    let mut place = addr_of_mut!(WAITS);
+    let mut place = &raw mut (*core()).waits;
     while !(*place).is_null() {
         if *place == wait {
             *place = (*wait).next;
@@ -211,9 +377,9 @@ pub unsafe fn wait_system(handle: i64, writing: bool, ms: i64) -> i64 {
 
 /// Those who wait for the handle: it is going to be closed.
 pub unsafe fn wake_system(handle: i64) {
-    let mut w = WAITS;
+    let mut w = (*core()).waits;
     while !w.is_null() {
-        if (*w).handle == handle && !(*(*w).op).fired {
+        if (*w).handle == handle && Op::claim((*w).op) {
             wake((*w).op, -1);
         }
         w = (*w).next;
@@ -222,7 +388,7 @@ pub unsafe fn wake_system(handle: i64) {
 
 /// The other tasks have a turn.
 pub unsafe fn give_turn() {
-    make_ready(CURRENT);
+    make_ready(core(), (*core()).current);
     schedule();
 }
 
@@ -237,113 +403,346 @@ pub unsafe fn sleep(ms: i64) {
 
 // ---- the turns ----
 
-unsafe fn destroy(t: *mut Task) {
+/// A task of this core, which is not in any queue yet.
+unsafe fn new_task(c: *mut Core, start: Start) -> *mut Task {
+    let Some(stack) = (*c).spare.pop().or_else(|| Stack::new()) else { die("out of memory: too many tasks") };
+    let t: *mut Task = raw(size_of::<Task>()).cast();
+    t.write(Task { entry: Some(start.entry), argument: start.argument, later: (*c).all, ..Task::new(stack, c) });
+    if !(*c).all.is_null() {
+        (*(*c).all).prior = t;
+    }
+    (*c).all = t;
+    t
+}
+
+unsafe fn destroy(c: *mut Core, t: *mut Task) {
     if (*t).prior.is_null() {
-        ALL = (*t).later;
+        (*c).all = (*t).later;
     } else {
         (*(*t).prior).later = (*t).later;
     }
     if !(*t).later.is_null() {
         (*(*t).later).prior = (*t).prior;
     }
-    (*t).stack.free();
+    let mut stack = std::mem::replace(&mut (*t).stack, Stack::NONE);
+    if (*c).spare.len() < SPARE && stack.reuse() {
+        (*c).spare.push(stack);
+    } else {
+        stack.free();
+    }
     raw_free(t);
 }
 
-unsafe fn reap() {
-    if !FINISHED.is_null() && FINISHED != CURRENT {
-        destroy(FINISHED);
-        FINISHED = null_mut();
+unsafe fn reap(c: *mut Core) {
+    if !(*c).finished.is_null() && (*c).finished != (*c).current {
+        destroy(c, (*c).finished);
+        (*c).finished = null_mut();
     }
 }
 
-/// The main program has ended: the other tasks do not run again. How many there were.
-pub unsafe fn discard() -> i64 {
-    reap();
-    let mut count = 0;
-    while !ALL.is_null() {
-        destroy(ALL);
-        count += 1;
+pub struct End {
+    /// How many tasks did not end.
+    pub tasks: i64,
+    pub live: i64,
+    /// Some core did not stop.
+    pub running: bool,
+}
+
+/// The main program has ended: the other tasks do not run again. With `wait`, it gives time to the
+/// cores that are computing, to count what they have.
+pub unsafe fn discard(wait: bool) -> End {
+    let c = core();
+    let mut end = End { tasks: 0, live: 0, running: false };
+    let others = COUNT.load(Acquire) - 1;
+    if others > 0 {
+        STOPPING.store(true, SeqCst);
+        for i in 1..=others {
+            ring(&*CORES[i].load(Acquire), |_| {});
+        }
+        let limit = Instant::now() + Duration::from_millis(if wait { 5000 } else { 20 });
+        while STOPPED.load(Acquire) < others && Instant::now() < limit {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        end.running = STOPPED.load(Acquire) < others;
+        end.tasks += locked(&QUEUE).len() as i64;
     }
-    READY_FIRST = null_mut();
-    READY_LAST = null_mut();
-    TIMERS = null_mut();
-    WAITS = null_mut();
-    count
+    reap(c);
+    for core in CORES.iter().take(others + 1) {
+        let c = core.load(Acquire);
+        let mut t = (*c).all;
+        while !t.is_null() {
+            end.tasks += i64::from(t != (*c).finished);
+            t = (*t).later;
+        }
+        end.live += (*c).live;
+    }
+    while !(*c).all.is_null() {
+        destroy(c, (*c).all);
+    }
+    for mut stack in (*c).spare.drain(..) {
+        stack.free();
+    }
+    (*c).first = null_mut();
+    (*c).last = null_mut();
+    (*c).timers = null_mut();
+    (*c).waits = null_mut();
+    (*c).live = 0;
+    end
 }
 
 /// Goes to another task; the current one is already registered somewhere, or has ended.
 pub unsafe fn schedule() {
-    static mut TURNS: u32 = 0;
+    let c = core();
+    (*c).turns = (*c).turns.wrapping_add(1);
     // tasks that are always ready do not stop the others from seeing the system
-    if !WAITS.is_null() && !READY_FIRST.is_null() {
-        TURNS = TURNS.wrapping_add(1);
-        if TURNS % 16 == 0 {
-            poll_system(Some(Duration::ZERO));
-        }
+    if !(*c).waits.is_null() && !(*c).first.is_null() && (*c).turns % 16 == 0 {
+        poll_system(c, Some(Duration::ZERO), None);
+    }
+    // nor those that have not started
+    if several() && (*c).turns % 64 == 0 {
+        start_queued(c);
     }
     loop {
-        if !TIMERS.is_null() {
+        if several() {
+            read_mail(c);
+        }
+        if !(*c).timers.is_null() {
             expire_timers();
         }
-        if !READY_FIRST.is_null() {
+        if !(*c).first.is_null() || (several() && start_queued(c)) {
             break;
         }
         let time = next_deadline().map(|d| Duration::from_nanos((d - now()).max(0) as u64));
-        if WAITS.is_null() {
-            let Some(time) = time else { die("deadlock: all tasks are blocked waiting on channels") };
+        if several() {
+            sleep_until(c, time);
+        } else if (*c).waits.is_null() {
+            let Some(time) = time else { deadlock() };
             be_flush();
             std::thread::sleep(time);
         } else {
             be_flush();
-            poll_system(time);
+            poll_system(c, time, None);
         }
     }
-    let (to, from) = (READY_FIRST, CURRENT);
-    READY_FIRST = (*to).next;
-    if READY_FIRST.is_null() {
-        READY_LAST = null_mut();
+    let (to, from) = ((*c).first, (*c).current);
+    (*c).first = (*to).next;
+    if (*c).first.is_null() {
+        (*c).last = null_mut();
     }
     if to != from {
-        CURRENT = to;
+        (*c).current = to;
         system::switch(&raw mut (*from).stack, &raw const (*to).stack);
-        reap();
+        reap(c);
     }
+}
+
+fn deadlock() -> ! {
+    die("deadlock: all tasks are blocked waiting on channels")
 }
 
 /// Where each task starts, in its own stack.
 pub unsafe extern "C" fn body() -> ! {
-    reap();
-    if let Some(entry) = (*CURRENT).entry {
-        entry((*CURRENT).argument);
+    let c = core();
+    reap(c);
+    let t = (*c).current;
+    if let Some(entry) = (*t).entry {
+        entry((*t).argument);
     }
-    FINISHED = CURRENT;
+    (*c).finished = t;
     schedule();
     unreachable!("a task that ended does not run again")
 }
 
+unsafe fn prepare(c: *mut Core) {
+    if !STARTED.load(Relaxed) {
+        be_flush(); // what was printed before the first task
+        STARTED.store(true, Relaxed);
+        system::watch_stacks(&raw mut (*c).main);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn be_spawn(entry: extern "C" fn(i64), argument: i64) {
-    if !STARTED {
-        be_flush(); // what was printed before the first task
-        STARTED = true;
-        system::watch_stacks(addr_of_mut!(MAIN));
+    let c = core();
+    let start = Start { entry, argument };
+    if (*c).number != 0 {
+        // what the whole program shares is only for the first core
+        return ring(&*CORES[0].load(Acquire), |inbox| inbox.starts.push(start));
     }
-    let Some(stack) = Stack::new() else { die("out of memory: too many tasks") };
-    let t: *mut Task = raw(size_of::<Task>()).cast();
-    t.write(Task { stack, entry: Some(entry), argument, next: null_mut(), prior: null_mut(), later: ALL });
-    if !ALL.is_null() {
-        (*ALL).prior = t;
-    }
-    ALL = t;
+    prepare(c);
+    let t = new_task(c, start);
     // as in Fogu, the new task runs right away, until it waits; the one that started it comes next
-    let from = CURRENT;
-    (*from).next = READY_FIRST;
-    READY_FIRST = from;
-    if READY_LAST.is_null() {
-        READY_LAST = from;
+    let from = (*c).current;
+    (*from).next = (*c).first;
+    (*c).first = from;
+    if (*c).last.is_null() {
+        (*c).last = from;
     }
-    CURRENT = t;
+    (*c).current = t;
     system::switch(&raw mut (*from).stack, &raw const (*t).stack);
-    reap();
+    reap(c);
+}
+
+// ---- several cores ----
+
+/// `BE_CORES`: a number, or `all`.
+fn wanted() -> usize {
+    static WANTED: OnceLock<usize> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let all = || std::thread::available_parallelism().map_or(1, |n| n.get());
+        match std::env::var("BE_CORES") {
+            Ok(n) if n == "all" => all(),
+            Ok(n) => n.parse().unwrap_or_else(|_| die(format!("BE_CORES is a number or 'all', not '{n}'"))),
+            Err(_) => 1,
+        }
+        .clamp(1, MOST)
+    })
+}
+
+/// A task that uses nothing that the program shares, besides channels: any core may run it.
+#[no_mangle]
+pub unsafe extern "C" fn be_spawn_free(entry: extern "C" fn(i64), argument: i64) {
+    if wanted() == 1 {
+        return be_spawn(entry, argument);
+    }
+    if !several() {
+        start_cores();
+    }
+    let mut queue = locked(&QUEUE);
+    queue.push_back(Start { entry, argument });
+    QUEUED.store(queue.len(), SeqCst);
+    drop(queue);
+    for core in CORES.iter().take(COUNT.load(Acquire)) {
+        let core = &*core.load(Acquire);
+        if core.asleep.load(SeqCst) {
+            return ring(core, |_| {});
+        }
+    }
+}
+
+unsafe fn start_cores() {
+    struct Pointer(NonNull<Core>);
+    unsafe impl Send for Pointer {}
+
+    let c = core();
+    prepare(c);
+    (*c).bell = Bell::new();
+    if (*c).bell.is_none() {
+        die("could not start the cores");
+    }
+    for i in 1..wanted() {
+        CORES[i].store(new_core(i), Release);
+    }
+    COUNT.store(wanted(), Release);
+    SEVERAL.store(true, SeqCst);
+    for i in 1..wanted() {
+        let c = Pointer(NonNull::new_unchecked(CORES[i].load(Acquire)));
+        let started = std::thread::Builder::new().name(format!("be core {i}")).spawn(move || {
+            let c = c;
+            let c = c.0.as_ptr();
+            CORE.set(c);
+            unsafe {
+                system::watch_stacks(&raw mut (*c).main);
+                // the thread itself is not a task: it never has another turn
+                schedule();
+            }
+            unreachable!("no one wakes the thread of a core")
+        });
+        if started.is_err() {
+            die("could not start the cores");
+        }
+    }
+}
+
+/// Starts one of the tasks that wait for a core.
+unsafe fn start_queued(c: *mut Core) -> bool {
+    if QUEUED.load(SeqCst) == 0 {
+        return false;
+    }
+    let mut queue = locked(&QUEUE);
+    let start = queue.pop_front();
+    QUEUED.store(queue.len(), SeqCst);
+    drop(queue);
+    let Some(start) = start else { return false };
+    let t = new_task(c, start);
+    make_ready(c, t);
+    true
+}
+
+unsafe fn read_mail(c: *mut Core) {
+    if STOPPING.load(Relaxed) && (*c).number != 0 {
+        STOPPED.fetch_add(1, AcqRel);
+        loop {
+            std::thread::park();
+        }
+    }
+    if !(*c).mail.load(Acquire) {
+        return;
+    }
+    let (woken, starts) = {
+        let mut inbox = locked(&(*c).inbox);
+        (*c).mail.store(false, Relaxed);
+        (std::mem::take(&mut inbox.woken), std::mem::take(&mut inbox.starts))
+    };
+    for t in woken {
+        make_ready(c, t as *mut Task);
+    }
+    for start in starts {
+        let t = new_task(c, start);
+        make_ready(c, t);
+    }
+}
+
+/// There is nothing to run here: until another core rings, the system has something, or the time ends.
+unsafe fn sleep_until(c: *mut Core, time: Option<Duration>) {
+    // an answer from another core often comes right away
+    for _ in 0..500 {
+        if (*c).mail.load(Acquire) || QUEUED.load(Relaxed) > 0 {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    Stream::Out.flush();
+    let here = &*c;
+    let mut inbox = locked(&here.inbox);
+    if here.mail.load(SeqCst) {
+        return;
+    }
+    here.asleep.store(true, SeqCst);
+    let polls = !here.waits.is_null();
+    inbox.polling = polls;
+    if time.is_none() && !polls {
+        inbox.forever = true;
+        FOREVER.fetch_add(1, SeqCst);
+    }
+    // whoever adds to the queue looks for a core that sleeps after adding
+    if QUEUED.load(SeqCst) == 0 && !STOPPING.load(SeqCst) {
+        if inbox.forever && FOREVER.load(SeqCst) == COUNT.load(Acquire) {
+            deadlock();
+        }
+        if polls {
+            drop(inbox);
+            poll_system(c, time, here.bell.as_ref());
+            inbox = locked(&here.inbox);
+        } else {
+            let limit = time.map(|t| Instant::now() + t);
+            while here.asleep.load(SeqCst) {
+                inbox = match limit {
+                    None => here.condition.wait(inbox).unwrap_or_else(|e| e.into_inner()),
+                    Some(limit) => {
+                        let left = limit.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        here.condition.wait_timeout(inbox, left).unwrap_or_else(|e| e.into_inner()).0
+                    }
+                };
+            }
+        }
+    }
+    here.asleep.store(false, SeqCst);
+    inbox.polling = false;
+    if std::mem::take(&mut inbox.forever) {
+        FOREVER.fetch_sub(1, SeqCst);
+    }
 }

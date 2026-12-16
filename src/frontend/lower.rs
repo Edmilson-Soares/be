@@ -86,6 +86,7 @@ struct Module_ {
     /// The functions that copy structs, lists and maps, and the fields of each struct.
     copies: HashMap<Type, usize>,
     fields: Vec<Vec<Type>>,
+    free: super::cores::Free,
     map_prints: HashMap<Type, usize>,
     chan_drops: HashMap<Type, usize>,
     /// The functions that are values, and for each type the function that calls them.
@@ -140,6 +141,7 @@ pub fn lower(p: &TProgram) -> Module {
         map_drops: HashMap::new(),
         copies: HashMap::new(),
         fields: p.structs.clone(),
+        free: super::cores::free(p),
         map_prints: HashMap::new(),
         chan_drops: HashMap::new(),
         closures: p.closures.clone(),
@@ -524,7 +526,8 @@ impl FnLower<'_> {
                     self.poke(a.ty, addr, v);
                 }
                 let address = self.rt(&format!("__be_fnaddr.{entry}"), &[], Ty::I64, vec![]);
-                self.rt("be_spawn", &[Ty::I64, Ty::I64], Ty::Unit, vec![address, pack]);
+                let name = if self.m.free.task(call) { "be_spawn_free" } else { "be_spawn" };
+                self.rt(name, &[Ty::I64, Ty::I64], Ty::Unit, vec![address, pack]);
             }
             TStmt::Send(channel, value) => {
                 let mark = self.held.len();
@@ -861,11 +864,7 @@ impl FnLower<'_> {
     /// Changes the number of references, and gives the new one.
     fn references(&mut self, by: i64) -> Value {
         let at = self.field_addr(Value::Param(0), 1);
-        let before = self.peek(Type::Int, at.clone());
-        let dst = self.temp();
-        self.emit(Inst::Bin { dst, op: BinKind::Add, ty: Ty::I64, lhs: before, rhs: Value::ConstInt(by, Ty::I64) });
-        self.poke(Type::Int, at, Value::Temp(dst));
-        Value::Temp(dst)
+        self.rt("be_count", &[Ty::I64, Ty::I64], Ty::I64, vec![at, Value::ConstInt(by, Ty::I64)])
     }
 
     fn closure_copy(&mut self) -> usize {

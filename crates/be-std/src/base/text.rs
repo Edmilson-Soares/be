@@ -1,11 +1,11 @@
 //! The methods of text (`std/prelude.bex`). Positions are of characters.
 
 use crate::buffer::Buffer;
-use crate::global::Global;
+use crate::per_thread;
 use crate::runtime::text::{bytes, Str};
 
-static OUT: Global<Buffer> = Global::new(Buffer::new());
-static ITEMS: Global<Vec<Buffer>> = Global::new(Vec::new());
+per_thread! { static OUT: Buffer = Buffer::new(); }
+per_thread! { static ITEMS: Vec<Buffer> = Vec::new(); }
 
 /// The text of a program comes from outside too, and may not be UTF-8.
 fn text<'a>(s: Str) -> std::borrow::Cow<'a, str> {

@@ -37,10 +37,26 @@ impl Stream {
 
     pub fn write(self, text: impl AsRef<[u8]>) {
         let text = text.as_ref();
+        if task::several() && matches!(self, Stream::Out) {
+            // each core has its own line, so that those of two tasks do not mix
+            return unsafe { (*task::core()).line.extend_from_slice(text) };
+        }
         unsafe { libc::fwrite(text.as_ptr().cast(), 1, text.len(), self.file()) };
     }
 
+    /// What this core wrote goes to the stream of the process.
+    pub fn end_line() {
+        if task::several() {
+            let line = unsafe { &mut (*task::core()).line };
+            unsafe { libc::fwrite(line.as_ptr().cast(), 1, line.len(), Stream::Out.file()) };
+            line.clear();
+        }
+    }
+
     pub fn flush(self) {
+        if matches!(self, Stream::Out) {
+            Stream::end_line();
+        }
         unsafe { libc::fflush(self.file()) };
     }
 }
@@ -55,6 +71,10 @@ pub fn die(message: impl AsRef<[u8]>) -> ! {
     be_flush();
     let line = [b"error: ", message.as_ref(), b"\n"].concat();
     Stream::Error.write(line);
+    if task::several() {
+        // the other cores are still running: nothing is torn down under them
+        unsafe { libc::_exit(1) }
+    }
     unsafe { libc::exit(1) }
 }
 

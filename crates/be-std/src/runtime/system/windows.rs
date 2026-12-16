@@ -50,6 +50,11 @@ impl Stack {
         (!fiber.is_null()).then_some(Stack { fiber })
     }
 
+    /// A fiber starts only once.
+    pub unsafe fn reuse(&mut self) -> bool {
+        false
+    }
+
     pub unsafe fn free(&mut self) {
         DeleteFiber(self.fiber);
     }
@@ -81,7 +86,10 @@ pub unsafe fn watch_stacks(main: *mut Task) {
     if (*main).stack.fiber.is_null() {
         die("could not start the tasks");
     }
-    AddVectoredExceptionHandler(1, fault);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        AddVectoredExceptionHandler(1, fault);
+    });
 }
 
 // ---- the output is the same on every system: "\n" alone, and UTF-8 also in the console ----
@@ -109,3 +117,17 @@ extern "C" fn prepare_output() {
 #[used]
 #[link_section = ".CRT$XCU"]
 static PREPARE: extern "C" fn() = prepare_output;
+
+/// `WSAPoll` only waits for sockets: while other cores run, the wait is cut into short ones.
+pub struct Bell;
+
+impl Bell {
+    pub fn new() -> Option<Bell> {
+        Some(Bell)
+    }
+    pub fn handle(&self) -> Option<i64> {
+        None
+    }
+    pub fn ring(&self) {}
+    pub fn quiet(&self) {}
+}

@@ -933,29 +933,29 @@ fn uses(e: &TExpr, l: usize) -> bool {
 
 /// Is there a part of `e` that satisfies `hit`?
 pub fn contains(e: &TExpr, hit: &dyn Fn(&TKind) -> bool) -> bool {
-    if hit(&e.kind) {
-        return true;
-    }
+    hit(&e.kind) || children(e).into_iter().any(|c| contains(c, hit))
+}
+
+/// The expressions directly inside this one.
+pub fn children(e: &TExpr) -> Vec<&TExpr> {
     match &e.kind {
-        TKind::Neg(a) | TKind::Not(a) | TKind::Convert(a) | TKind::Len(a) | TKind::Deref(a) => contains(a, hit),
-        TKind::Field(a, _) | TKind::FieldAddr(a, _) | TKind::Pop(a) | TKind::TempRef(a) => contains(a, hit),
-        TKind::Index(a, b) | TKind::IndexAddr(a, b) | TKind::Push(a, b) | TKind::Contains(a, b) | TKind::Bind(_, a, b) => contains(a, hit) || contains(b, hit),
-        TKind::ListNew(v) => v.iter().any(|a| contains(a, hit)),
-        TKind::MapNew(v) => v.iter().any(|(k, a)| contains(k, hit) || contains(a, hit)),
-        TKind::MapGet(a, b, c) => contains(a, hit) || contains(b, hit) || contains(c, hit),
-        TKind::Keys(a) | TKind::Values(a) => contains(a, hit),
-        TKind::Remove(a, b) | TKind::KeyAt(a, b) => contains(a, hit) || contains(b, hit),
-        TKind::New(v, c) => v.iter().chain(c.iter().flat_map(|c| &c.1)).any(|a| contains(a, hit)),
-        TKind::Binary(_, a, b) | TKind::Offset(a, b) => contains(a, hit) || contains(b, hit),
-        TKind::Ternary(a, b, c) => contains(a, hit) || contains(b, hit) || contains(c, hit),
-        TKind::CallValue(f, args) => contains(f, hit) || args.iter().any(|a| contains(a, hit)),
-        TKind::Call(_, args) | TKind::Extern(_, args) | TKind::Closure(_, args) => args.iter().any(|a| contains(a, hit)),
-        TKind::Load(_) | TKind::Move(_) | TKind::AddrOf(_) => false,
-        TKind::MakeError(a) | TKind::IsSome(a) | TKind::ErrorMessage(a) | TKind::Try(a, _) => contains(a, hit),
-        TKind::Some(a) | TKind::Unwrap(a) | TKind::CloneOpt(a) | TKind::Copy(a) => contains(a, hit),
-        TKind::MakeChan(a) | TKind::Recv(a) | TKind::Close(a) => contains(a, hit),
-        TKind::Coalesce(a, b) => contains(a, hit) || contains(b, hit),
-        TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Str(_) | TKind::Nil => false,
+        TKind::Neg(a) | TKind::Not(a) | TKind::Convert(a) | TKind::Len(a) | TKind::Deref(a) => vec![a],
+        TKind::Field(a, _) | TKind::FieldAddr(a, _) | TKind::Pop(a) | TKind::TempRef(a) => vec![a],
+        TKind::Index(a, b) | TKind::IndexAddr(a, b) | TKind::Push(a, b) | TKind::Contains(a, b) | TKind::Bind(_, a, b) => vec![a, b],
+        TKind::ListNew(v) => v.iter().collect(),
+        TKind::MapNew(v) => v.iter().flat_map(|(k, a)| [k, a]).collect(),
+        TKind::MapGet(a, b, c) | TKind::Ternary(a, b, c) => vec![a, b, c],
+        TKind::Keys(a) | TKind::Values(a) => vec![a],
+        TKind::Remove(a, b) | TKind::KeyAt(a, b) => vec![a, b],
+        TKind::New(v, c) => v.iter().chain(c.iter().flat_map(|c| &c.1)).collect(),
+        TKind::Binary(_, a, b) | TKind::Offset(a, b) | TKind::Coalesce(a, b) => vec![a, b],
+        TKind::CallValue(f, args) => std::iter::once(&**f).chain(args).collect(),
+        TKind::Call(_, args) | TKind::Extern(_, args) | TKind::Closure(_, args) => args.iter().collect(),
+        TKind::MakeError(a) | TKind::IsSome(a) | TKind::ErrorMessage(a) | TKind::Try(a, _) => vec![a],
+        TKind::Some(a) | TKind::Unwrap(a) | TKind::CloneOpt(a) | TKind::Copy(a) => vec![a],
+        TKind::MakeChan(a) | TKind::Recv(a) | TKind::Close(a) => vec![a],
+        TKind::Load(_) | TKind::Move(_) | TKind::AddrOf(_) => Vec::new(),
+        TKind::Int(_) | TKind::Float(_) | TKind::Bool(_) | TKind::Str(_) | TKind::Nil => Vec::new(),
     }
 }
 
