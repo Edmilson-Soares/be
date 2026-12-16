@@ -1,0 +1,56 @@
+# The install scripts, with the latest release.
+name: install
+
+on:
+  push:
+    branches: [main]
+    paths: [install.sh, install.ps1, .github/workflows/install.yml]
+  pull_request:
+    paths: [install.sh, install.ps1, .github/workflows/install.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          touch ~/.bashrc
+          sh install.sh
+          sh install.sh # again: an update
+          [ "$(grep -c 'BÊ installer' ~/.bashrc)" = 1 ]
+          printf 'fn main() { print("installed") }\n' > a.bex
+          [ "$(~/.be/bin/be run a.bex)" = installed ]
+          sh install.sh --uninstall
+          [ ! -e ~/.be/bin/be ] && ! grep -q 'BÊ installer' ~/.bashrc
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          $ErrorActionPreference = "Stop"
+          iex (Get-Content install.ps1 -Raw)   # as the command of the README does
+          .\install.ps1                        # again: an update
+          $dir = "$env:USERPROFILE\.be\bin"
+          $path = [Environment]::GetEnvironmentVariable("Path", "User").Split(";")
+          if (@($path | Where-Object { $_ -eq $dir }).Count -ne 1) { throw "the PATH is wrong: $path" }
+          Set-Content a.bex 'fn main() { print("installed") }'
+          $out = & "$dir\be.exe" run a.bex
+          if ($out -ne "installed") { throw "be run: $out" }
+          .\install.ps1 -Uninstall
+          if (Test-Path "$dir\be.exe") { throw "be.exe is still there" }

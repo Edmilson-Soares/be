@@ -28,6 +28,20 @@ The language is in development. What exists today is described by milestone:
 
 Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
 
+## Install
+
+Linux and macOS:
+
+    curl -fsSL https://raw.githubusercontent.com/Edmilson-Soares/be/main/install.sh | sh
+
+Windows:
+
+    powershell -c "iex (irm https://raw.githubusercontent.com/Edmilson-Soares/be/main/install.ps1)"
+
+It installs the latest release in `~/.be/bin`, after checking its SHA-256, and adds that folder to your `PATH`. The same command updates it. `BE_VERSION=0.5.0-beta.1` chooses a version, and `sh install.sh --uninstall` removes it. The files are also in the [releases](https://github.com/Edmilson-Soares/be/releases).
+
+The rest of this page is for building the compiler from its source.
+
 ## Requirements
 - Rust >= 1.85
 - LLVM 19 with headers (`apt install llvm-19-dev libpolly-19-dev libzstd-dev zlib1g-dev`, or `scripts/setup_llvm.sh`) and a linker (`cc`).
