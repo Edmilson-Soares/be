@@ -85,6 +85,26 @@ unsafe fn first(top: *mut u64) -> *mut u64 {
     at
 }
 
+/// 32 bits, as a Raspberry Pi. Sixteen words of floating point, one that only keeps the alignment to 8 bytes,
+/// eight registers, and where to go on.
+#[cfg(target_arch = "arm")]
+#[unsafe(naked)]
+unsafe extern "C" fn switch_stack(from: *mut *mut u64, to: *mut u64) {
+    naked_asm!(
+        "push {{r4-r11, lr}}", "sub sp, sp, #4", "vpush {{d8-d15}}",
+        "str sp, [r0]", "mov sp, r1",
+        "vpop {{d8-d15}}", "add sp, sp, #4", "pop {{r4-r11, pc}}",
+    )
+}
+
+#[cfg(target_arch = "arm")]
+unsafe fn first(top: *mut u64) -> *mut u64 {
+    let at = top.sub(13);
+    at.write_bytes(0, 13);
+    *at.cast::<u32>().add(25) = task::body as *const () as u32;
+    at
+}
+
 unsafe extern "C" fn fault(signal: c_int, info: *mut libc::siginfo_t, _context: *mut c_void) {
     let at = (*info).si_addr() as usize;
     let mut t = task::all();

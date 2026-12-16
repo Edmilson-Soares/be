@@ -48,7 +48,11 @@ pub(super) fn find_for(target: Option<&'static Target>) -> Result<Toolchain, Str
     }
     if exists("zig", "version") {
         // without optimisation, zig adds checks that need its own library
-        return Ok(toolchain("zig", &["cc", "-target", target.zig, "-fno-sanitize=undefined"]));
+        let mut zig = toolchain("zig", &["cc", "-target", target.zig, "-fno-sanitize=undefined"]);
+        if !target.cpu.is_empty() {
+            zig.arguments.push(format!("-mcpu={}", target.cpu));
+        }
+        return Ok(zig);
     }
     let or = target.gcc.map_or(String::new(), |gcc| format!(", or `{gcc}`"));
     Err(format!("no C compiler for `{}`: install zig (https://ziglang.org/download){or}", target.name))

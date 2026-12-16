@@ -7,7 +7,8 @@
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
-all="x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+all="x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf arm-unknown-linux-musleabihf
+x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnu x86_64-pc-windows-msvc"
 if [ "${1:-}" = --ready ]; then
     ls -l prebuilt/std.pack
@@ -42,7 +43,7 @@ for t in $targets; do
             # also for the libraries that this one uses
             export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C dlltool=$here/target/be-std/dlltool"
         fi ;;
-      *-musl) set -- "$@" "$t/libunwind.a=$(rustc --print sysroot)/lib/rustlib/$t/lib/self-contained/libunwind.a" ;;
+      *-musl|*-musleabihf) set -- "$@" "$t/libunwind.a=$(rustc --print sysroot)/lib/rustlib/$t/lib/self-contained/libunwind.a" ;;
       *-msvc) flags="-C target-feature=+crt-static" library=$out/be_std.lib ;;
     esac
     cargo rustc --locked -q -p be-std --lib --profile std --crate-type staticlib --target "$t" --target-dir target/be-std -- $flags

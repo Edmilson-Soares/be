@@ -7,7 +7,7 @@ pub mod semver;
 pub mod tests;
 pub mod native;
 pub mod prebuilt;
-mod target;
+pub(crate) mod target;
 pub mod toolchain;
 
 use crate::codegen::llvm::{self, LlvmBackend};
@@ -138,9 +138,9 @@ pub fn with_llvm_for<R>(
     f: impl FnOnce(&Module<'_>, &TargetMachine) -> Result<R, String>,
 ) -> Result<R, String> {
     let ctx = Context::create();
-    let backend = LlvmBackend::new(&ctx, "be");
-    backend.lower_module(ir)?;
     let machine = llvm::target_machine(opt, triple)?;
+    let backend = LlvmBackend::new(&ctx, "be", &machine);
+    backend.lower_module(ir)?;
     llvm::prepare_module(&backend.module, &machine, opt)?;
     f(&backend.module, &machine)
 }

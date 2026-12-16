@@ -2,6 +2,7 @@
 # Programs compiled on one system to run on another (`be build --target`):
 #   scripts/cross.sh build <target> <folder>     compiles the tests of the standard modules, with $BE
 #   scripts/cross.sh run <folder>                on the other system: runs them and compares
+# BE_RUNNER is a program that runs them, such as qemu-arm.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 names="math io json net http signal time"
@@ -19,7 +20,7 @@ case "${1:-}" in
         program=$2/$name-$level
         [ -f "$program.exe" ] && program=$program.exe
         chmod +x "$program"
-        if "$program" </dev/null >"$out" && cmp -s "$out" "$root/tests/std/$name.out"; then
+        if ${BE_RUNNER:-} "$program" </dev/null >"$out" && cmp -s "$out" "$root/tests/std/$name.out"; then
           echo "ok $name-$level"
         else
           echo "FAIL $name-$level"; diff "$root/tests/std/$name.out" "$out" | head -10 || true; fail=1
@@ -28,5 +29,5 @@ case "${1:-}" in
     done
     rm -f "$out"
     exit $fail ;;
-  *) sed -n 2,4p "$0"; exit 2 ;;
+  *) sed -n 2,5p "$0"; exit 2 ;;
 esac

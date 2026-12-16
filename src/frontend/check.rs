@@ -18,6 +18,9 @@ pub enum IntKind {
     U16,
     U32,
     U64,
+    /// `size_t` and `ssize_t` of C: as wide as a pointer of the target in memory and in C, and 64 bits here.
+    Usize,
+    Isize,
 }
 
 impl IntKind {
@@ -31,6 +34,8 @@ impl IntKind {
             U16 => "u16",
             U32 => "u32",
             U64 => "u64",
+            Usize => "usize",
+            Isize => "isize",
         }
     }
 
@@ -44,8 +49,18 @@ impl IntKind {
             U8 => (0, u8::MAX as i128),
             U16 => (0, u16::MAX as i128),
             U32 => (0, u32::MAX as i128),
-            U64 => (0, u64::MAX as i128),
+            U64 | Usize => (0, u64::MAX as i128),
+            Isize => (i64::MIN as i128, i64::MAX as i128),
         }
+    }
+
+    /// Every value of the 64 bits is one of its own.
+    pub fn is_whole(self) -> bool {
+        matches!(self, IntKind::U64 | IntKind::Usize | IntKind::Isize)
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, IntKind::I8 | IntKind::I16 | IntKind::I32 | IntKind::Isize)
     }
 }
 
@@ -300,6 +315,8 @@ fn named_type(n: &str, structs: &[&'static str]) -> Option<Type> {
         "u16" | "uint16" => Type::Sized(U16),
         "u32" | "uint32" => Type::Sized(U32),
         "u64" | "uint64" => Type::Sized(U64),
+        "usize" => Type::Sized(Usize),
+        "isize" => Type::Sized(Isize),
         "float" | "float64" => Type::Float,
         "float32" => Type::F32,
         "char" => Type::Char,
@@ -3343,7 +3360,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let a = self.value(fr, a)?;
-                let signed = !matches!(a.ty, Type::Sized(IntKind::U8 | IntKind::U16 | IntKind::U32 | IntKind::U64));
+                let signed = !matches!(a.ty, Type::Sized(k) if !k.is_signed());
                 if !(a.ty.is_number() && signed || a.ty == Type::Unknown) {
                     return fail(format!("operator '-' not applicable to '{}'", a.ty.name()), e.span);
                 }
@@ -3455,7 +3472,7 @@ impl<'a> Checker<'a> {
             }
             // `u64(18446744073709551615)`: the literal only fits in the target type
             let a = match (target, &arg.kind) {
-                (Some(t @ Type::Sized(IntKind::U64)), ExprKind::Int(_)) => self.value_as(fr, arg, t)?,
+                (Some(t @ Type::Sized(IntKind::U64 | IntKind::Usize)), ExprKind::Int(_)) => self.value_as(fr, arg, t)?,
                 _ => self.value(fr, arg)?,
             };
             let from = a.ty;

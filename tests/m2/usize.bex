@@ -1,0 +1,24 @@
+// `size_t` and `ssize_t`: the width of C outside, and 64 bits here
+extern fn strlen(s: str): usize
+extern fn calloc(n: usize, size: usize): *mut u8
+extern fn free(p: *mut u8)
+extern fn memcmp(a: str, b: str, n: usize): i32
+fn main() {
+    let n: usize = 5
+    unsafe {
+        n += strlen("abc")
+        print(n, n > 7, int(n) - 10, usize(3) * n)
+        print(memcmp("abcd", "abce", 3) == 0, memcmp("abcd", "abce", 4) < 0)
+        const memory = calloc(4, 1)
+        print(*memory)
+        free(memory)
+    }
+    let s: *usize = &n
+    let low: isize = -3
+    let p: *mut isize = &mut low
+    unsafe {
+        *p -= 1
+        print(*s, low, -*p)
+    }
+    print(usize(18446744073709551615), isize(-1))
+}

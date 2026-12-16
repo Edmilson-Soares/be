@@ -78,7 +78,17 @@ The three have the same optimisation options (`-O0` to `-O3`, `-O0` without one)
     be -e 'print("hi")'             # code, which can use all of `std`
     be -p 'std.math.sqrt(2.0)'      # the value of an expression
 
-`be build --target <system>` compiles for another system or processor: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static: they run on any Linux, with nothing installed), the same two with `-gnu` (with the C library of the system), `x86_64-pc-windows-gnu`, `x86_64-apple-darwin` or `aarch64-apple-darwin`. In a project the executable goes to `build/<target>/`. LLVM is ready for all of them; the C compiler that links is another one:
+`be build --target <system>` compiles for another system or processor: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static: they run on any Linux, with nothing installed), `linux-armv7` and `linux-armv6` (static, for 32-bit ARM: see below), the same two with `-gnu` (with the C library of the system), `x86_64-pc-windows-gnu`, `x86_64-apple-darwin` or `aarch64-apple-darwin`. In a project the executable goes to `build/<target>/`. LLVM is ready for all of them; the C compiler that links is another one:
+
+For a Raspberry Pi, compile on your computer and copy the executable, which needs nothing there:
+
+| System of the Raspberry Pi | |
+|---|---|
+| 64 bits (Pi 3, 4, 5, Zero 2) | `be build app.bex --target linux-arm64`; `be` itself also runs there, with the download `linux-arm64` |
+| 32 bits, Pi 2 or later | `be build app.bex --target linux-armv7` |
+| 32 bits, any of them (also the first and the Zero) | `be build app.bex --target linux-armv6` |
+
+`uname -m` says which: `aarch64`, `armv7l` or `armv6l`. The 32-bit targets are linked with `zig`; in them, `int` still has 64 bits, `size_t` of C is `usize`, and dates of files after January 2038 are wrong. `be` itself does not run on a system of 32 bits.
 
 - between two Macs, the one of Apple already does it;
 - for Linux and Windows, the cross compiler of GCC (`x86_64-linux-gnu-gcc`, `aarch64-linux-gnu-gcc`, `x86_64-w64-mingw32-gcc`);
