@@ -1,0 +1,62 @@
+# BÊ - experimental compiler (Rust + Inkwell + LLVM)
+
+BÊ is a statically typed language with inference and ownership, without a garbage collector, compiled to native code.
+
+    source text -> tokens -> AST -> types and ownership -> BÊ IR (SSA, GVN, SCCP) -> LLVM IR -> object -> executable
+
+A program starts in `fn main()`; the top level of a file only has declarations:
+
+```
+const name = "BÊ"
+
+fn main() {
+    print("Hello,", name)
+}
+```
+
+The language is in development. What exists today is described by milestone:
+
+| | |
+|---|---|
+| `docs/M1.md` | numbers, text, control flow, functions |
+| `docs/M2.md` | ownership, references, pointers, calling C |
+| `docs/M3.md` | structs, lists, maps, errors, optionals |
+| `docs/M4.md` | tasks, channels, `select` |
+| `docs/M5.md` | `main` and modules |
+
+Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
+
+## Requirements
+- Rust >= 1.85
+- LLVM 19 with headers (`apt install llvm-19-dev libpolly-19-dev libzstd-dev zlib1g-dev`, or `scripts/setup_llvm.sh`) and a linker (`cc`).
+  For another LLVM version, change the feature in `Cargo.toml` (e.g. `llvm21-1`) and keep Inkwell pinned.
+
+## Usage
+Builds and tests are done with Bazel (`scripts/bazel.sh` points to LLVM 19 and the cache); Cargo still works.
+
+    scripts/bazel.sh build //:be
+    scripts/bazel.sh test //...                              # everything
+    scripts/bazel.sh test //... --nocache_test_results       # validate a milestone: really runs
+
+    cargo build
+    cargo test
+    cargo run -- run examples/hello.bex                      # compiles to a native executable and runs it
+    cargo run -- jit examples/hello.bex                      # runs it without writing an executable
+    cargo run -- check examples/hello.bex                    # only checks it
+    cargo run -- build examples/fib.bex -o fib -O2
+    cargo run -- build examples/fib.bex --emit be-ir         # tokens|ast|be-ir|llvm-ir|asm|obj
+    cargo run -- build examples/fib.bex --emit llvm-ir -O2   # compare -O0 with -O2
+    cargo run -- build examples/fib.bex --stats --emit be-ir # metrics and time per phase
+
+The exit code is 0, or 1 after an error. `BE_MEMCHECK=1` makes the program report how many values are still alive when it ends.
+
+The programs in `examples/` declare what they print in comments (`// expect-out:`, one per line) and the exit code (`// expect-exit:`). `scripts/smoke.sh` checks them in JIT and native.
+
+## Optimizer options
+
+With no options, `be` runs the BÊ IR optimizer and its own SSA (pruned `mem2reg`).
+`--gvn` and `--sccp` are optional; `--no-ssa` keeps variables in slots (diagnostics);
+`--no-opt` turns off all of BÊ's own passes. `--be-opt` and `--ssa` are the explicit forms
+of the normal configuration. Details, and what the passes do not see yet, in `docs/PIPELINE.md`.
+
+    python3 bench/bench.py          # benchmarks (use `cargo build --release`)
