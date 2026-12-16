@@ -1,0 +1,24 @@
+[um, dois, , três!] 16
+17 true false true
+true false true true false
+[a, b.txt] [b, olá.txt] true
+[] 0
+true true true true true true true
+true true
+true true
+false
+src/main.fg a/c ../.. . /x/y
+a/c a a ../../b
+a/b . / / a
+c.txt b a []
+.gz [] [] []
+nothing
+é []
+true true true true
+true 0 true []
+false 1 0 true
+two  words "q" \
+
+true
+no newline: 1
+true

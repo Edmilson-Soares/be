@@ -1,0 +1,14 @@
+import * as io from "be:io"
+
+// nothing else runs after `exit`, not even with values alive
+fn main() {
+    const text = "a" + "b"
+    leave()
+    print("never", text)
+    io.writeError("never")
+}
+
+fn leave() {
+    io.writeError("leaving\n")
+    io.exit(1)
+}

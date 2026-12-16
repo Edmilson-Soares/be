@@ -419,12 +419,13 @@ pub fn write_asm(module: &Module<'_>, machine: &TargetMachine, path: &Path) -> R
 /// What the generated code expects from the C library of Microsoft, which the JIT cannot find by itself.
 #[cfg(windows)]
 fn windows_symbols() {
+    use std::ffi::c_void;
     extern "C" {
         fn __chkstk();
         fn _strdup();
-        fn memcpy();
-        fn memmove();
-        fn memset();
+        fn memcpy(to: *mut c_void, from: *const c_void, n: usize) -> *mut c_void;
+        fn memmove(to: *mut c_void, from: *const c_void, n: usize) -> *mut c_void;
+        fn memset(to: *mut c_void, value: i32, n: usize) -> *mut c_void;
         static _fltused: i32;
     }
     let symbols = [

@@ -1,0 +1,67 @@
+import * as io from "be:io"
+
+fn main() {
+    const dir = io.join(io.tempDir(), "be-io-" + str(io.pid()))
+    io.mkdir(io.join(dir, "a/b/c"))?
+    io.mkdir(dir)?
+    const file = io.join(dir, "a/olá.txt")
+    io.writeText(file, "um\r\ndois\n\ntrês")?
+    io.append(file, "!\n")?
+    print(io.readLines(file)?, len(io.readText(file)?))
+    const s = io.stat(file)?
+    print(s.size, s.isFile, s.isDir, s.modified > 1700000000000)
+    print(io.exists(file), io.isDir(file), io.isFile(file), io.isDir(dir), io.exists("no such file"))
+
+    // copy and move replace what was there
+    const other = io.join(dir, "other.txt")
+    const moved = io.join(dir, "b.txt")
+    io.writeText(other, "a longer text than the one of the copy")?
+    io.writeText(moved, "x")?
+    io.copy(file, other)?
+    io.move(other, moved)?
+    print(io.list(dir)?, io.list(io.join(dir, "a"))?, io.readText(moved)? == io.readText(file)?)
+    io.writeText(moved, "")?
+    print(io.readLines(moved)?, len(io.readText(moved)?))
+
+    const _, missing = io.readText(io.join(dir, "missing"))
+    const _, folder = io.readText(dir)
+    const _, full = io.remove(dir)
+    const _, stat = io.stat(io.join(dir, "missing"))
+    const _, list = io.list(file)
+    const _, write = io.writeText(io.join(dir, "no/such/folder"), "x")
+    const _, mkdir = io.mkdir(io.join(file, "x"))
+    print(missing != nil, folder != nil, full != nil, stat != nil, list != nil, write != nil, mkdir != nil)
+
+    const before = io.cwd()
+    io.chdir(dir)?
+    print(io.real("a/b/..")? == io.join(io.cwd(), "a"), io.absolute("x/../y") == io.join(io.cwd(), "y"))
+    io.chdir(before)?
+    print(io.cwd() == before, io.isAbsolute(before))
+    io.removeAll(dir)?
+    print(io.exists(dir))
+
+    print(io.normalize("src/lib/../main.fg"), io.normalize("a/./b/../c"), io.normalize("../../a/.."), io.normalize(""), io.normalize("/../x//y/"))
+    print(io.join("a/b", "../c"), io.join("", "a"), io.join("a", ""), io.join("../", "../b"))
+    print(io.dirname("a/b/c.txt"), io.dirname("a"), io.dirname("/a"), io.dirname("/"), io.dirname("a/b/"))
+    print(io.basename("a/b/c.txt"), io.basename("a/b/"), io.basename("a"), "[" + io.basename("/") + "]")
+    print(io.extname("a.tar.gz"), "[" + io.extname(".profile") + "]", "[" + io.extname("a.b/c") + "]", "[" + io.extname("..") + "]")
+
+    print(io.env("BE_NOT_THERE") ?? "nothing")
+    io.setEnv("BE_IO_TEST", "é")
+    io.setEnv("BE_IO_EMPTY", "")
+    print(io.env("BE_IO_TEST") ?? "nothing", io.args())
+    print(io.cores() > 0, io.pid() > 0, len(io.os()) > 4, len(io.arch()) > 5)
+
+    const git = io.run("git", ["--version"])?
+    print(git.ok, git.code, len(git.stdout) > 10, "[" + git.stderr + "]")
+    const bad = io.run("git", ["no-such-command", "two words", "a\"b\\"])?
+    print(bad.ok, bad.code, len(bad.stdout), len(bad.stderr) > 10)
+    const value = io.run("git", ["-c", "be.test=two  words \"q\" \\", "config", "be.test"])?
+    print(value.stdout)
+    const _, none = io.run("no-such-program-xyz", ["a"])
+    print(none != nil)
+
+    io.write("no newline: ")
+    io.write("1\n")
+    print(io.readLine() == nil)
+}
