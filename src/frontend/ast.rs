@@ -198,6 +198,8 @@ pub struct Program {
     pub main: Vec<Stmt>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
+    /// The text that belongs to the standard modules, in the linked program.
+    pub standard: Vec<Span>,
 }
 
 /// `import d from "p"`, `import * as n from "p"`, `import { a, b as c } from "p"`.

@@ -1,6 +1,7 @@
 //! Tests of the compiler: lexer, parser, checks, lowering, BÊ IR passes, command line, examples and
 //! generated programs. The programs in `tests/m1` to `tests/m5` cover each feature of the language.
 
+mod be_test;
 mod check;
 mod gen;
 mod integration;

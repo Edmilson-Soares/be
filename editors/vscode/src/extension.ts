@@ -105,6 +105,13 @@ async function terminal(name: string, args: string[], cwd: string): Promise<void
   await vscode.tasks.executeTask(task)
 }
 
+/** `be test`, for one test, a file or the whole project. */
+async function runTests(uri?: vscode.Uri, name?: string): Promise<void> {
+  await vscode.workspace.saveAll(false)
+  const root = uri ? (core.projectOf(uri.fsPath) ?? dirname(uri.fsPath)) : currentProject()
+  if (root) await terminal('test', ['test', ...(uri ? [uri.fsPath] : []), ...(name ? ['-t', name] : [])], root)
+}
+
 /** The project when the file is its entry or one of its modules; a file with its own main runs alone. */
 async function program(command: 'run' | 'build', uri?: vscode.Uri): Promise<void> {
   const file = (uri ?? vscode.window.activeTextEditor?.document.uri)?.fsPath
@@ -235,6 +242,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('be.run', (uri?: vscode.Uri) => program('run', uri)),
     vscode.commands.registerCommand('be.build', (uri?: vscode.Uri) => program('build', uri)),
+    vscode.commands.registerCommand('be.test', () => runTests()),
+    vscode.commands.registerCommand('be.testOne', runTests),
     vscode.commands.registerCommand('be.newProject', newProject),
     vscode.commands.registerCommand('be.addPackage', addPackage),
     vscode.commands.registerCommand('be.installPackages', async () => {
@@ -258,9 +267,12 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.languages.registerCompletionItemProvider(inFiles, { provideCompletionItems: complete }, '.'),
     vscode.languages.registerCodeLensProvider(inFiles, {
       provideCodeLenses: (doc) =>
-        core.declarations(doc.getText()).filter((d) => d.name === 'main' && d.kind === 'function').map((d) => {
+        core.declarations(doc.getText()).filter((d) => d.kind === 'function').flatMap((d) => {
           const at = doc.positionAt(d.start)
-          return new vscode.CodeLens(new vscode.Range(at, at), { title: '$(play) Run', command: 'be.run', arguments: [doc.uri] })
+          const lens = (title: string, command: string, args: unknown[]) => [new vscode.CodeLens(new vscode.Range(at, at), { title, command, arguments: args })]
+          if (d.name === 'main') return lens('$(play) Run', 'be.run', [doc.uri])
+          if (core.isTest(doc.fileName) && d.name.startsWith('test_')) return lens('$(beaker) Run Test', 'be.testOne', [doc.uri, d.name])
+          return []
         }),
     }),
   )

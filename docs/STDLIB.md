@@ -40,3 +40,43 @@ A mistake in the arguments (`factorial(-1)`, `clamp` with `lo > hi`, `mean` of a
 | `min` and `max` of any number of values or of a list | of two values |
 | `sign(2.5)` is `1.0` | `1` |
 | `choice(list)`, `shuffle(list)` | do not exist yet: `list[math.randomInt(0, len(list) - 1)]` |
+
+## `be:test` and `be test`
+
+```
+// tests/math.test.bex
+import { equal, notNil } from "be:test"
+import { divide } from "../src/lib"
+
+fn test_divide() {
+    equal(divide(10, 2)?, 5)          // an error that reaches the test fails it
+}
+
+fn test_divide_by_zero() {
+    const _, err = divide(1, 0)
+    notNil(err)
+    equal(err.message, "division by zero")
+}
+```
+
+`be test [path]... [-t text] [--timeout 30s]` looks for the files `*.test.bex` of the project (or of the paths) and runs their functions `test_*`, which have no parameters and return nothing. `-t` chooses the tests with that text in the name. Folders that are hidden or called `build` or `node_modules`, and other projects inside this one, are skipped.
+
+- Each test is a program of its own, in another process: the top-level variables start again, and a test that fails, crashes or does not end (30 s) does not stop the others. They run at the same time, so two tests must not write the same file.
+- What a test prints is only shown if it fails.
+- The exit code is 0 if everything passed, 1 if something failed or does not compile, 2 if there was nothing to run.
+- A test file has no `main`. It imports the exports of other files; a file with `main` cannot be imported, so what is to be tested goes in a module.
+
+| | |
+|---|---|
+| `equal(actual, expected)` `notEqual(actual, unwanted)` | numbers, text, `bool`, `char` |
+| `near(actual, expected, tolerance)` | `float` |
+| `equalLists(actual, expected)` | element by element |
+| `isTrue(x)` `isFalse(x)` | |
+| `isNil(x)` `notNil(x)` | errors and optionals |
+| `fail(message)` | |
+
+The first expectation that fails ends the test, with the file and line of the call. The compiler adds that place as a last argument: the functions of `std/test.bex` have one parameter more, `at`.
+
+### Differences from Fogu
+
+`test("name", fn)` and `expect(x).toBe(y)` need functions as values and interfaces, which BÊ does not have yet.

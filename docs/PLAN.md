@@ -98,7 +98,7 @@ Ownership: a channel **moves** the value; an `emit` **lends it** to the listener
 
 ## Tools
 
-`be run | build | check | fmt | test`, and a VS Code extension (`editors/vscode`). `fmt` and `test` do not exist yet.
+`be run | build | check | fmt | test`, and a VS Code extension (`editors/vscode`). `fmt` does not exist yet.
 
 ## Architecture of what is missing
 

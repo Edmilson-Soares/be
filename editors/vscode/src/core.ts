@@ -47,6 +47,8 @@ export function code(text: string): string {
   return text.replace(/\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[^]|[^`\\])*`/g, blank)
 }
 
+export const isTest = (file: string) => file.endsWith('.test.bex')
+
 export const hasMain = (text: string) => /(^|[\n;}])[ \t]*fn\s+main\s*\(/.test(code(text))
 
 export type Kind = 'function' | 'struct' | 'method' | 'field' | 'variable' | 'constant'

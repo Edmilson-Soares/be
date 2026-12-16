@@ -67,7 +67,7 @@ test('every snippet compiles', { skip: !existsSync(be) && 'build the compiler fi
   const top = new Set(['main', 'fn', 'fne', 'struct', 'import'])
   const before = 'const list = [1]\n  const condition = true\n  const channel = chan<int>(1)\n'
   for (const { prefix, body } of Object.values(snippets)) {
-    if (prefix === 'import') continue
+    if (prefix === 'import' || prefix === 'test') continue
     const rest = prefix === 'fn' ? 'return n' : ''
     const text = body.join('\n').replace(/\$\{\d+:([^}]*)\}/g, '$1').replace('$0', rest)
     const helper = 'fn call(): (int, error) { return 1, nil }\n'

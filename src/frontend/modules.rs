@@ -81,6 +81,13 @@ impl Sources {
         (s, local)
     }
 
+    /// `file:line`.
+    fn place(&self, span: Span) -> String {
+        let s = self.0.iter().rev().find(|s| s.base <= span.start).unwrap_or(&self.0[0]);
+        let before = &s.src.as_bytes()[..(span.start - s.base).min(s.src.len())];
+        format!("{}:{}", s.path, before.iter().filter(|b| **b == b'\n').count() + 1)
+    }
+
     pub fn render(&self, d: &Diagnostic) -> String {
         let (s, local) = self.localize(d);
         crate::diag::render_all(&[local], &s.path, &s.src)
@@ -151,6 +158,23 @@ pub struct Package {
     pub entry: PathBuf,
 }
 
+/// Where a file starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Start<'a> {
+    /// A program.
+    Main,
+    /// Nowhere: it only has declarations.
+    Library,
+    /// This function takes the place of `main`.
+    Test(&'a str),
+    /// The same for all the tests, one after the other: to check a test file.
+    Tests,
+}
+
+/// The functions that `be test` runs.
+pub const TEST_PREFIX: &str = "test_";
+pub const TEST_FILE: &str = ".test.bex";
+
 /// Finds a package by its name.
 pub type Locate<'a> = &'a dyn Fn(&str) -> Result<Package, String>;
 
@@ -167,15 +191,33 @@ struct Loader<'a> {
 }
 
 /// Reads the entry and everything it imports.
-pub fn load(src: &str, file: &str, library: bool, locate: Locate, sources: &mut Sources) -> R<Program> {
+pub fn load(src: &str, file: &str, start: Start, locate: Locate, sources: &mut Sources) -> R<Program> {
     let entry = sources.add(file.to_string(), src.to_string());
     let mut program = parse(sources, entry)?;
-    if !library {
-        let start = take_main(&mut program, sources.0[entry].base)?;
+    if start != Start::Main {
+        if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
+            return fail("a library has no 'main' function, and neither does a test file", f.span);
+        }
+    }
+    let first: Vec<String> = match start {
+        Start::Main => vec!["main".into()],
+        Start::Library => Vec::new(),
+        Start::Test(name) => vec![name.into()],
+        Start::Tests => program.functions.iter().map(|f| f.name.clone()).filter(|n| n.starts_with(TEST_PREFIX)).collect(),
+    };
+    let mut tests = HashSet::new();
+    for name in first {
+        // a repeated name is an error of the first one
+        if !tests.insert(name.clone()) {
+            continue;
+        }
+        let body = take_main(&mut program, &name, sources.0[entry].base)?;
         // last of all: the top-level variables come first
-        program.main.push(start);
-    } else if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
-        return fail("a library has no 'main' function", f.span);
+        program.main.push(body);
+    }
+    if let Start::Test(_) = start {
+        // the others are like other programs: they may use `?`, which only `main` can
+        program.functions.retain(|f| !f.name.starts_with(TEST_PREFIX));
     }
     if program.imports.is_empty() && program.exports.is_empty() {
         return Ok(program);
@@ -184,24 +226,24 @@ pub fn load(src: &str, file: &str, library: bool, locate: Locate, sources: &mut 
     let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
     loader.seen.insert(canonical.clone(), None);
     loader.module(program, entry, &canonical)?;
-    link(loader.modules, loader.targets)
+    link(loader.modules, loader.targets, loader.sources)
 }
 
 /// The program starts in `fn main()`: its body becomes the last block of the entry file.
-fn take_main(p: &mut Program, base: usize) -> R<Stmt> {
-    let Some(i) = p.functions.iter().position(|f| f.name == "main") else {
-        return Err(Diagnostic::new("this program has no 'main' function", Span { start: base, end: base })
+fn take_main(p: &mut Program, name: &str, base: usize) -> R<Stmt> {
+    let Some(i) = p.functions.iter().position(|f| f.name == name) else {
+        return Err(Diagnostic::new(format!("this program has no '{name}' function"), Span { start: base, end: base })
             .with_note("a program starts in 'fn main() { ... }'"));
     };
     let f = p.functions.remove(i);
-    if let Some(again) = p.functions.iter().find(|f| f.name == "main") {
-        return fail("'main' is already declared", again.span);
+    if let Some(again) = p.functions.iter().find(|f| f.name == name) {
+        return fail(format!("'{name}' is already declared"), again.span);
     }
     if let Some(p) = f.params.first() {
-        return fail("'main' takes no parameters", p.span);
+        return fail(format!("'{name}' takes no parameters"), p.span);
     }
     if let Some((_, span)) = f.ret {
-        return fail("'main' returns no value", span);
+        return fail(format!("'{name}' returns no value"), span);
     }
     Ok(Stmt { kind: StmtKind::Block(f.body), span: f.span })
 }
@@ -349,7 +391,7 @@ fn declared(p: &Program, m: usize) -> R<HashMap<String, Symbol>> {
     Ok(out)
 }
 
-fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>) -> R<Program> {
+fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources: &Sources) -> R<Program> {
     let mut all = Program {
         structs: Vec::new(),
         externs: Vec::new(),
@@ -357,6 +399,7 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>) -> R<Pro
         main: Vec::new(),
         imports: Vec::new(),
         exports: Vec::new(),
+        standard: sources.0.iter().filter(|s| stdlib::find(&s.path).is_some()).map(|s| Span::new(s.base, s.base + s.src.len())).collect(),
     };
     let mut externs: HashMap<String, String> = HashMap::new();
     let mut mains: Vec<Vec<Stmt>> = Vec::new();
@@ -400,6 +443,8 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>) -> R<Pro
             own: &own,
             imports: &imports,
             modules: &modules,
+            test: targets[m].get(stdlib::TEST).copied(),
+            sources,
             scopes: Vec::new(),
         };
         let mut p = modules[m].program.clone();
@@ -508,6 +553,9 @@ struct Resolver<'a> {
     own: &'a HashMap<String, Symbol>,
     imports: &'a HashMap<String, Binding>,
     modules: &'a [Module],
+    /// The module `be:test`, if this one imports it.
+    test: Option<usize>,
+    sources: &'a Sources,
     /// Empty at the top level of the module: there a `let` declares a symbol, not a local.
     scopes: Vec<HashSet<String>>,
 }
@@ -544,6 +592,17 @@ impl Resolver<'_> {
             Some(Binding::Namespace(_)) => return fail(format!("'{name}' is a module: use '{name}.name'"), span),
             None => {}
         }
+        Ok(())
+    }
+
+    /// The functions of `be:test` also receive the place of the call, which their messages show.
+    fn add_place(&self, target: &str, args: &mut Vec<Expr>, span: Span) -> R<()> {
+        let Some(name) = self.test.and_then(|m| target.strip_suffix(&format!("$m{m}"))) else { return Ok(()) };
+        let Some(f) = self.modules[self.test.unwrap_or(0)].program.functions.iter().find(|f| f.name == name) else { return Ok(()) };
+        if args.len() + 1 != f.params.len() {
+            return fail(format!("'{name}' takes {} argument(s), got {}", f.params.len() - 1, args.len()), span);
+        }
+        args.push(Expr { kind: ExprKind::Str(self.sources.place(span)), span });
         Ok(())
     }
 
@@ -782,6 +841,7 @@ impl Resolver<'_> {
                     for a in &mut args {
                         self.expr(a)?;
                     }
+                    self.add_place(&s.target, &mut args, span)?;
                     e.kind = ExprKind::Call(s.target, args);
                     return Ok(());
                 }
@@ -792,9 +852,10 @@ impl Resolver<'_> {
             ExprKind::Var(name) => self.name(name, span)?,
             ExprKind::Call(name, args) => {
                 self.name(name, span)?;
-                for a in args {
+                for a in args.iter_mut() {
                     self.expr(a)?;
                 }
+                self.add_place(name, args, span)?;
             }
             ExprKind::New(name, args) => {
                 let mut t = (std::mem::take(name), span);

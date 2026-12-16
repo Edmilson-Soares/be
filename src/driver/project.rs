@@ -41,7 +41,7 @@ pub fn create(path: &str, library: bool) -> Result<(), String> {
     }
     std::fs::create_dir_all(root).map_err(|e| format!("{path}: {e}"))?;
     write_files(root, name, library)?;
-    println!("created project '{name}'\n\n    cd {path}\n    be {}", if library { "check" } else { "run" });
+    println!("created project '{name}'\n\n    cd {path}\n    be {}", if library { "test" } else { "run" });
     Ok(())
 }
 
@@ -54,7 +54,7 @@ pub fn init(library: bool) -> Result<(), String> {
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or_default().replace([' ', '.'], "-");
     check_name(&name)?;
     write_files(&root, &name, library)?;
-    println!("created project '{name}' in this folder\n\n    be {}", if library { "check" } else { "run" });
+    println!("created project '{name}' in this folder\n\n    be {}", if library { "test" } else { "run" });
     Ok(())
 }
 
@@ -73,11 +73,15 @@ fn write_files(root: &Path, name: &str, library: bool) -> Result<(), String> {
     } else {
         (ENTRY, format!("fn main() {{\n    print(\"Hello from {name}!\")\n}}\n"))
     };
-    let files = [
+    let mut files = vec![
         (MANIFEST, format!("name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\n")),
         (entry, code),
         (".gitignore", "/build/\n".to_string()),
     ];
+    if library {
+        let test = "import { equal } from \"be:test\"\nimport { greet } from \"../src/lib\"\n\nfn test_greet() {\n    equal(greet(\"Ana\"), \"Hello, Ana!\")\n}\n";
+        files.push(("tests/lib.test.bex", test.to_string()));
+    }
     for (file, text) in files {
         let path = root.join(file);
         if path.exists() {

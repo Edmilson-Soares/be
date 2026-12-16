@@ -4,7 +4,7 @@
 
 ```
 be new hello          # be.toml, src/main.bex and .gitignore, in a new folder
-be new --lib greet    # a library: src/lib.bex, with exports and no main
+be new --lib greet    # a library: src/lib.bex, with exports and no main, and tests/lib.test.bex
 be init [--lib]       # the same in the current folder; keeps the files that exist
 ```
 

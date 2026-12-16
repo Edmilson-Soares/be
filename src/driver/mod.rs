@@ -4,6 +4,7 @@ pub mod cli;
 pub mod packages;
 pub mod project;
 pub mod semver;
+pub mod tests;
 
 use crate::codegen::llvm::{self, LlvmBackend};
 use crate::ir;

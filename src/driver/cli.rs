@@ -1,6 +1,7 @@
 //! Command-line interface.
 
 use super::*;
+use crate::frontend::modules::{Start, TEST_FILE};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -23,6 +24,8 @@ USAGE:
     be build <file.bex> [-o out] [options]  compile to a native executable
     be run   <file.bex> [options]           build, run, exit with the program's exit code
     be jit   <file.bex> [options]           run main() through the LLVM JIT
+    be test [path]... [-t text] [--timeout 30s]
+                                            run the functions test_* of the files *.test.bex
     be --version                            print the version
 
 Inside a project (a folder with be.toml) the file can be omitted: `be run`, `be build`, `be check`.
@@ -66,6 +69,8 @@ struct Opts {
     library: bool,
     json: bool,
     stdin: bool,
+    /// For `be test`: the function that takes the place of `main`.
+    test: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
@@ -77,7 +82,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let (mut input, mut output, mut opt, mut emit) = (None, None, 0u8, "exe".to_string());
     let (mut be_opt, mut ssa, mut gvn, mut sccp, mut stats) = (false, false, false, false, false);
     let (mut no_opt, mut no_ssa) = (false, false);
-    let (mut library, mut json, mut stdin) = (false, false, false);
+    let (mut library, mut json, mut stdin, mut test) = (false, false, false, None);
     while let Some(a) = it.next() {
         match a.as_str() {
             "-O0" => opt = 0,
@@ -91,6 +96,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--no-ssa" => no_ssa = true,
             "--no-opt" => no_opt = true,
             "--stats" => stats = true,
+            "--test" if cmd == "jit" => test = Some(it.next().ok_or("`--test` needs a name")?.clone()),
             "--json" | "--stdin" | "--lib" if cmd != "check" => return Err(format!("`{a}` is only for `be check`")),
             "--json" => json = true,
             "--stdin" => stdin = true,
@@ -127,7 +133,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         gvn,
         sccp,
     };
-    Ok(Opts { cmd, input, output, opt, emit, passes, stats, library, json, stdin })
+    Ok(Opts { cmd, input, output, opt, emit, passes, stats, library, json, stdin, test })
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
@@ -138,6 +144,15 @@ pub fn run(args: Vec<String>) -> ExitCode {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if args[0] == "test" {
+        return match tests::run(&args[1..]) {
+            Ok(passed) => ExitCode::from(u8::from(!passed)),
+            Err(e) => {
+                eprintln!("be: {e}");
+                ExitCode::from(2)
+            }
+        };
     }
     const PROJECT: [&str; 11] = ["new", "init", "add", "get", "remove", "rm", "install", "i", "update", "up", "list"];
     if PROJECT.contains(&args[0].as_str()) || args[0] == "ls" {
@@ -206,15 +221,21 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         });
         return emit_text(opts, text.map_err(|d: crate::diag::Diagnostic| d.render(&name, &src))?);
     }
+    let start = match &opts.test {
+        Some(name) => Start::Test(name),
+        None if opts.cmd == "check" && file.ends_with(TEST_FILE) => Start::Tests,
+        None if opts.library => Start::Library,
+        None => Start::Main,
+    };
     if opts.json {
-        let report = crate::frontend::diagnose(&src, &file, opts.library);
+        let report = crate::frontend::diagnose(&src, &file, start);
         if let Some(report) = &report {
             println!("{}", report.json());
         }
         return Ok(report.is_some() as u8);
     }
     let t0 = std::time::Instant::now();
-    let (mut module, nfunctions) = crate::frontend::compile_file(&src, &name, opts.library)?;
+    let (mut module, nfunctions) = crate::frontend::compile_file(&src, &name, start)?;
     let t_front = t0.elapsed();
     let before = crate::ir::metrics::Metrics::of(&module);
     let mut t_opt = None;
@@ -279,7 +300,9 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         }
         ("jit", _) => {
             let code = with_llvm(&module, opts.opt, |m, _| llvm::jit_main(m, opts.opt))?;
-            eprintln!("[be] jit: main returned {code}");
+            if opts.test.is_none() {
+                eprintln!("[be] jit: main returned {code}");
+            }
             Ok((code & 0xff) as u8)
         }
         ("build", "exe") => {

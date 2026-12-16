@@ -12,6 +12,7 @@ pub mod runtime;
 pub mod stdlib;
 
 use crate::ir;
+use modules::Start;
 
 /// Each level of an expression takes some stack, and the limits of the parser allow many levels.
 /// The memory is only reserved: a small program uses a few pages.
@@ -27,35 +28,43 @@ pub fn on_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 
 /// Compiles the program to verified BÊ IR; also returns the number of functions.
 pub fn compile(src: &str, file: &str) -> Result<(ir::Module, usize), String> {
-    compile_file(src, file, false)
+    compile_file(src, file, Start::Main)
 }
 
-/// The same; a `library` has no `main`.
-pub fn compile_file(src: &str, file: &str, library: bool) -> Result<(ir::Module, usize), String> {
-    on_large_stack(|| pipeline(src, file, library))
+/// The same, for a file that may not be a program.
+pub fn compile_file(src: &str, file: &str, start: Start) -> Result<(ir::Module, usize), String> {
+    on_large_stack(|| pipeline(src, file, start))
 }
 
-fn pipeline(src: &str, file: &str, library: bool) -> Result<(ir::Module, usize), String> {
+fn pipeline(src: &str, file: &str, start: Start) -> Result<(ir::Module, usize), String> {
     let mut sources = modules::Sources::default();
-    let (typed, functions) = analyse(src, file, library, &mut sources).map_err(|d| sources.render(&d))?;
+    let (typed, functions) = analyse(src, file, start, &mut sources).map_err(|d| sources.render(&d))?;
     let module = lower::lower(&typed);
     crate::driver::check_ir(&module, "lowering")?;
     Ok((module, functions))
 }
 
 /// The first error of the program, for editors.
-pub fn diagnose(src: &str, file: &str, library: bool) -> Option<modules::Report> {
+pub fn diagnose(src: &str, file: &str, start: Start) -> Option<modules::Report> {
     on_large_stack(|| {
         let mut sources = modules::Sources::default();
-        analyse(src, file, library, &mut sources).err().map(|d| sources.report(&d))
+        analyse(src, file, start, &mut sources).err().map(|d| sources.report(&d))
+    })
+}
+
+/// The functions at the top level of a file that compiles.
+pub fn function_names(src: &str) -> Vec<String> {
+    on_large_stack(|| {
+        let program = lexer::lex(src).and_then(parser::parse);
+        program.map_or(Vec::new(), |p| p.functions.into_iter().map(|f| f.name).collect())
     })
 }
 
 /// Everything that can refuse a program; also returns the number of functions.
-fn analyse(src: &str, file: &str, library: bool, sources: &mut modules::Sources) -> Result<(check::TProgram, usize), crate::diag::Diagnostic> {
+fn analyse(src: &str, file: &str, start: Start, sources: &mut modules::Sources) -> Result<(check::TProgram, usize), crate::diag::Diagnostic> {
     let dir = std::path::Path::new(file).parent().unwrap_or(std::path::Path::new(""));
     let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
-    let program = modules::load(src, file, library, &|name| crate::driver::packages::locate(dir, name), sources)?;
+    let program = modules::load(src, file, start, &|name| crate::driver::packages::locate(dir, name), sources)?;
     let mut typed = check::check(&program)?;
     own::check(&mut typed)?;
     Ok((typed, program.functions.len()))

@@ -2673,7 +2673,13 @@ impl<'a> Checker<'a> {
                 types.push(v.ty);
             }
         }
-        let (id, ret) = self.instantiate(idx, types, span)?;
+        let standard = |at: Span| self.prog.standard.iter().any(|s| s.start <= at.start && at.start <= s.end);
+        // `math.max("a", 1)`: the mistake is in the call, not inside the standard module
+        let outside = !standard(span) && standard(f.span);
+        let (id, ret) = self.instantiate(idx, types, span).map_err(|d| {
+            let inside = outside && self.prog.standard.iter().any(|s| s.start <= d.span.start && d.span.start <= s.end);
+            if inside { Diagnostic::new(format!("invalid arguments for '{}': {}", f.name, d.message), span) } else { d }
+        })?;
         Ok(TExpr { kind: TKind::Call(id, vals), ty: ret, span })
     }
 

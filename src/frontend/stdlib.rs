@@ -10,8 +10,13 @@ pub struct Module {
     pub c: &'static str,
 }
 
-pub const MODULES: &[Module] =
-    &[Module { name: "be:math", source: include_str!("../../std/math.bex"), prefix: "be_math_", c: include_str!("../../std/math.c") }];
+pub const MODULES: &[Module] = &[
+    Module { name: "be:math", source: include_str!("../../std/math.bex"), prefix: "be_math_", c: include_str!("../../std/math.c") },
+    Module { name: TEST, source: include_str!("../../std/test.bex"), prefix: "be_test_", c: include_str!("../../std/test.c") },
+];
+
+/// The last parameter of its functions is the place of the call, which `modules` adds.
+pub const TEST: &str = "be:test";
 
 pub fn find(name: &str) -> Option<&'static Module> {
     MODULES.iter().find(|m| m.name == name)

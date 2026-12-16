@@ -28,6 +28,8 @@ symbols!(
     be_list_new, be_list_grow, be_list_at, be_list_pop, be_list_len, be_list_free,
     be_map_new, be_map_find, be_map_at, be_map_put, be_map_remove, be_map_len,
     be_map_key_addr, be_map_value_addr, be_map_free,
+    // be:test
+    be_test_fail,
     // be:math
     be_math_acos, be_math_acosh, be_math_asin, be_math_asinh, be_math_atan, be_math_atan2,
     be_math_atanh, be_math_band, be_math_bor, be_math_bxor, be_math_cbrt, be_math_ceil,

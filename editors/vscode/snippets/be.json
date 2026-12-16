@@ -7,5 +7,6 @@
   "if": { "prefix": "if", "body": ["if ${1:condition} {", "\t$0", "}"], "description": "Condition" },
   "handle error": { "prefix": "err", "body": ["const ${1:value}, err = ${2:call()}", "if err != nil {", "\t$0", "}"], "description": "Receive a value and its error" },
   "import": { "prefix": "import", "body": ["import { ${2:name} } from \"${1:./module}\""], "description": "Import names from a module" },
+  "test": { "prefix": "test", "body": ["fn test_${1:name}() {", "\tequal(${2:1 + 1}, ${0:2})", "}"], "description": "Test for be test, with equal from be:test" },
   "select": { "prefix": "select", "body": ["select {", "\tcase ${1:value} = <-${2:channel}:", "\t\t$0", "\tcase <-timeout(${3:1s}):", "}"], "description": "Wait on several channels" }
 }
