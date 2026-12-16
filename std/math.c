@@ -18,7 +18,12 @@ void be_math_fail(const char *message) { be_die_error(message); }
 
 #define UNARY(name) double be_math_##name(double x) { return name(x); }
 #define BINARY(name) double be_math_##name(double x, double y) { return name(x, y); }
-UNARY(sqrt) UNARY(cbrt) UNARY(floor) UNARY(ceil) UNARY(trunc) UNARY(round)
+UNARY(sqrt) UNARY(cbrt) UNARY(floor) UNARY(ceil) UNARY(trunc)
+/* the one of MinGW gives 1 for 0.49999999999999994 */
+double be_math_round(double x) {
+    double whole = trunc(x);
+    return fabs(x - whole) >= 0.5 ? whole + copysign(1, x) : copysign(whole, x);
+}
 UNARY(sin) UNARY(cos) UNARY(tan) UNARY(asin) UNARY(acos) UNARY(atan)
 UNARY(sinh) UNARY(cosh) UNARY(tanh) UNARY(asinh) UNARY(acosh) UNARY(atanh)
 UNARY(exp) UNARY(exp2) UNARY(expm1) UNARY(log) UNARY(log2) UNARY(log10) UNARY(log1p)
