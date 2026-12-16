@@ -229,7 +229,11 @@ impl Builder<'_> {
         let mut args = vec![library];
         // such as `-lSystem`, `kernel32.lib` or `/defaultlib:libcmt`
         for needed in messages.lines().filter_map(|l| l.split_once("native-static-libs:")).flat_map(|(_, l)| l.split_whitespace()) {
-            args.push(if needed.starts_with('/') { format!("-Wl,{needed}") } else { needed.to_string() });
+            args.push(match needed.strip_suffix(".lib") {
+                Some(name) => format!("-l{name}"), // clang takes the other one for a file of this folder
+                None if needed.starts_with('/') => format!("-Wl,{needed}"),
+                None => needed.to_string(),
+            });
         }
         std::fs::write(&arguments, args.join("\n")).map_err(|e| format!("{}: {e}", arguments.display()))?;
         Ok(args)

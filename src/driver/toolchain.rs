@@ -165,8 +165,11 @@ impl Toolchain {
     pub(super) fn link_shared(&self, source: &Path, native: &[String], out: &Path) -> Result<(), String> {
         let mut command = Command::new(&self.command);
         command.args(&self.arguments).args(super::native::shared_arguments(self.system)).arg(source).args(native).arg("-o").arg(out);
-        if self.system == System::Windows && self.triple.is_some_and(|t| t.ends_with("gnu")) {
-            command.arg("-static");
+        if !self.triple.is_some_and(|t| t.ends_with("msvc")) {
+            command.arg("-lm");
+            if self.system == System::Windows {
+                command.arg("-static");
+            }
         }
         self.run(command, "linker")
     }
