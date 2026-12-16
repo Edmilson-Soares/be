@@ -34,7 +34,7 @@ fn main() {
 
     const before = io.cwd()
     io.chdir(dir)?
-    print(io.real("a/b/..")? == io.join(io.cwd(), "a"), io.absolute("x/../y") == io.join(io.cwd(), "y"))
+    print(io.real("a/b/..")? == io.join(io.real(".")?, "a"), io.absolute("x/../y") == io.join(io.cwd(), "y"))
     io.chdir(before)?
     print(io.cwd() == before, io.isAbsolute(before))
     io.removeAll(dir)?

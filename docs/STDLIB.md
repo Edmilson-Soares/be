@@ -74,6 +74,45 @@ Files, folders, paths, the environment and processes, in one module. Names are U
 
 Fogu has `fogu:fs`, `fogu:path`, `fogu:process` and `fogu:system`. `join` has two arguments, `basename("..")` is `..` instead of nothing, and there are no streams, `glob`, `writeAtomic`, `spawn` or options for `run` yet.
 
+## `be:json`
+
+```
+import * as json from "be:json"
+
+fn main() {
+    const d = json.parse("{\"user\": {\"name\": \"Ana\", \"tags\": [\"a\", \"b\"]}}")?
+    print(d.text("user.name")?, d.text("user.tags[0]")?, d.size("user.tags")?)
+
+    let o = json.object()
+    o.setText("name", "Rui")
+    o.setInt("age", 30)
+    print(o.stringify())        // {"name":"Rui","age":30}
+}
+```
+
+A value is read with the path to it: `user.tags[0]`, `[-1]` for the last one, `["a key"]` for a key with `.` or `[`, and `""` for the value itself.
+
+| | |
+|---|---|
+| `json.parse(text)` | `(Json, error)`; the error says the line and column. Up to 200 levels |
+| `d.text(path)` `d.int(path)` `d.float(path)` `d.bool(path)` | the value and an error, if there is nothing there or it is of another type; `float` also reads an int |
+| `d.size(path)` `d.keys(path)` | of an array or object; of an object, in order |
+| `d.kind(path)` | `null`, `bool`, `int`, `float`, `text`, `array`, `object`, or `""` if there is nothing |
+| `d.has(path)` | also true for a `null` |
+| `d.get(path)` | `(Json, error)`: a copy of that part |
+| `json.object()` `json.array()` `json.ofText(x)` `ofInt` `ofFloat` `ofBool` `ofNull()` | new values |
+| `o.setText(key, x)` `setInt` `setFloat` `setBool` `setNull(key)` `o.set(key, value)` `o.remove(key)` | of an object; `set` takes the value |
+| `a.push(value)` | of an array |
+| `d.stringify()` `d.pretty()` | in one line; with two spaces for each level |
+
+- Whole numbers that fit are `int`; the others are `float`. NaN and infinity are written as `null`.
+- `set` on what is not an object, or `push` on what is not an array, ends the program.
+- A text with `\u0000` or half of a surrogate pair is an error.
+
+### Differences from Fogu
+
+Fogu gives maps and lists (`data.name`), which need values of any type. Keys keep their order, and `1e999` is an error instead of `null`.
+
 ## `be:time`
 
 | | |

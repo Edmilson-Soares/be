@@ -45,6 +45,10 @@ symbols!(
     be_io_move, be_io_normalize, be_io_os, be_io_pid, be_io_print, be_io_problem, be_io_read, be_io_read_line,
     be_io_real, be_io_remove, be_io_remove_all, be_io_run, be_io_set_env, be_io_size, be_io_split_lines,
     be_io_stderr, be_io_temp_dir, be_io_text, be_io_write,
+    // be:json
+    be_json_fail, be_json_integer, be_json_next, be_json_number, be_json_out, be_json_out_line,
+    be_json_out_raw, be_json_out_start, be_json_out_text, be_json_path, be_json_problem, be_json_start,
+    be_json_step_index, be_json_step_is_index, be_json_step_name, be_json_stop, be_json_token,
     // be:time
     be_time_days, be_time_format, be_time_local_offset, be_time_monotonic, be_time_now, be_time_parse, be_time_parse_format, be_time_parsed_ms, be_time_parsed_offset, be_time_part, be_time_week,
 );

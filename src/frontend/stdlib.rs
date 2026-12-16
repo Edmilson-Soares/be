@@ -13,6 +13,7 @@ pub struct Module {
 pub const MODULES: &[Module] = &[
     Module { name: "be:math", source: include_str!("../../std/math.bex"), prefix: "be_math_", c: include_str!("../../std/math.c") },
     Module { name: "be:io", source: include_str!("../../std/io.bex"), prefix: "be_io_", c: include_str!("../../std/io.c") },
+    Module { name: "be:json", source: include_str!("../../std/json.bex"), prefix: "be_json_", c: include_str!("../../std/json.c") },
     Module { name: "be:time", source: include_str!("../../std/time.bex"), prefix: "be_time_", c: include_str!("../../std/time.c") },
     Module { name: TEST, source: include_str!("../../std/test.bex"), prefix: "be_test_", c: include_str!("../../std/test.c") },
 ];
