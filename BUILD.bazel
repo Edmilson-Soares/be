@@ -15,10 +15,10 @@ cc_library(
 rust_library(
     name = "be_lib",
     srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs"]),
-    compile_data = ["runtime/be_rt.c"] + glob(["std/*"]),  # include_str! in src/frontend/runtime.rs and stdlib.rs
+    compile_data = ["runtime/be_rt.c", "prebuilt/std.pack"] + glob(["std/*"]),  # include_str! in src/frontend and src/driver
     crate_name = "be",
     edition = "2021",
-    deps = all_crate_deps(normal = True) + [":be_rt"],
+    deps = all_crate_deps(normal = True) + [":be_rt", "//crates/be-std:be_std"],
 )
 
 rust_binary(

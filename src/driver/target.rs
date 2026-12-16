@@ -138,6 +138,11 @@ pub fn host() -> System {
     }
 }
 
+/// As in `TARGETS`.
+pub fn host_name() -> &'static str {
+    TARGETS.iter().find(|t| t.is_host()).map_or("", |t| t.name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

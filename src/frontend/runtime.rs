@@ -1,4 +1,6 @@
-//! Boundary with `runtime/be_rt.c`: source (native linking) and addresses (JIT).
+//! Boundary with the runtime and the native side of `be:*`: addresses for the JIT, and the source of what is in C.
+
+use be_std as _; // linked for its functions
 
 pub const SOURCE: &str = include_str!("../../runtime/be_rt.c");
 

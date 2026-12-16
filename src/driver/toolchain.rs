@@ -1,4 +1,4 @@
-//! The C compiler of the machine, which compiles the runtime and links the executables.
+//! The C compiler of the machine, which links the executables.
 
 use super::target::{self, System, Target};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ pub struct Toolchain {
     is_static: bool,
     /// What to compile for, when the C compiler decides it: on Windows there are two C libraries.
     pub triple: Option<&'static str>,
+    target: Option<&'static Target>,
 }
 
 fn chosen() -> Option<String> {
@@ -27,6 +28,7 @@ pub(super) fn find_for(target: Option<&'static Target>) -> Result<Toolchain, Str
         system: target.system,
         is_static: target.is_static,
         triple: Some(target.triple),
+        target: Some(target),
     };
     if target.system == System::MacOs && target::host() == System::MacOs {
         let arch = if target.arch == "aarch64" { "arm64" } else { target.arch };
@@ -55,7 +57,7 @@ pub(super) fn find_for(target: Option<&'static Target>) -> Result<Toolchain, Str
 /// For this machine: `BE_CC`, or the first one that exists.
 pub fn find() -> Result<Toolchain, String> {
     let chosen = chosen();
-    let toolchain = |command: &str, triple| Toolchain { command: command.to_string(), arguments: Vec::new(), system: target::host(), is_static: false, triple };
+    let toolchain = |command: &str, triple| Toolchain { command: command.to_string(), arguments: Vec::new(), system: target::host(), is_static: false, triple, target: None };
     let names = match &chosen {
         Some(c) => vec![c.as_str()],
         None if cfg!(windows) => vec!["gcc", "clang", "cc"],
@@ -101,21 +103,39 @@ impl Toolchain {
         self.link_with(object, sources, &[], out)
     }
 
-    /// `native`: the arguments for the libraries of `[link]`.
-    pub(super) fn link_with(&self, object: &Path, sources: &[PathBuf], native: &[String], out: &Path) -> Result<(), String> {
+    /// The name that Rust gives to what is compiled for: the one of the files of `prebuilt`.
+    pub(super) fn prebuilt(&self) -> &'static str {
+        match (self.target, self.triple) {
+            (Some(target), _) => target.name,
+            (None, Some(triple)) => triple, // Windows
+            (None, None) => target::host_name(),
+        }
+    }
+
+    /// `runtime`: C sources and libraries; `native`: the arguments for the libraries of `[link]`.
+    pub(super) fn link_with(&self, object: &Path, runtime: &[PathBuf], native: &[String], out: &Path) -> Result<(), String> {
         let msvc = self.triple.is_some_and(|t| t.ends_with("msvc"));
         let mut command = Command::new(&self.command);
         command.args(&self.arguments).arg(object);
         command.args(native);
-        if !sources.is_empty() {
-            command.arg("-O2").args(sources);
-            if self.system == System::Windows && !msvc {
-                command.arg("-lws2_32"); // be:net; with clang, std/net.c says it
-            } else if self.system == System::Linux {
-                command.arg("-pthread"); // be:net, before glibc 2.34
-            }
+        if !runtime.is_empty() {
+            command.arg("-O2").args(runtime);
+            // what the library of Rust needs
+            command.args(match self.system {
+                System::MacOs => &[][..],
+                System::Linux if self.is_static => &[],
+                System::Linux if self.command == "zig" => &["-pthread", "-ldl", "-lunwind"],
+                System::Linux => &["-pthread", "-ldl", "-static-libgcc"],
+                System::Windows => &["-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp"],
+            });
+            // without the parts that the program does not use, nor the debug information of Rust
+            command.args(match self.system {
+                System::MacOs => &["-Wl,-dead_strip"][..],
+                System::Windows if msvc => &["-Wl,/OPT:REF"],
+                System::Linux | System::Windows => &["-Wl,--gc-sections", "-Wl,-S"],
+            });
         }
-        if !msvc && !(sources.is_empty() && native.is_empty()) {
+        if !msvc && !(runtime.is_empty() && native.is_empty()) {
             command.arg("-lm");
         }
         if self.is_static {

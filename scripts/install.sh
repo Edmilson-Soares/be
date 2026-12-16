@@ -5,6 +5,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$here/bin"
 case "$(uname -s)" in MINGW*|MSYS*) # Bazel is not set up for Windows
     # with the target explicit: without it, llvm-sys looks for static system libraries
+    "$here/scripts/std.sh" ${BE_STD:-}
     (cd "$here" && cargo build --release --locked --target x86_64-pc-windows-msvc)
     cp -f "$here/target/x86_64-pc-windows-msvc/release/be.exe" "$here/bin/be.exe"
     exec "$here/bin/be.exe" --version ;;

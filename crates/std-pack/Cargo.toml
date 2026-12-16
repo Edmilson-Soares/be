@@ -1,0 +1,9 @@
+[package]
+name = "std-pack"
+version = "0.0.0"
+edition = "2021"
+description = "Writes prebuilt/std.pack (see scripts/std.sh)"
+publish = false
+
+[dependencies]
+zstd-sys = "2"

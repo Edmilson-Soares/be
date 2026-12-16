@@ -12,10 +12,18 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "be"
 version = "0.5.0-beta.2"
 dependencies = [
+ "be-std",
  "cc",
  "inkwell",
  "sha2",
  "zstd-sys",
+]
+
+[[package]]
+name = "be-std"
+version = "0.0.0"
+dependencies = [
+ "getrandom",
 ]
 
 [[package]]
@@ -230,6 +238,13 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "std-pack"
+version = "0.0.0"
+dependencies = [
+ "zstd-sys",
+]
 
 [[package]]
 name = "syn"
