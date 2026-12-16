@@ -16,8 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, name: linux-x86_64 }
-          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+          # the oldest one: the executable needs the glibc of the machine that builds it, or newer
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64 }
           - { os: macos-15-intel, name: macos-x86_64 }
           - { os: macos-15, name: macos-arm64 }
     runs-on: ${{ matrix.os }}
@@ -28,6 +29,10 @@ jobs:
       - name: LLVM 19 (Linux)
         if: runner.os == 'Linux'
         run: |
+          # Ubuntu 22.04 has no LLVM 19: it comes from the repository of LLVM
+          sudo install -d /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/llvm.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
           sudo apt-get install -y llvm-19-dev libpolly-19-dev libzstd-dev zlib1g-dev
 
@@ -47,14 +52,21 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .toolchain/bazel/cache
-          key: bazel-${{ matrix.name }}-${{ hashFiles('MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
-          restore-keys: bazel-${{ matrix.name }}-${{ hashFiles('MODULE.bazel.lock', 'Cargo.lock') }}-
+          key: bazel-${{ matrix.os }}-${{ hashFiles('MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: bazel-${{ matrix.os }}-${{ hashFiles('MODULE.bazel.lock', 'Cargo.lock') }}-
 
       - name: Test
         run: scripts/bazel.sh test //...
 
       - name: Package
         run: scripts/package.sh ${{ matrix.name }}
+
+      - name: Runs with glibc 2.35
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T bin/be | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)
+          echo "needs $newest"
+          [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
 
       - uses: actions/upload-artifact@v7
         with:
