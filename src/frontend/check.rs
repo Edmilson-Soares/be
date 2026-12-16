@@ -395,6 +395,8 @@ pub enum TKind {
     /// Value of the key, or the second argument if it does not exist.
     MapGet(Box<TExpr>, Box<TExpr>, Box<TExpr>),
     Remove(Box<TExpr>, Box<TExpr>),
+    /// A copy with everything inside it.
+    Copy(Box<TExpr>),
     Keys(Box<TExpr>),
     Values(Box<TExpr>),
     /// Key at the given position (for `for`).
@@ -527,6 +529,8 @@ struct Frame {
     /// Scope depth at the entry of each loop.
     loops: Vec<usize>,
     in_function: bool,
+    /// `(x) => call(x)`: the call may return nothing.
+    short: bool,
     /// A function that is a value: how many of its first locals are copies that it keeps.
     kept: usize,
     unsafe_depth: usize,
@@ -1293,6 +1297,45 @@ fn owned(e: TExpr) -> TExpr {
     TExpr { kind: TKind::Convert(Box::new(e)), ty: Type::String, span }
 }
 
+/// A value of its own, with everything inside it; a temporary already is.
+fn copy_of(e: TExpr) -> TExpr {
+    let (ty, span) = (e.ty, e.span);
+    match ty {
+        Type::Str => owned(e),
+        _ if !is_place(&e) || !ty.is_owned() => e,
+        Type::String => owned(e),
+        _ => TExpr { kind: TKind::Copy(Box::new(e)), ty, span },
+    }
+}
+
+/// The text as a value of its own, also that of each side of `c ? a : b`.
+fn kept_text(v: TExpr) -> TExpr {
+    if !v.ty.is_text() {
+        return v;
+    }
+    let span = v.span;
+    match v.kind {
+        TKind::Ternary(c, a, b) => {
+            let sides = (Box::new(kept_text(*a)), Box::new(kept_text(*b)));
+            TExpr { kind: TKind::Ternary(c, sides.0, sides.1), ty: Type::String, span }
+        }
+        _ if v.ty == Type::Str || is_place(&v) => owned(v),
+        _ => v,
+    }
+}
+
+/// How `for x in l` gives an element: text and what has an owner are only looked at.
+fn viewed(elem: Type) -> Type {
+    match elem {
+        Type::String => Type::Str,
+        t if t.is_boxed_optional() || t.is_shared() || !t.is_owned() => t,
+        t => Type::Ref(false, intern(t)),
+    }
+}
+
+/// The methods of a list that take a function.
+const WITH_FUNCTION: &[&str] = &["map", "filter", "find", "find_index", "any", "all", "each", "reduce", "sort"];
+
 /// The object belongs to a global variable (used by functions).
 pub fn global_root(e: &TExpr) -> bool {
     match &e.kind {
@@ -1373,6 +1416,7 @@ impl<'a> Checker<'a> {
         let mut fr = Frame {
             scopes: vec![HashMap::new()],
             in_function: true,
+            short: f.short,
             kept,
             declared_ret: match declared {
                 Some(Type::Fallible(t)) => Some(*t),
@@ -1544,7 +1588,9 @@ impl<'a> Checker<'a> {
 
     /// `fn(x) { ... }`: it keeps what it uses from around it, text as a copy, and becomes the owner of
     /// the structs, lists and maps.
-    fn lambda(&mut self, fr: &mut Frame, f: &Function, want: Option<&FnType>, span: Span) -> R<TExpr> {
+    ///
+    /// With `borrows`, it ends before what is around it, and only looks at those values.
+    fn lambda(&mut self, fr: &mut Frame, f: &Function, want: Option<&FnType>, borrows: bool, span: Span) -> R<TExpr> {
         let params = self.value_params(&f.params, want, span)?;
         let mut used = HashSet::new();
         names_in(&f.body, f.params.iter().map(|p| p.name.clone()).collect(), &mut used);
@@ -1561,6 +1607,15 @@ impl<'a> Checker<'a> {
             let (v, ty) = match v.ty {
                 Type::Str => (owned(v), Type::Str),
                 Type::String => (if is_place(&v) { owned(v) } else { v }, Type::Str),
+                Type::Ref(_, t) if borrows => {
+                    let ty = Type::Ref(false, t);
+                    (TExpr { ty, ..v }, ty)
+                }
+                _ if borrows && v.ty.is_compound() && matches!(v.kind, TKind::Load(_)) => {
+                    let v = self.address_of(fr, v, false)?;
+                    let ty = v.ty;
+                    (v, ty)
+                }
                 Type::Ref(..) | Type::Ptr(..) => return refused("which is a reference: give it what it needs as a copy"),
                 Type::Error => return refused("an error: keep its message"),
                 _ if matches!(v.kind, TKind::Deref(_)) => return refused("which belongs to something else"),
@@ -1577,6 +1632,17 @@ impl<'a> Checker<'a> {
             types.push(ty);
         }
         let mut function = f.clone();
+        if f.short {
+            let Some(Stmt { kind: StmtKind::Return(Some(value)), span }) = f.body.first() else { unreachable!("parsed: a value") };
+            let kind = match want.map(|w| w.ret) {
+                Some(Type::Unit) => Some(StmtKind::Expr(value.clone())),
+                Some(Type::Fallible(_)) => Some(StmtKind::ReturnPair(value.clone(), Expr { kind: ExprKind::Nil, span: *span })),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                function.body = vec![Stmt { kind, span: *span }];
+            }
+        }
         let count = names.len();
         function.params.splice(0..0, names);
         types.extend(&params);
@@ -2064,7 +2130,26 @@ impl<'a> Checker<'a> {
                 if fr.fallible {
                     return fail("this function returns (T, error): write 'return value, nil'", s.span);
                 }
+                if let (Some(e), true, None) = (e, fr.short, fr.declared_ret) {
+                    let statement = |n: &str| matches!(n, "print" | "close") && !self.prog.functions.iter().any(|f| f.name == n);
+                    if matches!(&e.kind, ExprKind::Call(n, _) if statement(n)) {
+                        return self.stmt(fr, &Stmt { kind: StmtKind::Expr(e.clone()), span: s.span }, out);
+                    }
+                    if matches!(e.kind, ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::CallValue(..)) {
+                        let call = self.expr(fr, e)?;
+                        if call.ty == Type::Unit {
+                            out.push(TStmt::Expr(call));
+                            return Ok(());
+                        }
+                    }
+                }
                 let v = match (e, fr.declared_ret) {
+                    // `(p) => p.name` gives a copy of the text
+                    (Some(e), want) if fr.short && matches!(want, None | Some(Type::String)) && !matches!(e.kind, ExprKind::Nil) => {
+                        let v = self.value(fr, e)?;
+                        let v = kept_text(v);
+                        Some(want.map_or(Ok(v.clone()), |t| coerce(v, t, e.span))?)
+                    }
                     (Some(e), Some(want)) => Some(self.value_as(fr, e, want)?),
                     // `return nil` without an annotated type: the function returns `T?`
                     (Some(e), None) if matches!(e.kind, ExprKind::Nil) => {
@@ -2094,7 +2179,7 @@ impl<'a> Checker<'a> {
         use BinOp::*;
         if let Type::Fn(f) = want.inner() {
             let made = match &e.kind {
-                ExprKind::Lambda(l) => Some(self.lambda(fr, l, Some(f), e.span)?),
+                ExprKind::Lambda(l) => Some(self.lambda(fr, l, Some(f), false, e.span)?),
                 ExprKind::Var(n) => match self.named_function(fr, n) {
                     Some(idx) => Some(self.function_value(idx, Some(f), e.span)?),
                     None => None,
@@ -2701,6 +2786,9 @@ impl<'a> Checker<'a> {
         let ty = obj.ty;
         let (obj, key, value) = self.as_indexable(obj, object.span)?;
         let Type::Map(k, _) = obj.ty else { unreachable!() };
+        if name == "clone" && args.is_empty() {
+            return Ok(copy_of(obj));
+        }
         let want = match name {
             "get" => 2,
             "has" | "remove" => 1,
@@ -2742,6 +2830,12 @@ impl<'a> Checker<'a> {
     fn list_method(&mut self, fr: &mut Frame, object: &Expr, obj: TExpr, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
         let ty = obj.ty;
         let (obj, elem) = self.as_list(obj, object.span)?;
+        if name == "clone" && args.is_empty() {
+            return Ok(copy_of(obj));
+        }
+        if WITH_FUNCTION.contains(&name) {
+            return self.list_with(fr, obj, elem, name, args, span);
+        }
         let want = match name {
             "push" | "contains" => 1,
             "pop" | "len" => 0,
@@ -2792,6 +2886,113 @@ impl<'a> Checker<'a> {
             }
         };
         Ok(TExpr { kind, ty: ret, span })
+    }
+
+    /// The methods of a list that take a function. It receives each element as `for x in l` gives it.
+    fn list_with(&mut self, fr: &mut Frame, list: TExpr, elem: Type, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
+        let takes = match name {
+            "reduce" => 2,
+            "sort" => args.len().min(1),
+            _ => 1,
+        };
+        if args.len() != takes {
+            let takes = if name == "sort" { "0 or 1".to_string() } else { takes.to_string() };
+            return fail(format!("'{name}' takes {takes} argument(s), got {}", args.len()), span);
+        }
+        if name == "find" && matches!(elem, Type::Optional(_)) {
+            return fail("'find' does not take a list of values that may be nil: use 'find_index'", span);
+        }
+        if name == "sort" && args.is_empty() && !(elem.is_number() || elem.is_text() || elem == Type::Char) {
+            return fail(format!("how is a {} compared? write it: l.sort((a, b) => a.x - b.x)", elem.name()), span);
+        }
+        let item = viewed(elem);
+        let mut values = vec![self.address_of(fr, list, false)?];
+        let mut initial = None;
+        let wants = match name {
+            "reduce" => {
+                let v = self.value(fr, &args[1])?;
+                let v = match v.ty {
+                    Type::Str => owned(v),
+                    Type::String if is_place(&v) => owned(v),
+                    Type::Ref(..) | Type::Ptr(..) | Type::Error => return fail(format!("'reduce' cannot start with a {}", v.ty.name()), args[1].span),
+                    _ => v,
+                };
+                let ty = v.ty;
+                initial = Some(v);
+                FnType { params: vec![ty, item], ret: ty }
+            }
+            "sort" => FnType { params: vec![item, item], ret: Type::Int },
+            "map" => FnType { params: vec![item], ret: Type::Unknown },
+            "each" => FnType { params: vec![item], ret: Type::Unit },
+            _ => FnType { params: vec![item], ret: Type::Bool },
+        };
+        if let Some(f) = args.first() {
+            let f = self.callback(fr, f, &wants, name)?;
+            values.push(f);
+        }
+        values.extend(initial);
+        let module = self.prog.prelude.expect("loaded: the name is in METHODS");
+        let suffix = if name == "sort" && !args.is_empty() { "_by" } else { "" };
+        let function = format!("list_{name}{suffix}$m{module}");
+        let idx = self.prog.functions.iter().position(|f| f.name == function).expect("it is in the prelude");
+        let (id, ret) = self.instantiate(idx, values.iter().map(|v| v.ty).collect(), span)?;
+        Ok(TExpr { kind: TKind::Call(id, values), ty: ret, span })
+    }
+
+    /// The function that a method of a list calls before it returns.
+    fn callback(&mut self, fr: &mut Frame, e: &Expr, want: &FnType, method: &str) -> R<TExpr> {
+        let f = match &e.kind {
+            ExprKind::Lambda(l) => self.lambda(fr, l, Some(want), true, e.span)?,
+            ExprKind::Var(n) => match self.named_function(fr, n) {
+                Some(idx) => self.function_value(idx, Some(want), e.span)?,
+                None => self.value(fr, e)?,
+            },
+            _ => self.value(fr, e)?,
+        };
+        let f = self.follow(f);
+        let Type::Fn(own) = f.ty else {
+            return fail(format!("'{method}' takes a function, got {}", f.ty.name()), e.span);
+        };
+        if own.params != want.params || (want.ret != Type::Unknown && own.ret != want.ret) {
+            let wanted = Type::Fn(Box::leak(Box::new(want.clone())));
+            let wanted = wanted.name().replace(": unknown", "");
+            return fail(format!("type mismatch: expected {wanted}, got {}", f.ty.name()), e.span);
+        }
+        if want.ret == Type::Unknown {
+            match own.ret {
+                Type::Unit => return fail(format!("the function of '{method}' returns nothing: use 'each'"), e.span),
+                Type::Fallible(_) => return fail(format!("the function of '{method}' cannot return an error: use 'for'"), e.span),
+                Type::Error | Type::Ptr(..) => return fail(format!("a list cannot have a {}", own.ret.name()), e.span),
+                _ => {}
+            }
+        }
+        Ok(f)
+    }
+
+    /// What only the functions of the prelude can call; they are written for any type of element.
+    fn intrinsic(&mut self, fr: &mut Frame, name: &str, args: &[Expr], span: Span) -> Option<R<TExpr>> {
+        let standard = self.prog.standard.iter().any(|s| s.start <= span.start && span.start <= s.end);
+        let ([arg], true) = (args, standard) else { return None };
+        Some(match name {
+            // an empty list for what the function `f` returns, or like the list `f`
+            "be_list_like" => self.value(fr, arg).map(|v| {
+                let elem = match v.ty.inner_ref() {
+                    Type::Fn(f) => f.ret,
+                    t => t.element().expect("the prelude gives a list or a function"),
+                };
+                let elem = if elem == Type::Str { Type::String } else { elem };
+                TExpr { kind: TKind::ListNew(Vec::new()), ty: Type::List(intern(elem)), span }
+            }),
+            // an element as `for x in l` gives it
+            "be_view" => self.expr(fr, arg).and_then(|v| match viewed(v.ty) {
+                Type::Ref(..) => self.address_of(fr, v, false),
+                Type::Str => Ok(TExpr { ty: Type::Str, ..v }),
+                ty if ty.is_owned() => Ok(TExpr { kind: TKind::CloneOpt(Box::new(v)), ty, span }),
+                _ => Ok(v),
+            }),
+            "be_copy" => self.expr(fr, arg).map(|v| copy_of(self.follow(v))),
+            _ => return None,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3089,6 +3290,9 @@ impl<'a> Checker<'a> {
                 let field = TExpr { ty: st.fields[i].1, kind: TKind::Field(Box::new(obj), i), span };
                 return self.call_value(fr, name, field, args, span);
             }
+            if name == "clone" && args.is_empty() {
+                return Ok(copy_of(obj));
+            }
             return fail(format!("'{}' has no method '{name}'", st.name), span);
         };
         let this = if through_ref {
@@ -3210,7 +3414,7 @@ impl<'a> Checker<'a> {
         let t = |kind, ty| Ok(TExpr { kind, ty, span });
         match &e.kind {
             ExprKind::Ref(mutable, inner) => self.reference(fr, *mutable, inner, e.span),
-            ExprKind::Lambda(f) => self.lambda(fr, f, None, span),
+            ExprKind::Lambda(f) => self.lambda(fr, f, None, false, span),
             ExprKind::New(name, args) => self.new_struct(fr, name, args, e.span),
             ExprKind::List(items) => {
                 if items.is_empty() {
@@ -3551,6 +3755,9 @@ impl<'a> Checker<'a> {
             return Ok(TExpr { kind: TKind::Extern(i, vals), ty: f.ret, span });
         }
         let Some(idx) = self.prog.functions.iter().position(|f| f.name == name) else {
+            if let Some(made) = self.intrinsic(fr, name, args, span) {
+                return made;
+            }
             if name == "main" {
                 return fail("'main' cannot be called: the program starts there", span);
             }

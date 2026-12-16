@@ -1,0 +1,5 @@
+struct P { x: int = 0 }
+fn main() {
+    const l = [new P()]
+    print(l.sort().len())
+}

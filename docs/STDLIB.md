@@ -44,6 +44,22 @@ Methods, with the names of Fogu; no import. Positions are of characters, and in 
 | `s.replace(old, new)` `s.repeat(n)` `s.slice(start)` `s.slice(start, end)` | |
 | `s.pad_start(n, fill)` `s.pad_end(n, fill)` | up to `n` characters |
 | `l.push(x)` `l.pop()` `l.len()` `l.contains(x)` `l.index_of(x)` `l.join(sep)` `l.first()` `l.last()` | `first` and `last` are `nil` if the list is empty |
+| `l.slice(start)` `l.slice(start, end)` `l.reverse()` `l.concat(other)` | a new list |
+| `l.map(f)` `l.filter(f)` `l.each(f)` | `map` and `filter` give a new list |
+| `l.sort()` `l.sort((a, b) => a.age - b.age)` | a new list; equal elements keep their order. Without a function, for numbers, `char` and text |
+| `l.find(f)` `l.find_index(f)` `l.any(f)` `l.all(f)` | `nil` or -1 if there is none |
+| `l.reduce((acc, x) => acc + x, 0)` | |
+| `x.clone()` | a copy of a list, a map or a struct with everything inside it; only channels and functions are shared |
+
+```bex
+const adults = people.filter((p) => p.age >= limit).sort((a, b) => a.age - b.age)
+print(adults.map((p) => p.name).join(", "))
+```
+
+- The types of the parameters come from the list. Text arrives as `str` and a struct, list or map as a reference (`&Person`), as in `for p in people`.
+- The function of these methods borrows what it uses from around it, and cannot change it: `limit` and `people` stay valid after.
+- What a new list has is copied. For a large list of structs that is only read, a `for` does not copy.
+- A list that is a variable of the module, used by functions, cannot be borrowed: these methods, as `first` and `join`, need a variable of the function.
 
 A method, a field or an index can be taken from a value that has no variable: `f()?.name.trim()`, `"a,b".split(",")[1]`. What is inside such a value (a list, a struct) needs a variable for the whole.
 

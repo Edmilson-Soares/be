@@ -1,0 +1,4 @@
+fn main() {
+    const l = [1]
+    const m = l.map((x) => print(x))
+}

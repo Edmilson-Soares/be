@@ -529,6 +529,48 @@ impl Parser {
     /// From the name on (which is consumed here): parameters, return type and body.
     fn function_after_keyword(&mut self, name: String, start: Span) -> R<Function> {
         self.bump();
+        let params = self.parameters()?;
+        let ret = if self.eat(":") { Some(self.return_type()?) } else { None };
+        let span = start.to(self.prev_span());
+        let body = self.block()?;
+        Ok(Function { name, params, ret, body, short: false, span })
+    }
+
+    /// Is this `(` the start of `(a, b) => ...`?
+    fn at_short_function(&self) -> bool {
+        let mut depth = 0;
+        for i in 0.. {
+            match self.peek_at(i) {
+                Tok::Punct("(") => depth += 1,
+                Tok::Punct(")") => depth -= 1,
+                Tok::Eof => return false,
+                _ => {}
+            }
+            if depth == 0 {
+                return matches!(self.peek_at(i + 1), Tok::Punct("=>"));
+            }
+        }
+        false
+    }
+
+    /// `(x) => value` or `(x) => { ... }`.
+    fn short_function(&mut self) -> R<Function> {
+        let start = self.span();
+        let params = self.parameters()?;
+        self.expect("=>")?;
+        let span = start.to(self.prev_span());
+        let short = !self.is("{");
+        let body = if short {
+            let value = self.expr()?;
+            let span = value.span;
+            vec![Stmt { kind: StmtKind::Return(Some(value)), span }]
+        } else {
+            self.block()?
+        };
+        Ok(Function { name: "fn".into(), params, ret: None, body, short, span })
+    }
+
+    fn parameters(&mut self) -> R<Vec<Param>> {
         self.expect("(")?;
         let mut params = Vec::new();
         while !self.is(")") {
@@ -543,10 +585,7 @@ impl Parser {
             }
         }
         self.expect(")")?;
-        let ret = if self.eat(":") { Some(self.return_type()?) } else { None };
-        let span = start.to(self.prev_span());
-        let body = self.block()?;
-        Ok(Function { name, params, ret, body, span })
+        Ok(params)
     }
 
     fn block(&mut self) -> R<Vec<Stmt>> {
@@ -922,6 +961,11 @@ impl Parser {
                 } else {
                     ExprKind::Var(name)
                 }
+            }
+            Tok::Punct("(") if self.at_short_function() => {
+                let f = self.short_function()?;
+                super::check::names_in(&f.body, f.params.iter().map(|p| p.name.clone()).collect(), &mut self.inner_names);
+                ExprKind::Lambda(Box::new(f))
             }
             Tok::Punct("(") => {
                 self.bump();

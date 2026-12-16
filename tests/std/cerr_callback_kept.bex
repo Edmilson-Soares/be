@@ -1,0 +1,5 @@
+fn main() {
+    const names = ["a"]
+    const l = [1, 2]
+    const all = l.map((x) => () => names.len() + x)
+}

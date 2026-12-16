@@ -1,0 +1,33 @@
+[10, 6, 16, 2] [10, 6, 16, 2] [<5>, <3>, <8>, <1>] [true, false, true, false]
+[5, 8] [1, 3, 5, 8] [8, 5, 3, 1] [1, 8, 3, 5]
+true false 8 true
+2 -1
+17 #5381 [5, 3, 8, 1]
+[3, 8, 1] [3, 8] [8, 1] [] [5, 3, 8, 1, 9, 9]
+n 5
+n 3
+n 8
+n 1
+17
+[apple, fig, kiwi, pear] [4, 3, 5, 4] [fig, kiwi] [pear, fig, apple, kiwi]
+[fig, pear, kiwi, apple] apple [kiwi, apple, fig, pear]
+PEAR-APPLE-KIWI [1.5, 2.5] [a, b]
+[fig, kiwi] 3 [fig, kiwi]
+[ana:30, rui:12, eva:41, ivo:12] [t-ana, t-rui, t-eva, t-ivo]
+[changed:12, ivo:12] [ana:30, rui:12, eva:41, ivo:12] t-rui 12
+[rui, ivo, ana, eva]
+41 hi eva
+41 true
+[5:5, 3:3, 8:8, 1:1] [5, -, 8, -]
+{30: 1, 12: 2, 41: 1}
+none
+[ana, eva] eva
+boss b 7 t-boss {a: 60} hi you
+false
+[[1, 2], [3]] [[100, 2], [3]] [3, 3]
+{a: [1], b: [2, 3]} {a: [1, 5], b: [2, 3]}
+2 [1, 0, 3]
+[] [] [] true
+say 3
+18 9
+true true

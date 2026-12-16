@@ -114,3 +114,127 @@ fn list_index_of(l, value): int {
     for i, x in l { if x == value { return i } }
     return -1
 }
+
+// The methods that take a function. `be_list_like(f)` is an empty list of what `f` returns, or of
+// the elements of a list; `be_view(l[i])` is an element as `for` gives it; `be_copy(x)` is a copy.
+fn list_map(l, f) {
+    let all = be_list_like(f)
+    for x in l { all.push(be_copy(f(x))) }
+    return all
+}
+fn list_filter(l, f) {
+    let all = be_list_like(l)
+    for x in l { if f(x) { all.push(be_copy(x)) } }
+    return all
+}
+// nil if there is none.
+fn list_find(l, f) {
+    for x in l { if f(x) { return be_copy(x) } }
+    return nil
+}
+// -1 if there is none.
+fn list_find_index(l, f): int {
+    for i, x in l { if f(x) { return i } }
+    return -1
+}
+fn list_any(l, f): bool {
+    for x in l { if f(x) { return true } }
+    return false
+}
+fn list_all(l, f): bool {
+    for x in l { if !f(x) { return false } }
+    return true
+}
+fn list_each(l, f) { for x in l { f(x) } }
+fn list_reduce(l, f, initial) {
+    let acc = initial
+    for x in l { acc = f(acc, x) }
+    return acc
+}
+fn list_reverse(l) {
+    let all = be_list_like(l)
+    const n = len(l)
+    for i in 0..n { all.push(be_copy(l[n - 1 - i])) }
+    return all
+}
+fn list_concat(l, other) {
+    let all = be_list_like(l)
+    for x in l { all.push(be_copy(x)) }
+    for x in other { all.push(be_copy(x)) }
+    return all
+}
+fn list_slice(l, from: int) { return list_slice_to(l, from, len(l)) }
+fn list_slice_to(l, from: int, to: int) {
+    let all = be_list_like(l)
+    const n = len(l)
+    let start = from < 0 ? from + n : from
+    let end = to < 0 ? to + n : to
+    if start < 0 { start = 0 }
+    if end > n { end = n }
+    for i in start..end { all.push(be_copy(l[i])) }
+    return all
+}
+
+// A merge sort of the positions: equal elements keep their order, and each one is copied once.
+fn list_sort(l) {
+    let order: list<int> = []
+    let other: list<int> = []
+    const n = len(l)
+    for i in 0..n { order.push(i) other.push(0) }
+    let width = 1
+    while width < n {
+        let from = 0
+        while from < n {
+            const middle = from + width < n ? from + width : n
+            const end = middle + width < n ? middle + width : n
+            let a = from
+            let b = middle
+            for k in from..end {
+                if a < middle && (b >= end || !(l[order[b]] < l[order[a]])) {
+                    other[k] = order[a]
+                    a += 1
+                } else {
+                    other[k] = order[b]
+                    b += 1
+                }
+            }
+            from = end
+        }
+        for k in 0..n { order[k] = other[k] }
+        width *= 2
+    }
+    let all = be_list_like(l)
+    for i in order { all.push(be_copy(l[i])) }
+    return all
+}
+fn list_sort_by(l, f) {
+    let order: list<int> = []
+    let other: list<int> = []
+    const n = len(l)
+    for i in 0..n { order.push(i) other.push(0) }
+    let width = 1
+    while width < n {
+        let from = 0
+        while from < n {
+            const middle = from + width < n ? from + width : n
+            const end = middle + width < n ? middle + width : n
+            let a = from
+            let b = middle
+            for k in from..end {
+                if a < middle && (b >= end || f(be_view(l[order[a]]), be_view(l[order[b]])) <= 0) {
+                    other[k] = order[a]
+                    a += 1
+                } else {
+                    other[k] = order[b]
+                    b += 1
+                }
+            }
+            from = end
+        }
+        for k in 0..n { order[k] = other[k] }
+        width *= 2
+    }
+    let all = be_list_like(l)
+    for i in order { all.push(be_copy(l[i])) }
+    return all
+}
