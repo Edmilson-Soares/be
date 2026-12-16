@@ -5,21 +5,31 @@
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE 1
 #define _DEFAULT_SOURCE 1
+#define _CRT_SECURE_NO_WARNINGS 1
+#define __USE_MINGW_ANSI_STDIO 1
 #if defined(__APPLE__)
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN 1
+#define NOMINMAX 1
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <signal.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#endif
 /* so that valgrind knows there are several stacks; without the header, does nothing */
 #if defined(__has_include)
 #if __has_include(<valgrind/valgrind.h>)
@@ -29,6 +39,18 @@
 #ifndef VALGRIND_STACK_REGISTER
 #define VALGRIND_STACK_REGISTER(low, high) 0
 #define VALGRIND_STACK_DEREGISTER(id) ((void)(id))
+#endif
+
+#if defined(_WIN32)
+/* The output is the same on every system: "\n" alone, and UTF-8 also in the console. */
+static UINT console_before;
+static void restore_console(void) { SetConsoleOutputCP(console_before); }
+__attribute__((constructor)) static void prepare_output(void) {
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+    console_before = GetConsoleOutputCP();
+    if (console_before && console_before != CP_UTF8 && SetConsoleOutputCP(CP_UTF8)) atexit(restore_console);
+}
 #endif
 
 void be_flush(void) { fflush(stdout); }
@@ -571,9 +593,13 @@ int64_t be_upow(int64_t base, int64_t exp) {
  * one runs until it waits for a channel. So there are no data races.
  * Values travel as 8 bytes; 0 is the `nil` of a closed channel. */
 typedef struct Task {
+#if defined(_WIN32)
+    void *fiber;
+#else
     ucontext_t context;
     void *stack;
     unsigned valgrind_id;
+#endif
     void (*entry)(int64_t);
     int64_t argument;
     struct Task *next;
@@ -622,17 +648,126 @@ static Task *all_tasks;
 
 static Chan *chan_of(int64_t c) { return (Chan *)(intptr_t)c; }
 
-static void make_ready(Task *t) {
-    t->next = NULL;
-    if (ready_tail) ready_tail->next = t;
-    else ready_head = t;
-    ready_tail = t;
+/* ---- what the tasks need from the system ---- */
+static void task_body(void);
+
+#if defined(_WIN32)
+/* a fiber per task; the system puts the guard at the end of its stack */
+static VOID WINAPI task_entry(LPVOID unused) {
+    (void)unused;
+    ULONG reserve = 16 * 1024; /* so that the handler can run after an overflow */
+    SetThreadStackGuarantee(&reserve);
+    task_body();
+}
+
+static int stack_new(Task *t) {
+    t->fiber = CreateFiberEx(16 * 1024, STACK_BYTES, FIBER_FLAG_FLOAT_SWITCH, task_entry, NULL);
+    return t->fiber != NULL;
+}
+
+static void stack_free(Task *t) { DeleteFiber(t->fiber); }
+
+static void switch_task(Task *from, Task *to) {
+    (void)from;
+    SwitchToFiber(to->fiber);
+}
+
+static LONG WINAPI stack_fault(EXCEPTION_POINTERS *info) {
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW && current != &main_task) {
+        static const char msg[] = "error: stack overflow in a task\n";
+        DWORD written;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, sizeof msg - 1, &written, NULL);
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void watch_stacks(void) {
+    main_task.fiber = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+    if (!main_task.fiber) die("could not start the tasks");
+    AddVectoredExceptionHandler(1, stack_fault);
+}
+
+static int64_t now_ns(void) {
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER t;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / frequency.QuadPart * 1000000000 + t.QuadPart % frequency.QuadPart * 1000000000 / frequency.QuadPart;
+}
+
+static void sleep_ns(int64_t ns) {
+    int64_t ms = (ns - 1) / 1000000 + 1;
+    Sleep(ms > 1000000000 ? 1000000000 : (DWORD)ms);
+}
+#else
+static int stack_new(Task *t) {
+    t->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (t->stack == MAP_FAILED) return 0;
+    /* without the guard an overflow would corrupt memory: refuse to start the task */
+    if (mprotect(t->stack, GUARD_BYTES, PROT_NONE) != 0) return 0;
+    t->valgrind_id = VALGRIND_STACK_REGISTER((char *)t->stack + GUARD_BYTES, (char *)t->stack + STACK_BYTES);
+    getcontext(&t->context);
+    t->context.uc_stack.ss_sp = (char *)t->stack + GUARD_BYTES;
+    t->context.uc_stack.ss_size = STACK_BYTES - GUARD_BYTES;
+    t->context.uc_link = NULL;
+    makecontext(&t->context, task_body, 0);
+    return 1;
+}
+
+static void stack_free(Task *t) {
+    VALGRIND_STACK_DEREGISTER(t->valgrind_id);
+    munmap(t->stack, STACK_BYTES);
+}
+
+static void switch_task(Task *from, Task *to) { swapcontext(&from->context, &to->context); }
+
+static void stack_fault(int signal_number, siginfo_t *info, void *context) {
+    (void)context;
+    const char *at = (const char *)info->si_addr;
+    for (Task *t = all_tasks; t; t = t->later_task) {
+        if (at >= (const char *)t->stack && at < (const char *)t->stack + GUARD_BYTES) {
+            static const char msg[] = "error: stack overflow in a task\n";
+            if (write(2, msg, sizeof msg - 1) < 0) _exit(1);
+            _exit(1);
+        }
+    }
+    signal(signal_number, SIG_DFL); /* another fault: it repeats and terminates as before */
+}
+
+static void watch_stacks(void) {
+    static char handler_stack[64 * 1024];
+    stack_t alternative;
+    memset(&alternative, 0, sizeof alternative);
+    alternative.ss_sp = handler_stack;
+    alternative.ss_size = sizeof handler_stack;
+    sigaltstack(&alternative, NULL);
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_sigaction = stack_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
 }
 
 static int64_t now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void sleep_ns(int64_t ns) {
+    struct timespec d = {ns / 1000000000, ns % 1000000000};
+    nanosleep(&d, NULL);
+}
+#endif
+
+static void make_ready(Task *t) {
+    t->next = NULL;
+    if (ready_tail) ready_tail->next = t;
+    else ready_head = t;
+    ready_tail = t;
 }
 
 static void wake(Op *op, int index) {
@@ -650,8 +785,7 @@ static void destroy_task(Task *t) {
     if (t->prior_task) t->prior_task->later_task = t->later_task;
     else all_tasks = t->later_task;
     if (t->later_task) t->later_task->prior_task = t->prior_task;
-    VALGRIND_STACK_DEREGISTER(t->valgrind_id);
-    munmap(t->stack, STACK_BYTES);
+    stack_free(t);
     rt_free(t);
 }
 
@@ -675,38 +809,6 @@ static long discard_tasks(void) {
     return count;
 }
 
-static void stack_fault(int signal_number, siginfo_t *info, void *context) {
-    (void)context;
-    const char *at = (const char *)info->si_addr;
-    for (Task *t = all_tasks; t; t = t->later_task) {
-        if (at >= (const char *)t->stack && at < (const char *)t->stack + GUARD_BYTES) {
-            static const char msg[] = "error: stack overflow in a task\n";
-            if (write(2, msg, sizeof msg - 1) < 0) _exit(1);
-            _exit(1);
-        }
-    }
-    signal(signal_number, SIG_DFL); /* another fault: it repeats and terminates as before */
-}
-
-static void watch_stacks(void) {
-    static char handler_stack[64 * 1024];
-    if (tasks_started) return;
-    fflush(stdout); /* what was printed before the first task */
-    tasks_started = 1;
-    stack_t alternative;
-    memset(&alternative, 0, sizeof alternative);
-    alternative.ss_sp = handler_stack;
-    alternative.ss_size = sizeof handler_stack;
-    sigaltstack(&alternative, NULL);
-    struct sigaction action;
-    memset(&action, 0, sizeof action);
-    action.sa_sigaction = stack_fault;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV, &action, NULL);
-    sigaction(SIGBUS, &action, NULL);
-}
-
 /* Switches to another task; the current one is already registered somewhere (or has ended). */
 static void schedule(void) {
     for (;;) {
@@ -718,9 +820,8 @@ static void schedule(void) {
         if (next < 0) die("deadlock: all tasks are blocked waiting on channels");
         int64_t wait = next - now_ns();
         if (wait > 0) {
-            struct timespec d = {wait / 1000000000, wait % 1000000000};
             fflush(stdout);
-            nanosleep(&d, NULL);
+            sleep_ns(wait);
         }
     }
     Task *to = ready_head, *from = current;
@@ -728,11 +829,11 @@ static void schedule(void) {
     if (!ready_head) ready_tail = NULL;
     if (to == from) return;
     current = to;
-    swapcontext(&from->context, &to->context);
+    switch_task(from, to);
     reap();
 }
 
-static void task_entry(void) {
+static void task_body(void) {
     reap();
     current->entry(current->argument);
     finished = current;
@@ -742,29 +843,24 @@ static void task_entry(void) {
 void be_spawn(int64_t entry, int64_t argument) {
     Task *t = rt_calloc(1, sizeof *t);
     if (!t) die("out of memory: too many tasks");
-    watch_stacks();
-    t->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (t->stack == MAP_FAILED) die("out of memory: too many tasks");
-    /* without the guard an overflow would corrupt memory: refuse to start the task */
-    if (mprotect(t->stack, GUARD_BYTES, PROT_NONE) != 0) die("out of memory: too many tasks");
-    t->valgrind_id = VALGRIND_STACK_REGISTER((char *)t->stack + GUARD_BYTES, (char *)t->stack + STACK_BYTES);
+    if (!tasks_started) {
+        fflush(stdout); /* what was printed before the first task */
+        tasks_started = 1;
+        watch_stacks();
+    }
+    if (!stack_new(t)) die("out of memory: too many tasks");
     t->later_task = all_tasks;
     if (all_tasks) all_tasks->prior_task = t;
     all_tasks = t;
     t->entry = (void (*)(int64_t))(intptr_t)entry;
     t->argument = argument;
-    getcontext(&t->context);
-    t->context.uc_stack.ss_sp = (char *)t->stack + GUARD_BYTES;
-    t->context.uc_stack.ss_size = STACK_BYTES - GUARD_BYTES;
-    t->context.uc_link = NULL;
-    makecontext(&t->context, task_entry, 0);
     /* as in Fogu, the new task runs right away, until it waits; its launcher comes next */
     Task *from = current;
     from->next = ready_head;
     ready_head = from;
     if (!ready_tail) ready_tail = from;
     current = t;
-    swapcontext(&from->context, &t->context);
+    switch_task(from, t);
     reap();
 }
 

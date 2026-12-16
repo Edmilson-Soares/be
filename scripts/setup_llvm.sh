@@ -9,6 +9,7 @@ case "$(uname -s)-$(uname -m)" in
   Darwin-x86_64) NAME="LLVM-$VERSION-macOS-X64" ;;
   Darwin-arm64)  NAME="LLVM-$VERSION-macOS-ARM64" ;;
   Linux-x86_64)  NAME="LLVM-$VERSION-Linux-X64" ;;
+  MINGW*-x86_64|MSYS*-x86_64) NAME="clang+llvm-$VERSION-x86_64-pc-windows-msvc" ;;
   *) echo "no official binary for this platform: install LLVM 19 and set LLVM_SYS_191_PREFIX" >&2; exit 1 ;;
 esac
 # The official llvm-config points to the zstd of the machine where LLVM was compiled
@@ -31,12 +32,29 @@ make_native() {
   echo "compiling the LLVM libraries (only once, about 10 minutes)..."
   python3 "$ROOT/scripts/native_llvm.py" "$DEST/llvm" "$DEST/llvm-native"
 }
+if [ -x "$DEST/llvm/bin/llvm-config.exe" ]; then
+  echo "LLVM already installed in $DEST/llvm"; exit 0
+fi
 if [ -x "$DEST/llvm/bin/llvm-config" ]; then
   wrap_llvm_config "$DEST/llvm"
   make_native
   echo "LLVM $("$DEST/llvm/bin/llvm-config" --version) already installed in $DEST/llvm"; exit 0
 fi
 mkdir -p "$DEST/llvm.part"
+case "$NAME" in *windows*)
+  # run it in Git Bash, with Visual Studio's C++ tools and clang-cl installed
+  curl -fL --retry 3 -o "$DEST/$NAME.tar.xz" \
+    "https://github.com/llvm/llvm-project/releases/download/llvmorg-$VERSION/$NAME.tar.xz"
+  (cd "$DEST" && "$SYSTEMROOT/System32/tar.exe" -xf "$NAME.tar.xz" -C llvm.part --strip-components 1 \
+    "$NAME/bin/llvm-config.exe" "$NAME/bin/llvm-lib.exe" "$NAME/include/llvm" "$NAME/include/llvm-c" "$NAME/lib/LLVM*")
+  # llvm-config asks for libxml2, which only the manifest tools use: an empty library is enough
+  echo "" > "$DEST/empty.c"
+  (cd "$DEST" && clang-cl -nologo -c empty.c -Foempty.obj && llvm.part/bin/llvm-lib.exe -nologo -out:llvm.part/lib/libxml2s.lib empty.obj)
+  mv "$DEST/llvm.part" "$DEST/llvm"
+  rm -f "$DEST/$NAME.tar.xz" "$DEST"/empty.*
+  echo "LLVM $("$DEST/llvm/bin/llvm-config.exe" --version) installed in $DEST/llvm"
+  exit 0 ;;
+esac
 curl -fL --retry 3 -C - -o "$DEST/$NAME.tar.xz" \
   "https://github.com/llvm/llvm-project/releases/download/llvmorg-$VERSION/$NAME.tar.xz"
 # only what is needed to compile and link BÊ

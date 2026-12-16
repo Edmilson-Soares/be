@@ -1,0 +1,2 @@
+# the tests compare bytes: no CRLF on Windows
+* text=auto eol=lf

@@ -4,7 +4,7 @@ use super::integration::code;
 use super::*;
 
 fn at(dir: &Path, args: &[&str]) -> Output {
-    Command::new(std::fs::canonicalize(BE).unwrap()).args(args).current_dir(dir).output().unwrap()
+    Command::new(be::driver::canonicalize(Path::new(BE)).unwrap()).args(args).current_dir(dir).output().unwrap()
 }
 
 /// The output without the times, which change.

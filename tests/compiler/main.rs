@@ -129,7 +129,7 @@ impl Native {
             }
         }
         let object = self.dir.path(&format!("p{n}.o"));
-        be::driver::with_llvm(&m, c.opt, |m, machine| be::codegen::llvm::write_object(m, machine, &object))
+        be::driver::with_llvm_for(&m, c.opt, be::driver::toolchain::find().unwrap().triple, |m, machine| be::codegen::llvm::write_object(m, machine, &object))
             .unwrap_or_else(|e| panic!("{c:?}: {e}\n{src}"));
         self.objects.push(object);
         n
@@ -144,17 +144,10 @@ impl Native {
              \x20   return argc == 2 ? programs[atoi(argv[1])]() : 2;\n}}\n",
             names.join(", ")
         );
-        let path = self.dir.path("programs");
-        let o = Command::new("cc")
-            .arg("-O2")
-            .arg(self.dir.write("programs_main.c", &main))
-            .arg(self.dir.write("be_rt.c", be::frontend::runtime::SOURCE))
-            .args(&self.objects)
-            .args(["-lm", "-o"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", stderr(&o));
+        let path = be::driver::executable_name(self.dir.path("programs"));
+        let mut inputs = vec![self.dir.write("programs_main.c", &main), self.dir.write("be_rt.c", be::frontend::runtime::SOURCE)];
+        inputs.extend_from_slice(&self.objects[1..]);
+        be::driver::toolchain::find().unwrap().link(&self.objects[0], &inputs, &path).unwrap();
         Executable { path, _dir: self.dir }
     }
 }

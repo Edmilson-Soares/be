@@ -9,7 +9,7 @@ use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
-    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
+    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType};
 use inkwell::values::{
@@ -386,9 +386,10 @@ pub fn opt_level(n: u8) -> OptimizationLevel {
     }
 }
 
-pub fn target_machine(opt: u8) -> Result<TargetMachine, String> {
+/// `triple`: the target, if it is not the default one of this LLVM.
+pub fn target_machine(opt: u8, triple: Option<&str>) -> Result<TargetMachine, String> {
     Target::initialize_native(&InitializationConfig::default())?;
-    let triple = TargetMachine::get_default_triple();
+    let triple = triple.map_or_else(TargetMachine::get_default_triple, TargetTriple::create);
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
     target
         .create_target_machine(&triple, "generic", "", opt_level(opt), RelocMode::PIC, CodeModel::Default)
@@ -415,9 +416,37 @@ pub fn write_asm(module: &Module<'_>, machine: &TargetMachine, path: &Path) -> R
     machine.write_to_file(module, FileType::Assembly, path).map_err(|e| e.to_string())
 }
 
+/// What the generated code expects from the C library of Microsoft, which the JIT cannot find by itself.
+#[cfg(windows)]
+fn windows_symbols() {
+    extern "C" {
+        fn __chkstk();
+        fn _strdup();
+        fn memcpy();
+        fn memmove();
+        fn memset();
+        static _fltused: i32;
+    }
+    let symbols = [
+        (c"__chkstk", __chkstk as *const ()),
+        (c"_fltused", &raw const _fltused as *const ()),
+        (c"memcpy", memcpy as *const ()),
+        (c"memmove", memmove as *const ()),
+        (c"memset", memset as *const ()),
+        (c"strdup", _strdup as *const ()),
+    ];
+    for (name, address) in symbols {
+        unsafe { inkwell::llvm_sys::support::LLVMAddSymbol(name.as_ptr(), address as *mut _) };
+    }
+    // the functions of C that programs declare with `extern fn`
+    unsafe { inkwell::llvm_sys::support::LLVMLoadLibraryPermanently(c"ucrtbase.dll".as_ptr()) };
+}
+
 /// Runs `main` directly through the LLVM Execution Engine.
 pub fn jit_main(module: &Module<'_>, opt: u8) -> Result<i32, String> {
     Target::initialize_native(&InitializationConfig::default())?;
+    #[cfg(windows)]
+    windows_symbols();
     let ee = module.create_jit_execution_engine(opt_level(opt)).map_err(|e| e.to_string())?;
     for (name, addr) in crate::frontend::runtime::symbols() {
         if let Some(f) = module.get_function(name) {

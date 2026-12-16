@@ -55,6 +55,8 @@ PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg
     --be-opt, --ssa           explicit forms of the default; they override --no-opt / --no-ssa
                                (--gvn and --sccp need SSA)
     -o <path>                  output file (text outputs go to stdout without it)
+
+The C compiler that links the programs is the first of cc, clang and gcc, or the one in BE_CC.
 ";
 
 struct Opts {
@@ -306,7 +308,7 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             Ok((code & 0xff) as u8)
         }
         ("build", "exe") => {
-            let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension(""));
+            let out = executable_name(opts.output.clone().unwrap_or_else(|| opts.input.with_extension("")));
             build_executable(&module, opts.opt, &out)?;
             eprintln!("wrote {}", out.display());
             Ok(0)
@@ -314,17 +316,17 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         ("run", "exe") => {
             let dir = std::env::temp_dir().join(format!("be-run-{}", std::process::id()));
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let exe = dir.join("a.out");
+            let exe = dir.join(if cfg!(windows) { "a.exe" } else { "a.out" });
             let built = build_executable(&module, opts.opt, &exe);
             let status = built.and_then(|_| Command::new(&exe).status().map_err(|e| e.to_string()));
             let _ = std::fs::remove_dir_all(&dir);
             let status = status?;
-            match status.code() {
-                Some(c) => {
+            match (status.code(), crash(&status)) {
+                (Some(c), None) => {
                     eprintln!("[be] exit code: {c}");
                     Ok(c as u8)
                 }
-                None => Err("program terminated by a signal".into()),
+                (_, why) => Err(format!("program terminated by the system: {}", why.unwrap_or_default())),
             }
         }
         (cmd, emit) => Err(format!("unsupported combination: `{cmd}` with `--emit {emit}`")),

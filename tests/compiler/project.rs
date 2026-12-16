@@ -5,7 +5,7 @@ use super::*;
 
 /// `be` in another folder.
 fn at(dir: &Path, args: &[&str]) -> Output {
-    let be = std::fs::canonicalize(BE).unwrap();
+    let be = be::driver::canonicalize(Path::new(BE)).unwrap();
     Command::new(be).args(args).current_dir(dir).output().unwrap()
 }
 
@@ -92,7 +92,7 @@ fn check_as_json() {
     let dir = Scratch::new("check_json");
     let root = dir.path("");
     let check = |args: &[&str], text: &str| {
-        let mut command = Command::new(std::fs::canonicalize(BE).unwrap());
+        let mut command = Command::new(be::driver::canonicalize(Path::new(BE)).unwrap());
         let mut child = command
             .args(["check", "--json", "--stdin"])
             .args(args)

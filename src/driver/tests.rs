@@ -126,8 +126,8 @@ fn run_one(be: &Path, test: &Test, timeout: Duration) -> (Outcome, Duration) {
     match status {
         Some(status) if status.success() => (Outcome::Passed, start.elapsed()),
         Some(status) => {
-            if status.code().is_none() {
-                text += &format!("the test was ended by the system: {status}\n");
+            if let Some(why) = super::crash(&status) {
+                text += &format!("the test was ended by the system: {why}\n");
             }
             failed(text)
         }

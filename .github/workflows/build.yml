@@ -1,4 +1,4 @@
-# Builds and tests the compiler on Linux and macOS. Runs on each push, and release.yml reuses it.
+# Builds and tests the compiler on Linux, macOS and Windows. Runs on each push, and release.yml reuses it.
 name: build
 
 on:
@@ -61,6 +61,9 @@ jobs:
           name: be-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
+
+  windows:
+    uses: ./.github/workflows/windows.yml
 
   vscode:
     runs-on: ubuntu-24.04
