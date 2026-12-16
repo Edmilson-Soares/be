@@ -9,6 +9,7 @@ pub mod modules;
 pub mod own;
 pub mod parser;
 pub mod runtime;
+pub mod stdlib;
 
 use crate::ir;
 

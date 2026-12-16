@@ -168,23 +168,32 @@ pub fn build_executable(ir: &ir::Module, opt: u8, out: &Path) -> Result<(), Stri
     // the C runtime is only compiled and linked when the program uses it
     let runtime = ir.funcs.iter().any(|f| f.external && f.name.starts_with("be_"))
         || ir.funcs.iter().any(|f| f.external && f.name.starts_with("__be_"));
-    let rt = out.with_extension("be_rt.c");
+    let mut sources = Vec::new();
     if runtime {
-        std::fs::write(&rt, crate::frontend::runtime::SOURCE).map_err(|e| format!("{}: {e}", rt.display()))?;
+        sources.push(("be_rt.c".to_string(), crate::frontend::runtime::SOURCE));
     }
-    let result = link(&obj, runtime.then_some(rt.as_path()), out);
+    for module in crate::frontend::stdlib::MODULES {
+        if ir.funcs.iter().any(|f| f.external && f.name.contains(module.prefix)) {
+            sources.push((format!("{}.c", module.prefix), module.c));
+        }
+    }
+    let files: Vec<_> = sources.iter().map(|(extension, _)| out.with_extension(extension)).collect();
+    let written = files.iter().zip(&sources).try_for_each(|(file, (_, text))| std::fs::write(file, text).map_err(|e| format!("{}: {e}", file.display())));
+    let result = written.and_then(|_| link(&obj, &files, out));
     let _ = std::fs::remove_file(&obj);
-    let _ = std::fs::remove_file(&rt);
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
     result
 }
 
-fn link(obj: &Path, runtime: Option<&Path>, out: &Path) -> Result<(), String> {
+fn link(obj: &Path, sources: &[std::path::PathBuf], out: &Path) -> Result<(), String> {
     let mut last = String::new();
     for linker in ["cc", "clang", "gcc"] {
         let mut cmd = Command::new(linker);
         cmd.arg(obj);
-        if let Some(rt) = runtime {
-            cmd.arg("-O2").arg(rt).arg("-lm");
+        if !sources.is_empty() {
+            cmd.arg("-O2").args(sources).arg("-lm");
         }
         match cmd.arg("-o").arg(out).output() {
             Ok(o) if o.status.success() => return Ok(()),

@@ -28,4 +28,12 @@ symbols!(
     be_list_new, be_list_grow, be_list_at, be_list_pop, be_list_len, be_list_free,
     be_map_new, be_map_find, be_map_at, be_map_put, be_map_remove, be_map_len,
     be_map_key_addr, be_map_value_addr, be_map_free,
+    // be:math
+    be_math_acos, be_math_acosh, be_math_asin, be_math_asinh, be_math_atan, be_math_atan2,
+    be_math_atanh, be_math_band, be_math_bor, be_math_bxor, be_math_cbrt, be_math_ceil,
+    be_math_clz, be_math_cos, be_math_cosh, be_math_ctz, be_math_exp, be_math_exp2,
+    be_math_expm1, be_math_fail, be_math_floor, be_math_hypot, be_math_log, be_math_log10,
+    be_math_log1p, be_math_log2, be_math_popcount, be_math_pow, be_math_random, be_math_random_int,
+    be_math_round, be_math_seed, be_math_shl, be_math_shr, be_math_sin, be_math_sinh,
+    be_math_sqrt, be_math_tan, be_math_tanh, be_math_trunc, be_math_ushr,
 );

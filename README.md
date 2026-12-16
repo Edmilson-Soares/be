@@ -23,6 +23,7 @@ The language is in development. What exists today is described by milestone:
 | `docs/M3.md` | structs, lists, maps, errors, optionals |
 | `docs/M4.md` | tasks, channels, `select` |
 | `docs/M5.md` | `main` and modules |
+| `docs/STDLIB.md` | the standard modules: `be:math` |
 | `docs/PACKAGES.md` | projects, `be add` and libraries from git |
 
 Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
@@ -75,6 +76,10 @@ LLVM is inside the executable. Windows and 32-bit ARM need a port first (`docs/P
     be add user/repo@^1.2.0         # a library from GitHub; also any git URL, an archive or ./folder
 
 The details are in `docs/PACKAGES.md`.
+
+## License
+
+MIT, in `LICENSE`.
 
 ## VS Code
 

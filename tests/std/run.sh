@@ -1,0 +1,26 @@
+#!/bin/sh
+# Tests of the standard modules. `*.out` is what the program prints in JIT and native, with no leaks;
+# that of `math` is what the same program prints in Fogu. `cerr_*` are refused with the message in
+# `*.msg`; `err_*` exit with 1 and print it.
+dir=$(cd "$(dirname "$0")" && pwd)
+be=${BE:-$dir/../../target/release/be}
+fail=0
+tmp=$(mktemp -d)
+for f in "$dir"/*.bex; do
+  name=$(basename "$f" .bex)
+  case $name in
+    cerr_*) modes="check" ;;
+    err_*) modes="jit:-O0 run:-O2" ;;
+    *) modes="jit:-O0 jit:-O2 run:-O0 run:-O2 run:--gvn:--sccp:-O2 run:--no-opt:-O0" ;;
+  esac
+  for mode in $modes; do
+    BE_MEMCHECK=1 $be $(echo "$mode" | tr : ' ') "$f" >"$tmp/out" 2>"$tmp/err"; got=$?
+    case $name in
+      cerr_*|err_*) [ $got = 1 ] && grep -qF -- "$(cat "$dir/$name.msg")" "$tmp/err" ;;
+      *) [ $got = 0 ] && cmp -s "$tmp/out" "$dir/$name.out" && grep -qx "be: 0 strings live" "$tmp/err" ;;
+    esac || { echo "FAIL $name ($mode): exit $got"; diff "$dir/$name.out" "$tmp/out" 2>/dev/null | head -10; head -5 "$tmp/err"; fail=1; }
+  done
+  echo "done $name"
+done
+rm -rf "$tmp"
+exit $fail

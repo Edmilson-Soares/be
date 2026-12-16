@@ -517,7 +517,8 @@ pub fn check(source: &Program) -> R<TProgram> {
     let mut externs: Vec<TExtern> = Vec::new();
     for f in &prog.externs {
         let reserved = ["main", "exit", "write"].contains(&f.name.as_str())
-            || f.name.starts_with("be_")
+            // `modules` refuses them in the files that are not of the standard library
+            || f.name.starts_with("be_") && !super::stdlib::MODULES.iter().any(|m| f.name.starts_with(m.prefix))
             || f.name.starts_with("__");
         if reserved || !seen.insert(f.name.as_str()) || is_builtin(&f.name) {
             return fail(format!("'{}' is already declared or reserved", f.name), f.span);

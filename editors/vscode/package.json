@@ -4,6 +4,7 @@
   "description": "BÊ language support: highlighting, errors while typing (be check), run and build, outline, definitions, completion and snippets.",
   "version": "0.1.0",
   "publisher": "microaitec",
+  "license": "MIT",
   "icon": "images/icon.png",
   "repository": { "type": "git", "url": "https://github.com/Edmilson-Soares/be.git", "directory": "editors/vscode" },
   "engines": { "vscode": "^1.90.0" },
@@ -73,7 +74,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/*.test.ts",
     "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node20 --minify",
-    "package": "npm run typecheck && npm test && npm run build && vsce package --no-dependencies --skip-license -o be-lang.vsix"
+    "package": "npm run typecheck && npm test && npm run build && vsce package --no-dependencies -o be-lang.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

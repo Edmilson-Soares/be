@@ -5,7 +5,7 @@
 //! of each module become `name$mK` (`extern`s stay as they are: they are C names).
 
 use super::ast::*;
-use super::{check, lexer, parser};
+use super::{check, lexer, parser, stdlib};
 use crate::diag::{Diagnostic, Span};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -208,7 +208,12 @@ fn take_main(p: &mut Program, base: usize) -> R<Stmt> {
 
 fn parse(sources: &Sources, i: usize) -> R<Program> {
     let s = &sources.0[i];
-    parser::parse(lexer::lex_at(&s.src, s.base)?)
+    let program = parser::parse(lexer::lex_at(&s.src, s.base)?)?;
+    let own = stdlib::find(&s.path).map(|m| m.prefix);
+    match program.externs.iter().find(|f| f.name.starts_with("be_") && own.is_none_or(|prefix| !f.name.starts_with(prefix))) {
+        Some(f) => fail(format!("'{}' is already declared or reserved", f.name), f.span),
+        None => Ok(program),
+    }
 }
 
 impl Loader<'_> {
@@ -235,8 +240,11 @@ impl Loader<'_> {
                 Some(Some(i)) => *i,
                 Some(None) => return fail(format!("cyclic import: '{spec}' is already being loaded"), span),
                 None => {
-                    let text = std::fs::read_to_string(&file)
-                        .map_err(|e| Diagnostic::new(format!("cannot read '{spec}': {e}"), span))?;
+                    let text = match stdlib::find(&spec) {
+                        Some(module) => module.source.to_string(),
+                        None => std::fs::read_to_string(&file)
+                            .map_err(|e| Diagnostic::new(format!("cannot read '{spec}': {e}"), span))?,
+                    };
                     let shown = if is_path(&spec) { display_path(&self.sources.0[source].path, &spec) } else { file.display().to_string() };
                     let next = self.sources.add(shown, text);
                     let parsed = parse(self.sources, next)?;
@@ -258,6 +266,9 @@ impl Loader<'_> {
 
     /// The file of `from "spec"`: `./file`, or `package`, or `package/file`.
     fn resolve(&mut self, from: &Path, spec: &str, span: Span) -> R<PathBuf> {
+        if let Some(module) = stdlib::find(spec) {
+            return Ok(PathBuf::from(module.name));
+        }
         if spec.starts_with("be:") {
             return fail(format!("the standard module '{spec}' is not available yet"), span);
         }

@@ -6,7 +6,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 # C runtime, linked into the compiler for the JIT (what build.rs does in Cargo)
 cc_library(
     name = "be_rt",
-    srcs = ["runtime/be_rt.c"],
+    srcs = ["runtime/be_rt.c"] + glob(["std/*.c"]),
     alwayslink = True,
     copts = ["-O2"],
     linkopts = ["-lm"],  # gcc on Linux does not link it by itself
@@ -15,7 +15,7 @@ cc_library(
 rust_library(
     name = "be_lib",
     srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs"]),
-    compile_data = ["runtime/be_rt.c"],  # include_str! in src/frontend/runtime.rs
+    compile_data = ["runtime/be_rt.c"] + glob(["std/*"]),  # include_str! in src/frontend/runtime.rs and stdlib.rs
     crate_name = "be",
     edition = "2021",
     deps = all_crate_deps(normal = True) + [":be_rt"],
@@ -38,9 +38,9 @@ rust_test(
     size = "large",
     srcs = ["scripts/suite.sh"],
     args = [suite],
-    data = [":be"] + glob(["tests/m*/**"]),
+    data = [":be"] + glob(["tests/m*/**", "tests/std/**"]),
     env = {"BE": "$(rootpath :be)", "BE_MEMCHECK": "1"},
-) for suite in ["m1", "m2", "m3", "m4", "m5"]]
+) for suite in ["m1", "m2", "m3", "m4", "m5", "std"]]
 
 # these tests read the examples, the bench programs and the programs of m1 to m5 relative to the root (runfiles)
 rust_test(
