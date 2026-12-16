@@ -250,6 +250,8 @@ fn every_path_returns_a_value() {
         "fn f(a: bool): int { return 1 let x = 1 }",
         "fn f(a: bool): int { loop { } let x = 1 }",
         "fn f(a: bool): str { loop { } }",
+        "fn f(a: bool): int { while true { } }",
+        "fn f(a: bool): int { while true { if a { return 1 } } }",
     ] {
         accepts(&format!("{f} fn main() {{ print(f(true)) }}"));
     }
@@ -261,7 +263,8 @@ fn every_path_returns_a_value() {
         "fn f(a: bool): int { loop { if a { break } } }",
         "fn f(a: bool): int { loop { if a { return 1 } else if a { { break } } } }",
         // a `while` and a `for` may not run
-        "fn f(a: bool): int { while true { return 1 } }",
+        "fn f(a: bool): int { while a { return 1 } }",
+        "fn f(a: bool): int { while true { if a { break } } }",
         "fn f(a: bool): int { for i in 0..3 { return 1 } }",
         "fn f(a: bool) { if a { return 1 } }",
     ] {
