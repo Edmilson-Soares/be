@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// The tag of a release is `v` and this; also in Cargo.toml and Cargo.lock.
-const VERSION: &str = "0.5.0-beta.3";
+const VERSION: &str = "0.5.0-beta.4";
 
 const USAGE: &str = "\
 be - experimental compiler (Rust + Inkwell + LLVM)
