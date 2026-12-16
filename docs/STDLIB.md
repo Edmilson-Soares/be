@@ -206,6 +206,15 @@ In a path, `:id` is one part and `*`, at the end, is the rest: `req.params["id"]
 
 `return nil, http.problem(404, "no such user")` answers with that status and `{"error": "no such user"}`, also from a function that the handler calls with `?`. Any other error is a 500 without its message, which goes to `stderr`. An error that ends a program (an index out of the list, for example) ends the server.
 
+### Several cores
+
+`BE_CORES=all ./server` answers with every core, and the program is the same. Each connection goes to a core without work, as long as no route and no `use` reaches a global variable that changes, a file or a process: with one that does, every answer is made on the first core, one at a time, and nothing has to be protected. A `const` can be read from any core. What the requests share goes in a task of its own, with a channel.
+
+| requests per second, macOS Intel with 4 cores | 1 core | 2 | 4 |
+|---|---|---|---|
+| a short text | 32 000 | 56 000 | 93 000 |
+| one that computes for 0.6 ms | 1 600 | 3 300 | 5 450 |
+
 ### Client
 
 | | |
@@ -295,7 +304,7 @@ fn main() {
 }
 ```
 
-What has to wait gives the turn to the other tasks: one task per connection is the normal way. All tasks run on one thread. A program that only waits for the network is not a deadlock.
+What has to wait gives the turn to the other tasks: one task per connection is the normal way. With `BE_CORES` (`M4.md`) they run on several cores, and two tasks can use the same connection. A program that only waits for the network is not a deadlock.
 
 Addresses are `"host:port"`, with brackets for IPv6 (`"[::1]:8080"`). To listen, port 0 is any free one, and `":8080"` is every IPv4 address of the machine.
 

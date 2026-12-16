@@ -3,6 +3,7 @@
 
 pub mod ast;
 pub mod check;
+pub mod cores;
 pub mod lexer;
 pub mod lower;
 pub mod modules;

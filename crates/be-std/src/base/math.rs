@@ -1,6 +1,6 @@
 //! `be:math`.
 
-use crate::global::Global;
+use crate::per_thread;
 use crate::runtime::output::die;
 use crate::runtime::text::{bytes, Str};
 
@@ -90,8 +90,8 @@ pub extern "C" fn be_math_ctz(a: i64) -> i64 {
     a.trailing_zeros().into()
 }
 
-/// xoshiro256**: not for secrets.
-static STATE: Global<Option<[u64; 4]>> = Global::new(None);
+// xoshiro256**: not for secrets.
+per_thread! { static STATE: Option<[u64; 4]> = None; }
 
 /// splitmix64 spreads the seed over the four words.
 fn state_of(seed: u64) -> [u64; 4] {

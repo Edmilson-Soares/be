@@ -2,7 +2,7 @@
 //! other tasks (`task::wait_system`).
 
 use crate::buffer::Buffer;
-use crate::global::Global;
+use crate::per_thread;
 use crate::runtime::task::{self, Poll};
 use crate::runtime::text::{bytes, Str};
 use crate::system::reason;
@@ -11,13 +11,14 @@ use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read};
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, ToSocketAddrs};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 // what the module copies right after the call, before any other task runs
-static TEXT: Global<Buffer> = Global::new(Buffer::new());
-static SENDER: Global<Buffer> = Global::new(Buffer::new());
-static PROBLEM: Global<Buffer> = Global::new(Buffer::new());
+per_thread! { static TEXT: Buffer = Buffer::new(); }
+per_thread! { static SENDER: Buffer = Buffer::new(); }
+per_thread! { static PROBLEM: Buffer = Buffer::new(); }
 
 #[no_mangle]
 pub unsafe extern "C" fn be_net_text() -> Str {
@@ -92,7 +93,7 @@ mod system {
 use system::{handle, pollfd};
 
 fn poll(items: &mut [Poll], time: Option<Duration>) {
-    static ASKED: Global<Vec<pollfd>> = Global::new(Vec::new());
+    per_thread! { static ASKED: Vec<pollfd> = Vec::new(); }
     let asked = unsafe { ASKED.get() };
     asked.clear();
     asked.extend(items.iter().map(|i| pollfd {
@@ -118,47 +119,82 @@ pub fn use_poller() {
 
 // ---- the sockets of the program: an id never means another socket, even after it is closed ----
 
-struct Open {
+/// Two tasks can use the same one, also on different cores: one reads while the other writes.
+pub(super) struct Open {
+    id: i64,
     socket: Socket,
+    state: Mutex<State>,
+    /// How many tasks wait for it.
+    waiting: AtomicUsize,
+    closed: AtomicBool,
+}
+struct State {
     /// In milliseconds; -1 is without limit.
     timeout: i64,
     /// The other side will not write more.
     ended: bool,
     buffer: Vec<u8>,
 }
+
+impl Open {
+    /// Never kept during a wait.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     generation: i64,
-    open: Option<Open>,
+    open: Option<Arc<Open>>,
 }
-static ENTRIES: Global<Vec<Entry>> = Global::new(Vec::new());
+static ENTRIES: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
 
-/// The reference is only good until the next wait: the others can open and close.
-fn find<'a>(id: i64) -> Option<&'a mut Open> {
-    let entry = unsafe { ENTRIES.get() }.get_mut(((id & 0xFFFF_FFFF) - 1) as usize)?;
-    if entry.generation == id >> 32 { entry.open.as_mut() } else { None }
+fn place(id: i64) -> usize {
+    ((id & 0xFFFF_FFFF) - 1) as usize
 }
-fn open<'a>(id: i64) -> Done<&'a mut Open> {
+/// The socket exists while someone has this, even after it is closed: its number is not of another one.
+fn find(id: i64) -> Option<Arc<Open>> {
+    let entries = ENTRIES.read().unwrap_or_else(|e| e.into_inner());
+    entries.get(place(id)).filter(|e| e.generation == id >> 32)?.open.clone()
+}
+fn open(id: i64) -> Done<Arc<Open>> {
     find(id).ok_or_else(|| CLOSED.to_string())
 }
 
 fn keep(socket: Socket) -> i64 {
-    let entries = unsafe { ENTRIES.get() };
-    let i = entries.iter().position(|e| e.open.is_none()).unwrap_or_else(|| {
+    let mut entries = ENTRIES.write().unwrap_or_else(|e| e.into_inner());
+    let i = FREE_PLACES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| {
         entries.push(Entry::default());
         entries.len() - 1
     });
     let entry = &mut entries[i];
     entry.generation += 1;
-    entry.open = Some(Open { socket, timeout: -1, ended: false, buffer: Vec::new() });
-    entry.generation << 32 | (i as i64 + 1)
+    let id = entry.generation << 32 | (i as i64 + 1);
+    let state = Mutex::new(State { timeout: -1, ended: false, buffer: Vec::new() });
+    entry.open = Some(Arc::new(Open { id, socket, state, waiting: AtomicUsize::new(0), closed: AtomicBool::new(false) }));
+    id
 }
+/// Those of closed sockets. The lock of `ENTRIES` comes first.
+static FREE_PLACES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 #[no_mangle]
 pub unsafe extern "C" fn be_net_close(id: i64) {
-    let Some(o) = find(id) else { return };
-    task::wake_system(handle(&o.socket));
-    ENTRIES.get()[((id & 0xFFFF_FFFF) - 1) as usize].open = None;
+    let taken = {
+        let mut entries = ENTRIES.write().unwrap_or_else(|e| e.into_inner());
+        let entry = entries.get_mut(place(id)).filter(|e| e.generation == id >> 32);
+        let taken = entry.and_then(|e| e.open.take());
+        if taken.is_some() {
+            FREE_PLACES.lock().unwrap_or_else(|e| e.into_inner()).push(place(id));
+        }
+        taken
+    };
+    let Some(o) = taken else { return };
+    // who starts to wait adds itself and then looks at `closed`; this is the other way round
+    o.closed.store(true, SeqCst);
+    if o.waiting.load(SeqCst) > 0 {
+        task::wake_system(id);
+    }
 }
 #[no_mangle]
 pub extern "C" fn be_net_is_open(id: i64) -> i64 {
@@ -167,28 +203,30 @@ pub extern "C" fn be_net_is_open(id: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn be_net_set_timeout(id: i64, ms: i64) {
     if let Some(o) = find(id) {
-        o.timeout = if ms > 0 { ms } else { -1 };
+        o.state().timeout = if ms > 0 { ms } else { -1 };
     }
 }
 
 /// Until the socket is ready; it can also be closed meanwhile.
-fn wait_for(id: i64, writing: bool) -> Done {
-    let o = open(id)?;
-    let ready = unsafe { task::wait_system(handle(&o.socket), writing, o.timeout) };
-    if ready < 0 {
+fn wait_for(o: &Open, writing: bool) -> Done {
+    let timeout = o.state().timeout;
+    o.waiting.fetch_add(1, SeqCst);
+    let ready = if o.closed.load(SeqCst) { -1 } else { unsafe { task::wait_system(handle(&o.socket), o.id, writing, timeout) } };
+    o.waiting.fetch_sub(1, SeqCst);
+    if ready < 0 || o.closed.load(SeqCst) {
         return Err(CLOSED.into());
     }
-    open(id)?;
     if ready == 0 { Err("timed out".into()) } else { Ok(()) }
 }
 
 /// Does `f` with the socket, as many times as it takes until it does not have to wait.
-fn until_done<T>(id: i64, writing: bool, what: &str, mut f: impl FnMut(&mut Open) -> io::Result<T>) -> Done<T> {
+fn until_done<T>(id: i64, writing: bool, what: &str, mut f: impl FnMut(&Open) -> io::Result<T>) -> Done<T> {
+    let o = open(id)?;
     loop {
-        match f(open(id)?) {
+        match f(&o) {
             Ok(v) => return Ok(v),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == ErrorKind::WouldBlock => wait_for(id, writing)?,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => wait_for(&o, writing)?,
             Err(e) => return Err(problem(what, &e)),
         }
     }
@@ -196,7 +234,7 @@ fn until_done<T>(id: i64, writing: bool, what: &str, mut f: impl FnMut(&mut Open
 
 /// What never has to wait also gives the turn, now and then.
 pub(super) fn count_operation() {
-    static COUNT: Global<u32> = Global::new(0);
+    per_thread! { static COUNT: u32 = 0; }
     let count = unsafe { COUNT.get() };
     *count = count.wrapping_add(1);
     if *count % 32 == 0 {
@@ -338,7 +376,7 @@ fn connect(address: &str, ms: i64) -> Done<i64> {
             if !waits {
                 return Err(fail(e));
             }
-            if unsafe { task::wait_system(handle(&s), true, if ms > 0 { ms } else { -1 }) } == 0 {
+            if unsafe { task::wait_system(handle(&s), 0, true, if ms > 0 { ms } else { -1 }) } == 0 {
                 return Err(format!("{address}: timed out"));
             }
             if let Some(e) = s.take_error().unwrap_or_else(Some) {
@@ -393,48 +431,52 @@ pub extern "C" fn be_net_finish(id: i64) {
 
 /// More bytes to the buffer, or the end.
 fn receive_more(id: i64) -> Done {
-    static BYTES: Global<Vec<u8>> = Global::new(Vec::new());
+    per_thread! { static BYTES: Vec<u8> = Vec::new(); }
     until_done(id, false, "read", |o| {
         let room = unsafe { BYTES.get() };
         room.resize(65536, 0);
         let n = (&o.socket).read(room)?;
-        o.buffer.extend(&room[..n]);
-        o.ended = n == 0;
+        let mut state = o.state();
+        state.buffer.extend(&room[..n]);
+        state.ended = n == 0;
         Ok(())
     })
 }
 
-/// For `be:http`: what was received and nobody took.
-pub(super) fn held<'a>(id: i64) -> Done<&'a mut Vec<u8>> {
-    open(id).map(|o| &mut o.buffer)
+/// For `be:http`: does `f` with what was received and nobody took.
+pub(super) fn with_held<T>(id: i64, f: impl FnOnce(&mut Vec<u8>) -> T) -> Done<T> {
+    open(id).map(|o| f(&mut o.state().buffer))
 }
 
 /// Can it be used for another message? Not if the other side has closed it, or wrote what nobody asked for.
 pub(super) fn is_quiet(id: i64) -> bool {
     let Some(o) = find(id) else { return false };
-    !o.ended && o.buffer.is_empty() && matches!(o.socket.peek(&mut [MaybeUninit::uninit()]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    let state = o.state();
+    !state.ended && state.buffer.is_empty() && matches!(o.socket.peek(&mut [MaybeUninit::uninit()]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
-/// More to `held`, with a limit that is only of this time; false at the end.
+/// More to `with_held`, with a limit that is only of this time; false at the end.
 pub(super) fn receive_within(id: i64, limit: Option<Duration>) -> Done<bool> {
     let o = open(id)?;
-    if o.ended {
-        return Ok(false);
-    }
-    let before = o.timeout;
-    if let Some(limit) = limit {
-        o.timeout = limit.as_millis().clamp(1, 1 << 40) as i64;
-    }
+    let before = {
+        let mut state = o.state();
+        if state.ended {
+            return Ok(false);
+        }
+        let before = state.timeout;
+        if let Some(limit) = limit {
+            state.timeout = limit.as_millis().clamp(1, 1 << 40) as i64;
+        }
+        before
+    };
     let done = receive_more(id);
-    if let Some(o) = find(id) {
-        o.timeout = before;
-    }
-    done?;
-    Ok(!open(id)?.ended)
+    let mut state = o.state();
+    state.timeout = before;
+    done.map(|()| !state.ended)
 }
 
 /// The first `n` bytes of the buffer are the text, and `skip` more are left out.
-fn take(o: &mut Open, n: usize, skip: usize) -> Done<i64> {
+fn take(o: &mut State, n: usize, skip: usize) -> Done<i64> {
     if o.buffer[..n].contains(&0) {
         return Err("read: it is not text: it has a zero byte".into());
     }
@@ -459,14 +501,16 @@ fn whole_characters(b: &[u8]) -> usize {
 /// 1 text, 2 the end
 fn read(id: i64) -> Done<i64> {
     loop {
-        let o = open(id)?;
+        let open = open(id)?;
+        let mut o = open.state();
         let n = if o.ended { o.buffer.len() } else { whole_characters(&o.buffer) };
         if n > 0 {
-            return take(o, n, 0);
+            return take(&mut o, n, 0);
         }
         if o.ended {
             return Ok(2);
         }
+        drop(o);
         receive_more(id)?;
     }
 }
@@ -480,21 +524,23 @@ fn read_line(id: i64) -> Done<i64> {
     const LONGEST: usize = 16 * 1024 * 1024;
     let mut seen = 0;
     loop {
-        let o = open(id)?;
+        let open = open(id)?;
+        let mut o = open.state();
         // another task can have read from it meanwhile
         let from = if seen > o.buffer.len() { 0 } else { seen };
         if let Some(end) = o.buffer[from..].iter().position(|c| *c == b'\n').map(|n| from + n) {
             let cr = usize::from(end > 0 && o.buffer[end - 1] == b'\r');
-            return take(o, end - cr, 1 + cr);
+            return take(&mut o, end - cr, 1 + cr);
         }
         if o.ended {
             let n = o.buffer.len();
-            return if n > 0 { take(o, n, 0) } else { Ok(2) };
+            return if n > 0 { take(&mut o, n, 0) } else { Ok(2) };
         }
         if o.buffer.len() > LONGEST {
             return Err("read: the line is too long".into());
         }
         seen = o.buffer.len();
+        drop(o);
         receive_more(id)?;
     }
 }
@@ -507,13 +553,15 @@ pub extern "C" fn be_net_read_line(id: i64) -> i64 {
 fn read_bytes(id: i64, n: i64) -> Done<i64> {
     let n = usize::try_from(n).map_err(|_| "read: a negative number of bytes")?;
     loop {
-        let o = open(id)?;
+        let open = open(id)?;
+        let mut o = open.state();
         if o.buffer.len() >= n {
-            return take(o, n, 0);
+            return take(&mut o, n, 0);
         }
         if o.ended {
             return Err("read: the connection ended before".into());
         }
+        drop(o);
         receive_more(id)?;
     }
 }
@@ -525,11 +573,13 @@ pub extern "C" fn be_net_read_bytes(id: i64, n: i64) -> i64 {
 
 fn read_all(id: i64) -> Done<i64> {
     loop {
-        let o = open(id)?;
+        let open = open(id)?;
+        let mut o = open.state();
         if o.ended {
             let n = o.buffer.len();
-            return take(o, n, 0);
+            return take(&mut o, n, 0);
         }
+        drop(o);
         receive_more(id)?;
     }
 }
@@ -575,7 +625,7 @@ pub extern "C" fn be_net_receive(id: i64) -> i64 {
         Ok(1)
     }))
 }
-fn receive_from(o: &mut Open) -> io::Result<(Vec<u8>, String)> {
+fn receive_from(o: &Open) -> io::Result<(Vec<u8>, String)> {
     loop {
         let mut data = Vec::with_capacity(65536);
         match o.socket.recv_from(data.spare_capacity_mut()) {
@@ -592,7 +642,7 @@ fn receive_from(o: &mut Open) -> io::Result<(Vec<u8>, String)> {
 
 // ---- the addresses of a name ----
 
-static FOUND: Global<VecDeque<SocketAddr>> = Global::new(VecDeque::new());
+per_thread! { static FOUND: VecDeque<SocketAddr> = VecDeque::new(); }
 
 #[no_mangle]
 pub unsafe extern "C" fn be_net_resolve(host: Str) -> i64 {

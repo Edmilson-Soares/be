@@ -187,6 +187,6 @@ pub unsafe extern "C" fn be_signal_next() -> i64 {
             }
             return which.into();
         }
-        task::wait_system(read, false, -1);
+        task::wait_system(read, 0, false, -1);
     }
 }

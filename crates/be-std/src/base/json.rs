@@ -1,7 +1,7 @@
 //! `be:json`: reads the tokens, splits the paths and writes the text.
 
 use crate::buffer::Buffer;
-use crate::global::Global;
+use crate::per_thread;
 use crate::runtime::output::die;
 use crate::runtime::text::{bytes, Str};
 
@@ -15,8 +15,7 @@ struct Reader {
     integer: i64,
     number: f64,
 }
-static READER: Global<Reader> =
-    Global::new(Reader { source: Vec::new(), at: 0, token: Buffer::new(), problem: Buffer::new(), integer: 0, number: 0.0 });
+per_thread! { static READER: Reader = Reader { source: Vec::new(), at: 0, token: Buffer::new(), problem: Buffer::new(), integer: 0, number: 0.0 }; }
 
 type Read = Result<u8, &'static str>;
 
@@ -215,7 +214,7 @@ enum Step {
     Index(i64),
     Name(Buffer),
 }
-static STEPS: Global<Vec<Step>> = Global::new(Vec::new());
+per_thread! { static STEPS: Vec<Step> = Vec::new(); }
 
 fn steps(mut p: &[u8]) -> Option<Vec<Step>> {
     let mut steps = Vec::new();
@@ -269,7 +268,7 @@ pub unsafe extern "C" fn be_json_step_name(i: i64) -> Str {
 
 // ---- the text that is written ----
 
-static OUT: Global<Buffer> = Global::new(Buffer::new());
+per_thread! { static OUT: Buffer = Buffer::new(); }
 
 #[no_mangle]
 pub unsafe extern "C" fn be_json_out_start() {

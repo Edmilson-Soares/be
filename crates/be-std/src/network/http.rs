@@ -1,9 +1,11 @@
 //! `be:http`: HTTP/1.1 messages over the connections of `be:net`. What can be read in two ways is refused
 //! (RFC 9112): two servers that understood it differently would let one request hide another.
 
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
+use std::sync::RwLock;
 use super::net;
 use crate::buffer::Buffer;
-use crate::global::Global;
+use crate::per_thread;
 use crate::runtime::text::{bytes, Str};
 use crate::base::time;
 use std::time::{Duration, Instant};
@@ -12,15 +14,15 @@ const LONGEST_HEAD: usize = 64 * 1024;
 const MOST_HEADERS: usize = 100;
 const LONGEST_CHUNK_LINE: usize = 4096;
 
-/// What the module copies right after the call. A message: three parts of its first line, the body, and
-/// then the name and the value of each header.
-static ITEMS: Global<Vec<Buffer>> = Global::new(Vec::new());
-static PROBLEM: Global<Buffer> = Global::new(Buffer::new());
-/// What a server answers to the last problem; 0 is nothing, because the connection has failed. Of an answer
-/// that was read, its status.
-static STATUS: Global<i64> = Global::new(0);
-static PERSISTENT: Global<bool> = Global::new(false);
-static OUT: Global<Vec<u8>> = Global::new(Vec::new());
+// What the module copies right after the call. A message: three parts of its first line, the body, and
+// then the name and the value of each header.
+per_thread! { static ITEMS: Vec<Buffer> = Vec::new(); }
+per_thread! { static PROBLEM: Buffer = Buffer::new(); }
+// What a server answers to the last problem; 0 is nothing, because the connection has failed. Of an answer
+// that was read, its status.
+per_thread! { static STATUS: i64 = 0; }
+per_thread! { static PERSISTENT: bool = false; }
+per_thread! { static OUT: Vec<u8> = Vec::new(); }
 
 #[no_mangle]
 pub unsafe extern "C" fn be_http_item(i: i64) -> Str {
@@ -360,12 +362,29 @@ fn read_message(s: &mut impl Source, kind: Kind, most: usize) -> Done<Option<Mes
 
 struct Connection {
     id: i64,
+    /// What arrived and nobody took. What is left goes back to the socket at the end.
+    held: Vec<u8>,
     /// For the whole message: one that comes a byte at a time also ends.
     deadline: Option<Instant>,
 }
+impl Connection {
+    fn new(id: i64, deadline: Option<Instant>) -> Done<Connection> {
+        let held = net::with_held(id, std::mem::take).map_err(|why| Fail { status: 0, why })?;
+        Ok(Connection { id, held, deadline })
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut held = std::mem::take(&mut self.held);
+        let _ = net::with_held(self.id, |after| {
+            held.append(after);
+            *after = held;
+        });
+    }
+}
 impl Source for Connection {
     fn held(&mut self) -> Done<&mut Vec<u8>> {
-        net::held(self.id).map_err(|why| Fail { status: 0, why })
+        Ok(&mut self.held)
     }
     fn more(&mut self) -> Done<bool> {
         let left = match self.deadline {
@@ -375,7 +394,10 @@ impl Source for Connection {
                 None => return fail(408, "timed out"),
             },
         };
-        net::receive_within(self.id, left).map_err(|why| Fail { status: if why == "timed out" { 408 } else { 0 }, why })
+        let fail = |why: String| Fail { status: if why == "timed out" { 408 } else { 0 }, why };
+        let more = net::receive_within(self.id, left).map_err(fail)?;
+        net::with_held(self.id, |new| self.held.append(new)).map_err(fail)?;
+        Ok(more)
     }
     fn go_on(&mut self) -> Done<()> {
         net::write(self.id, b"HTTP/1.1 100 Continue\r\n\r\n").map(|_| ()).map_err(|why| Fail { status: 0, why })
@@ -395,7 +417,7 @@ pub extern "C" fn be_http_read(id: i64, kind: i64, most: i64, ms: i64) -> i64 {
     net::count_operation();
     let kind = [Kind::Request, Kind::Response, Kind::Head][kind as usize];
     let deadline = (ms > 0).then(|| Instant::now() + Duration::from_millis(ms.min(1 << 40) as u64));
-    let result = read_message(&mut Connection { id, deadline }, kind, most.max(0) as usize);
+    let result = Connection::new(id, deadline).and_then(|mut c| read_message(&mut c, kind, most.max(0) as usize));
     unsafe {
         match result {
             Ok(None) => 2,
@@ -440,7 +462,7 @@ pub unsafe extern "C" fn be_http_start(line: Str) -> i64 {
 
 /// The header with the time, which is written once in each second.
 fn date() -> &'static [u8] {
-    static DATE: Global<(i64, Buffer)> = Global::new((-1, Buffer::new()));
+    per_thread! { static DATE: (i64, Buffer) = (-1, Buffer::new()); }
     let now = time::be_time_now() / 1000;
     let last = unsafe { DATE.get() };
     if last.0 != now {
@@ -489,6 +511,39 @@ pub unsafe extern "C" fn be_http_send(id: i64, body: Str, what: i64, close: i64)
         out.extend_from_slice(body);
     }
     net::write(id, &out).unwrap_or_else(|why| problem(Fail { status: 0, why }))
+}
+
+// ---- the servers of the program: what their connections, on any core, have in common ----
+
+struct Server {
+    closed: AtomicBool,
+    /// Answers that are being made.
+    busy: AtomicI64,
+}
+static SERVERS: RwLock<Vec<Server>> = RwLock::new(Vec::new());
+
+fn with_server<T>(id: i64, f: impl FnOnce(&Server) -> T) -> T {
+    f(&SERVERS.read().unwrap_or_else(|e| e.into_inner())[id as usize])
+}
+/// Its number, from 0.
+#[no_mangle]
+pub extern "C" fn be_http_server() -> i64 {
+    let mut all = SERVERS.write().unwrap_or_else(|e| e.into_inner());
+    all.push(Server { closed: AtomicBool::new(false), busy: AtomicI64::new(0) });
+    all.len() as i64 - 1
+}
+#[no_mangle]
+pub extern "C" fn be_http_close(server: i64, closed: i64) {
+    with_server(server, |s| s.closed.store(closed != 0, SeqCst));
+}
+#[no_mangle]
+pub extern "C" fn be_http_is_closed(server: i64) -> i64 {
+    with_server(server, |s| s.closed.load(SeqCst)).into()
+}
+/// Changes how many answers are being made, and says how many there are.
+#[no_mangle]
+pub extern "C" fn be_http_busy(server: i64, by: i64) -> i64 {
+    with_server(server, |s| s.busy.fetch_add(by, SeqCst) + by)
 }
 
 // ---- addresses ----

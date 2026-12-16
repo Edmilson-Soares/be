@@ -21,6 +21,10 @@ extern fn be_http_join(url: str, to: str)
 extern fn be_http_target(target: str): int
 extern fn be_http_form(text: str)
 extern fn be_http_encode(text: str)
+extern fn be_http_server(): int
+extern fn be_http_close(server: int, closed: int)
+extern fn be_http_is_closed(server: int): int
+extern fn be_http_busy(server: int, by: int): int
 
 // For `be_http_read`.
 const REQUEST = 0
@@ -174,17 +178,26 @@ struct Route {
     call: fn(&Request): (Response, error) = fn(req) { return nil, error("") }
 }
 
-struct App {
+// What answers the requests. Each connection has the one of when it arrived, only to read it.
+struct Site {
     routes: list<Route> = []
     filters: list<fn(&Request): (Response?, error)> = []
+}
+
+struct App {
+    site: Site = new Site()
+    // the function that the connections call, with its own copy of `site`; nil if `site` changed after it
+    answers: (fn(&mut Request): (Response, error))? = nil
     listener: int = 0
-    closed: bool = false
-    busy: int = 0
     maxBody: int = MOST_BODY
     timeout: int = LIMIT
 }
 
+// Only for who makes the servers: the connections, which may be on any core, do not see it.
 let apps: list<App> = []
+
+fn isClosed(app: int): bool { unsafe { return be_http_is_closed(app) != 0 } }
+fn busy(app: int, by: int): int { unsafe { return be_http_busy(app, by) } }
 
 fn partsOf(path: str): list<String> {
     let parts: list<String> = []
@@ -221,13 +234,13 @@ fn paramsOf(route: &list<String>, path: &list<String>): map<String, String> {
 }
 
 // The route for the method, or -1; and in `allowed` the methods that the path has.
-fn choose(app: int, method: str, path: &list<String>, allowed: &mut list<String>): int {
+fn choose(routes: &list<Route>, method: str, path: &list<String>, allowed: &mut list<String>): int {
     let best = -1
     let order = ""
-    for i in 0..apps[app].routes.len() {
-        const found = rank(&apps[app].routes[i].parts, path)
+    for i in 0..routes.len() {
+        const found = rank(&routes[i].parts, path)
         if found == nil { continue }
-        const own = String(apps[app].routes[i].method)
+        const own = String(routes[i].method)
         if !allowed.contains(own) { allowed.push(String(own)) }
         if own != method { continue }
         if best < 0 || found < order {
@@ -238,16 +251,16 @@ fn choose(app: int, method: str, path: &list<String>, allowed: &mut list<String>
     return best
 }
 
-fn answer(app: int, req: &mut Request): (Response, error) {
-    for i in 0..apps[app].filters.len() {
-        const filter = apps[app].filters[i]
+fn answer(site: &Site, req: &mut Request): (Response, error) {
+    for i in 0..site.filters.len() {
+        const filter = site.filters[i]
         const early = filter(req)?
         if early != nil { return early, nil }
     }
     const path = partsOf(req.path)
     let allowed: list<String> = []
-    let at = choose(app, req.method, &path, &mut allowed)
-    if at < 0 && req.method == "HEAD" { at = choose(app, "GET", &path, &mut allowed) }
+    let at = choose(&site.routes, req.method, &path, &mut allowed)
+    if at < 0 && req.method == "HEAD" { at = choose(&site.routes, "GET", &path, &mut allowed) }
     if at < 0 {
         if allowed.len() == 0 { return explained(404, "not found"), nil }
         if allowed.contains("GET") && !allowed.contains("HEAD") { allowed.push("HEAD") }
@@ -256,8 +269,8 @@ fn answer(app: int, req: &mut Request): (Response, error) {
         r.headers["allow"] = allowed.join(", ")
         return r, nil
     }
-    req.params = paramsOf(&apps[app].routes[at].parts, &path)
-    const call = apps[app].routes[at].call
+    req.params = paramsOf(&site.routes[at].parts, &path)
+    const call = site.routes[at].call
     return call(req)?, nil
 }
 
@@ -294,13 +307,12 @@ fn respond(id: int, r: &Response, head: bool, close: int): bool {
     }
 }
 
-fn serve(app: int, conn: tcp.Stream) {
-    const limit = apps[app].timeout
+fn serve(app: int, conn: tcp.Stream, limit: int, most: int, answers: fn(&mut Request): (Response, error)) {
     conn.setTimeout(limit)
     const peer = conn.peer()
-    while !apps[app].closed {
+    while !isClosed(app) {
         let status = 0
-        unsafe { status = be_http_read(conn.id, REQUEST, apps[app].maxBody, limit) }
+        unsafe { status = be_http_read(conn.id, REQUEST, most, limit) }
         if status == 2 { break }
         if status == 0 {
             let code = 0
@@ -330,24 +342,33 @@ fn serve(app: int, conn: tcp.Stream) {
         let r = new Response()
         let valid = 0
         unsafe { valid = be_http_target(target) }
-        apps[app].busy += 1
+        busy(app, 1)
         if valid == 0 { r = explained(400, why()) } else {
             req.path = item(0)
             req.query = readPairs(1)
-            const given, err = answer(app, &mut req)
+            const given, err = answers(&mut req)
             if err { r = failure(err.message) } else { r = given }
         }
-        const goes = respond(conn.id, &r, req.method == "HEAD", apps[app].closed ? 1 : close)
-        apps[app].busy -= 1
+        const goes = respond(conn.id, &r, req.method == "HEAD", isClosed(app) ? 1 : close)
+        busy(app, -1)
         if !goes { break }
     }
     conn.close()
 }
 
+fn answersOf(app: int): fn(&mut Request): (Response, error) {
+    const made = apps[app].answers
+    if made != nil { return made }
+    const site = apps[app].site.clone()
+    const answers = fn(req: &mut Request): (Response, error) { return answer(site, req)?, nil }
+    apps[app].answers = answers
+    return answers
+}
+
 fn accept(app: int, server: tcp.Server) {
     while true {
         const conn, err = server.accept()
-        if apps[app].closed {
+        if isClosed(app) {
             if !err { conn.close() }
             return
         }
@@ -356,7 +377,7 @@ fn accept(app: int, server: tcp.Server) {
             time.sleep(20)
             continue
         }
-        be serve(app, conn)
+        be serve(app, conn, apps[app].timeout, apps[app].maxBody, answersOf(app))
     }
 }
 
@@ -371,7 +392,8 @@ export struct Server {
         route.method = String(method)
         route.parts = partsOf(path)
         route.call = call
-        apps[self.id].routes.push(route)
+        apps[self.id].site.routes.push(route)
+        apps[self.id].answers = nil
     }
     get(path: str, call: fn(&Request): (Response, error)) { self.on("GET", path, call) }
     post(path: str, call: fn(&Request): (Response, error)) { self.on("POST", path, call) }
@@ -380,7 +402,10 @@ export struct Server {
     delete(path: str, call: fn(&Request): (Response, error)) { self.on("DELETE", path, call) }
 
     // Called before every route, in order: with `nil, nil` the request goes on, and an answer or an error ends it.
-    use(call: fn(&Request): (Response?, error)) { apps[self.id].filters.push(call) }
+    use(call: fn(&Request): (Response?, error)) {
+        apps[self.id].site.filters.push(call)
+        apps[self.id].answers = nil
+    }
 
     // Of the body of a request, in bytes: 10 MB if nothing is said.
     setMaxBody(bytes: int) { apps[self.id].maxBody = bytes }
@@ -393,7 +418,7 @@ export struct Server {
         if apps[self.id].listener != 0 { return nil, error("the server is already listening") }
         const server = tcp.server(address)?
         apps[self.id].listener = server.id
-        apps[self.id].closed = false
+        unsafe { be_http_close(self.id, 0) }
         be accept(self.id, server)
         return nil, nil
     }
@@ -402,11 +427,11 @@ export struct Server {
     // No more connections, and waits for the answers that are being made, up to 10 s.
     close() {
         if apps[self.id].listener == 0 { return }
-        apps[self.id].closed = true
+        unsafe { be_http_close(self.id, 1) }
         listener(self.id).close()
         apps[self.id].listener = 0
         for i in 0..1000 {
-            if apps[self.id].busy == 0 { return }
+            if busy(self.id, 0) == 0 { return }
             time.sleep(10)
         }
     }
@@ -427,7 +452,7 @@ fn serverOf(id: int): Server {
 
 export fn server(): Server {
     apps.push(new App())
-    return serverOf(apps.len() - 1)
+    unsafe { return serverOf(be_http_server()) }
 }
 
 // ---- client ----

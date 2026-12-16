@@ -5,7 +5,8 @@
 //! The crate is used twice: linked into the compiler, for `be jit`, and as a static library that the
 //! compiler carries for each target (`scripts/std.sh`), which `be build` links into the programs.
 //!
-//! A program runs on one thread, so the state of the runtime and of the modules has no locks.
+//! Each core has its own state (`runtime::task`); only channels and what starts tasks have locks. The
+//! modules that keep the sockets, files and processes of the program run on the first core.
 // the only callers are the compiler and the modules, which know the rules of each function
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
