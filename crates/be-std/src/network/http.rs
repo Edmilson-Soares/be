@@ -6,6 +6,7 @@ use std::sync::RwLock;
 use super::net;
 use crate::buffer::Buffer;
 use crate::per_thread;
+use crate::runtime::bytes::{new as new_bytes, view};
 use crate::runtime::text::{bytes, Str};
 use crate::base::time;
 use std::time::{Duration, Instant};
@@ -24,9 +25,18 @@ per_thread! { static STATUS: i64 = 0; }
 per_thread! { static PERSISTENT: bool = false; }
 per_thread! { static OUT: Vec<u8> = Vec::new(); }
 
+/// Its item, after the three parts of the first line.
+const BODY: usize = 3;
+
 #[no_mangle]
 pub unsafe extern "C" fn be_http_item(i: i64) -> Str {
     ITEMS.get()[i as usize].pointer()
+}
+/// The body of what was read, if a text cannot have it: a zero would end it. Otherwise no bytes.
+#[no_mangle]
+pub unsafe extern "C" fn be_http_body() -> i64 {
+    let body = &ITEMS.get()[BODY].0;
+    new_bytes(if body.contains(&0) { body } else { &[] })
 }
 #[no_mangle]
 pub unsafe extern "C" fn be_http_item_count() -> i64 {
@@ -354,9 +364,6 @@ fn read_message(s: &mut impl Source, kind: Kind, most: usize) -> Done<Option<Mes
     }
     m.body = read_body(s, length, most)?;
     m.persistent = persistent;
-    if m.body.contains(&0) {
-        return fail(415, "the body is not text: it has a zero byte");
-    }
     Ok(Some(m))
 }
 
@@ -491,13 +498,13 @@ pub unsafe extern "C" fn be_http_header(name: Str, value: Str) -> i64 {
 }
 
 /// `what`: 0 neither the length nor the body, 1 only the length, 2 both. `close`: 1, it is the last message;
-/// 2, it is not, for HTTP/1.0, which has to be told.
+/// 2, it is not, for HTTP/1.0, which has to be told. The body is `data`, or the text if it has nothing.
 #[no_mangle]
-pub unsafe extern "C" fn be_http_send(id: i64, body: Str, what: i64, close: i64) -> i64 {
+pub unsafe extern "C" fn be_http_send(id: i64, body: Str, data: i64, what: i64, close: i64) -> i64 {
     // before anything that gives the turn to another task, which would start its own here
     let mut out = std::mem::take(OUT.get());
     net::count_operation();
-    let body = bytes(body);
+    let body = if view(data).is_empty() { bytes(body) } else { view(data) };
     if what > 0 {
         out.extend_from_slice(format!("content-length: {}\r\n", body.len()).as_bytes());
     }
@@ -874,7 +881,6 @@ mod tests {
             ("GET / HTTP/2.0\r\nHost: x\r\n\r\n", 505),
             ("GET / HTTP/1.1\nHost: x\n\n", 400),
             ("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
-            ("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n\0", 415),
         ] {
             assert_eq!(status_of(text), status, "{text:?}");
         }

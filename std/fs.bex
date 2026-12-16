@@ -9,9 +9,11 @@ extern fn be_io_size(): int
 extern fn be_io_modified(): int
 extern fn be_io_read(path: str): int
 extern fn be_io_split_lines()
-extern fn be_io_write(path: str, text: str, append: int): int
+extern fn be_io_read_bytes(path: str): int
+extern fn be_io_data(): usize
+extern fn be_io_write(path: str, data: usize, append: int): int
 extern fn be_io_fsync(path: str): int
-extern fn be_io_write_atomic(path: str, text: str): int
+extern fn be_io_write_atomic(path: str, data: usize): int
 extern fn be_io_list(path: str): int
 extern fn be_io_mkdir(path: str): int
 extern fn be_io_remove(path: str): int
@@ -53,14 +55,28 @@ export fn readLines(path: str): (list<String>, error) {
     return items(), nil
 }
 
+// Any file, such as an image.
+export fn readBytes(path: str): (bytes, error) {
+    unsafe {
+        check(be_io_read_bytes(path))?
+        return be_own(be_io_data()), nil
+    }
+}
+
 // Creates the file or replaces what it has.
 export fn writeText(path: str, text: str) {
-    unsafe { check(be_io_write(path, text, 0))? }
+    writeBytes(path, text)?
     return nil, nil
 }
 
-export fn append(path: str, text: str) {
-    unsafe { check(be_io_write(path, text, 1))? }
+// `data` is bytes, text or a list of int, also in the functions that follow.
+export fn writeBytes(path: str, data: &bytes) {
+    unsafe { check(be_io_write(path, be_handle(data), 0))? }
+    return nil, nil
+}
+
+export fn append(path: str, data: &bytes) {
+    unsafe { check(be_io_write(path, be_handle(data), 1))? }
     return nil, nil
 }
 
@@ -77,8 +93,8 @@ export fn sync(path: str) {
 }
 
 // Like writeText, but the file has the old text or the new one, never a part, even if the power goes.
-export fn writeAtomic(path: str, text: str) {
-    unsafe { check(be_io_write_atomic(path, text))? }
+export fn writeAtomic(path: str, data: &bytes) {
+    unsafe { check(be_io_write_atomic(path, be_handle(data)))? }
     return nil, nil
 }
 

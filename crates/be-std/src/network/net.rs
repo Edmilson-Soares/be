@@ -4,6 +4,7 @@
 use crate::buffer::Buffer;
 use crate::per_thread;
 use crate::runtime::task::{self, Poll};
+use crate::runtime::bytes::{self as data, view};
 use crate::runtime::text::{bytes, Str};
 use crate::system::reason;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -416,9 +417,9 @@ pub(super) fn write(id: i64, mut data: &[u8]) -> Done<i64> {
     open(id).map(|_| 1)
 }
 #[no_mangle]
-pub unsafe extern "C" fn be_net_write(id: i64, data: Str) -> i64 {
+pub unsafe extern "C" fn be_net_write(id: i64, data: i64) -> i64 {
     count_operation();
-    tell(write(id, bytes(data)))
+    tell(write(id, view(data)))
 }
 
 /// Nothing more will be written: the other side sees the end.
@@ -478,8 +479,13 @@ pub(super) fn receive_within(id: i64, limit: Option<Duration>) -> Done<bool> {
 /// The first `n` bytes of the buffer are the text, and `skip` more are left out.
 fn take(o: &mut State, n: usize, skip: usize) -> Done<i64> {
     if o.buffer[..n].contains(&0) {
-        return Err("read: it is not text: it has a zero byte".into());
+        return Err("read: it is not text: it has a zero byte (readBytes and receive take any bytes)".into());
     }
+    take_bytes(o, n, skip)
+}
+
+/// What `be_net_data` gives.
+fn take_bytes(o: &mut State, n: usize, skip: usize) -> Done<i64> {
     set_text(&o.buffer[..n]);
     o.buffer.drain(..n + skip);
     Ok(1)
@@ -556,7 +562,7 @@ fn read_bytes(id: i64, n: i64) -> Done<i64> {
         let open = open(id)?;
         let mut o = open.state();
         if o.buffer.len() >= n {
-            return take(&mut o, n, 0);
+            return take_bytes(&mut o, n, 0);
         }
         if o.ended {
             return Err("read: the connection ended before".into());
@@ -571,21 +577,48 @@ pub extern "C" fn be_net_read_bytes(id: i64, n: i64) -> i64 {
     tell(read_bytes(id, n))
 }
 
-fn read_all(id: i64) -> Done<i64> {
+/// What arrived, which may be any bytes: 1, or 2 at the end
+fn read_some(id: i64) -> Done<i64> {
     loop {
         let open = open(id)?;
         let mut o = open.state();
+        let n = o.buffer.len();
+        if n > 0 {
+            return take_bytes(&mut o, n, 0);
+        }
         if o.ended {
-            let n = o.buffer.len();
-            return take(&mut o, n, 0);
+            return Ok(2);
         }
         drop(o);
         receive_more(id)?;
     }
 }
 #[no_mangle]
-pub extern "C" fn be_net_read_all(id: i64) -> i64 {
-    tell(read_all(id))
+pub extern "C" fn be_net_read_some(id: i64) -> i64 {
+    count_operation();
+    tell(read_some(id))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn be_net_data() -> i64 {
+    data::new(&TEXT.get().0)
+}
+
+fn read_all(id: i64, binary: bool) -> Done<i64> {
+    loop {
+        let open = open(id)?;
+        let mut o = open.state();
+        if o.ended {
+            let n = o.buffer.len();
+            return if binary { take_bytes(&mut o, n, 0) } else { take(&mut o, n, 0) };
+        }
+        drop(o);
+        receive_more(id)?;
+    }
+}
+#[no_mangle]
+pub extern "C" fn be_net_read_all(id: i64, binary: i64) -> i64 {
+    tell(read_all(id, binary != 0))
 }
 
 // ---- UDP ----
@@ -595,9 +628,9 @@ fn send(id: i64, address: &str, data: &[u8]) -> Done<i64> {
     until_done(id, true, address, |o| o.socket.send_to_with_flags(data, &to.into(), NO_SIGNAL)).map(|_| 1)
 }
 #[no_mangle]
-pub unsafe extern "C" fn be_net_send(id: i64, address: Str, data: Str) -> i64 {
+pub unsafe extern "C" fn be_net_send(id: i64, address: Str, data: i64) -> i64 {
     count_operation();
-    tell(send(id, &text(address), bytes(data)))
+    tell(send(id, &text(address), view(data)))
 }
 
 /// A socket that only talks with one address.
@@ -616,11 +649,8 @@ pub unsafe extern "C" fn be_net_udp_connect(address: Str) -> i64 {
 #[no_mangle]
 pub extern "C" fn be_net_receive(id: i64) -> i64 {
     count_operation();
-    tell(until_done(id, false, "receive", receive_from).and_then(|(text, from)| {
-        if text.contains(&0) {
-            return Err("receive: it is not text: it has a zero byte".into());
-        }
-        set_text(text);
+    tell(until_done(id, false, "receive", receive_from).and_then(|(packet, from)| {
+        set_text(packet);
         unsafe { SENDER.get() }.set(from);
         Ok(1)
     }))

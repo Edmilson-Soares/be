@@ -63,6 +63,38 @@ print(adults.map((p) => p.name).join(", "))
 
 A method, a field or an index can be taken from a value that has no variable: `f()?.name.trim()`, `"a,b".split(",")[1]`. What is inside such a value (a list, a struct) needs a variable for the whole.
 
+## Bytes
+
+`bytes` is for what is not text: images, compressed files, protocols. It takes one byte of memory for each one, has one owner, like a list, and is lent with `&bytes`. `buffer`, its name in Fogu, is the same type.
+
+```
+const b = bytes("héllo")                    // from text, a list of int, other bytes, or a number of zeros
+print(b, b[0], b.hex())                     // <6 bytes: 68 c3 a9 6c 6c 6f> 104 68c3a96c6c6f
+
+let m = bytes(0)
+m.push(1)
+m.append("ok")
+m.append([0, 255])
+for x in m { print(x) }                     // each one is an int, 0 to 255
+
+const key, err = bytes("68656c6c6f", "hex") // what comes from outside may be wrong
+```
+
+| | |
+|---|---|
+| `bytes(text, encoding)` | `(bytes, error)`; `utf8`, `hex`, `base64`, `base64url` or `latin1` |
+| `b[i]` `b[i] = n` `b.len()` `len(b)` `for x in b` `for i, x in b` | a negative position counts from the end; a value outside 0 to 255 stops the program |
+| `b.text()` `b.text(encoding)` `b.hex()` `b.base64()` `b.to_list()` | in a text, what is not UTF-8 becomes U+FFFD, and so does a zero |
+| `b.push(n)` `b.append(x)` `b.fill(n)` `b.clear()` | they change `b` |
+| `b.slice(from)` `b.slice(from, to)` `b.concat(x)` `b.reverse()` `b.clone()` `b.split(by)` | new bytes |
+| `b.index_of(x)` `b.index_of(x, from)` `b.contains(x)` `b.starts_with(x)` `b.ends_with(x)` | -1 if it is not there |
+| `b.read_u16(at)` `b.write_u16(at, n)` | also `u8 i8 i16 u32 i32 i64 f32 f64`; with one more argument, `true`, the biggest byte comes first |
+| `a == b` `a != b` | by what they have |
+
+Where `x` is, and in every function of `std` that takes bytes, text, a list of int or one byte also serve.
+
+Differences from Fogu: the names are like the others here (`to_list`), `push` and `append` do not return the bytes, `reverse` gives new ones, and decoding gives an error that has to be checked.
+
 ## `be:math`
 
 | | |
@@ -106,6 +138,7 @@ Names are UTF-8 and paths are written with `/`, also on Windows, where `\` is ac
 | `writeAtomic(path, text)` | the same as `writeText`, but the file has the old text or the new one, never a part, even if the power goes. For what a program cannot lose |
 | `fsync(path)` `sync(path)` | when it returns, what was written to the file is on the disk. Of a folder, its names: after a new file or a `move` |
 | `exists` `isFile` `isDir` | `bool`; links are followed |
+| `readBytes(path)` `writeBytes(path, data)` | any file, such as an image. `data`, also in `append` and `writeAtomic`, can be `bytes` or text |
 | `stat(path)` | `(Stat, error)`: `size`, `isFile`, `isDir`, `modified` (ms since 1970) |
 | `list(path)` `glob(pattern)` | the names inside a folder, or the paths like `src/*.bex`, sorted |
 | `mkdir(path)` | and those above it; an existing folder is not an error |
@@ -113,7 +146,7 @@ Names are UTF-8 and paths are written with `/`, also on Windows, where `\` is ac
 | `copy(from, to)` `move(from, to)` | `copy` is for files; what `to` had is replaced |
 | `realpath(path)` `cwd()` `tempDir()` | |
 
-A file with a zero byte is not text, and reading it is an error. There are no binary files yet. Reading a file stops all the tasks until it finishes.
+A file with a zero byte is not text, and `readText` refuses it: `readBytes` takes any file. Reading a file stops all the tasks until it finishes.
 
 ### `io.path`
 
@@ -221,10 +254,10 @@ In a path, `:id` is one part and `*`, at the end, is the rest: `req.params["id"]
 |---|---|
 | `http.get(url)` `head` `delete` | `(http.Response, error)` |
 | `http.post(url, &value)` `put` `patch` | with a JSON body |
-| `http.request(method, url)` and `http.send(call)` | with `call.headers` and `call.body`, for the others |
+| `http.request(method, url)` and `http.send(call)` | with `call.headers` and `call.body`, or `call.data` with bytes, for the others |
 | `http.client(base)` | the same functions as methods, for paths of `base`. It keeps its connections for the next requests |
 | `c.headers` `c.timeout` `c.maxBody` `c.redirects` `c.close()` | the headers go in every request; 30 s, 10 MB and 10 redirects |
-| `r.ok()` `r.status` `r.body` `r.json()` `r.header(name)` `r.cookies` | |
+| `r.ok()` `r.status` `r.body` `r.bytes()` `r.json()` `r.header(name)` `r.cookies` | |
 | `http.encode(text)` | for one part of a path or of a query |
 
 An answer with 4xx or 5xx is not an error; not having an answer is. A redirect to another host does not take `Authorization` or `Cookie` with it.
@@ -232,7 +265,7 @@ An answer with 4xx or 5xx is not an error; not having an answer is. A redirect t
 ### Limits
 
 - There is no HTTPS, HTTP/2 or WebSocket. For HTTPS, put the server behind a proxy.
-- Bodies are text: one with a zero byte, as an image, is refused with 415.
+- A body with a zero byte, as an image, is not text: `body` is empty, `json()` is an error 415, and `bytes()` gives it.
 - The headers of a message have up to 64 KB and 100 names.
 - What two servers could read in two ways (a repeated `Content-Length`, or one next to `Transfer-Encoding`) is refused.
 
@@ -315,23 +348,24 @@ Addresses are `"host:port"`, with brackets for IPv6 (`"[::1]:8080"`). To listen,
 | `tcp.connect(address)` `tcp.connectWithin(address, ms)` | `(Stream, error)`; the limit is for each address of the host |
 | `s.read()` | `(String?, error)`: what arrived, as soon as there is some; `nil` at the end |
 | `s.readLine()` | `(String?, error)`, without `\n` or `\r\n`; at most 16 MB |
-| `s.readBytes(n)` `s.readAll()` | `(String, error)`: exactly `n` bytes, or until the end |
-| `s.write(text)` | returns when the system has accepted all of it |
+| `s.readAll()` | `(String, error)`, until the end |
+| `s.receive()` `s.readBytes(n)` `s.receiveAll()` | the same for any bytes: `(bytes?, error)`, what arrived; `(bytes, error)`, exactly `n`, or until the end |
+| `s.write(data)` | text or bytes; returns when the system has accepted all of it |
 | `s.finish()` | nothing more will be written; reading goes on |
 | `s.addr()` `s.peer()` `s.isOpen()` | the own address and the one of the other side |
 | `udp.server(address)` `udp.connect(address)` | `(Socket, error)`; a connected one only talks to that address |
-| `u.send(text)` `u.sendTo(address, text)` `u.receive()` | `send` is for a connected one; `receive` gives a `Packet` with `text` and `sender` |
+| `u.send(data)` `u.sendTo(address, data)` `u.receive()` | `send` is for a connected one; `receive` gives a `Packet` with `data` (bytes), `text` and `sender` |
 | `resolve(host)` | `(list<String>, error)`: the IP addresses |
 | `x.setTimeout(ms)` | for each wait of the next operations, which then fail with `timed out`; 0 is no limit |
 | `x.close()` | a task that waits on it receives an error |
 | `x.share()` | the same connection or server, for another task: one reads and the other writes |
 
 - Nothing closes by itself: a connection stays open until `close()`, or until the program ends. To use it after that is an error, and never reaches another connection.
-- The data is text: a zero byte is an error. `read` never divides a UTF-8 character.
+- `read`, `readLine` and `readAll` give text: a zero byte is an error. `read` never divides a UTF-8 character.
 
 ### Differences from Fogu
 
-There are no bytes and no TLS yet, so binary protocols cannot be read. The shared handle is explicit (`share()`).
+There is no TLS yet. The shared handle is explicit (`share()`).
 
 ## `be:signal`
 

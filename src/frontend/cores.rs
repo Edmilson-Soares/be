@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 /// The native functions whose state belongs to each core, or has locks. The modules with files, processes
 /// and signals are not here, nor is what the program declares in C.
-const FREE: &[&str] = &["be_text_", "be_json_", "be_math_", "be_time_", "be_net_", "be_http_", "be_io_print"];
+const FREE: &[&str] = &["be_bytes_", "be_text_", "be_json_", "be_math_", "be_time_", "be_net_", "be_http_", "be_io_print"];
 
 #[derive(Default)]
 struct Reach {

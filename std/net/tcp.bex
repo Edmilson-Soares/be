@@ -10,11 +10,13 @@ extern fn be_net_is_open(id: int): int
 extern fn be_net_set_timeout(id: int, ms: int)
 extern fn be_net_close(id: int)
 extern fn be_net_finish(id: int)
-extern fn be_net_write(id: int, text: str): int
+extern fn be_net_data(): usize
+extern fn be_net_write(id: int, data: usize): int
 extern fn be_net_read(id: int): int
 extern fn be_net_read_line(id: int): int
 extern fn be_net_read_bytes(id: int, n: int): int
-extern fn be_net_read_all(id: int): int
+extern fn be_net_read_some(id: int): int
+extern fn be_net_read_all(id: int, binary: int): int
 
 fn text(): String { unsafe { return String(be_net_text()) } }
 fn problem(): error { unsafe { return error(String(be_net_problem())) } }
@@ -54,18 +56,36 @@ export struct Stream {
         unsafe { return result(be_net_read_line(self.id))?, nil }
     }
     // Exactly `n` bytes.
-    readBytes(n: int): (String, error) {
-        unsafe { check(be_net_read_bytes(self.id, n))? }
-        return text(), nil
+    readBytes(n: int): (bytes, error) {
+        unsafe {
+            check(be_net_read_bytes(self.id, n))?
+            return be_own(be_net_data()), nil
+        }
+    }
+    // The bytes that arrived, as soon as there are some; nil at the end.
+    receive(): (bytes?, error) {
+        unsafe {
+            const status = be_net_read_some(self.id)
+            check(status)?
+            if status == 2 { return nil, nil }
+            return be_own(be_net_data()), nil
+        }
     }
     // Until the end.
     readAll(): (String, error) {
-        unsafe { check(be_net_read_all(self.id))? }
+        unsafe { check(be_net_read_all(self.id, 0))? }
         return text(), nil
     }
+    receiveAll(): (bytes, error) {
+        unsafe {
+            check(be_net_read_all(self.id, 1))?
+            return be_own(be_net_data()), nil
+        }
+    }
 
-    write(text: str) {
-        unsafe { check(be_net_write(self.id, text))? }
+    // Text, bytes or a list of int.
+    write(data: &bytes) {
+        unsafe { check(be_net_write(self.id, be_handle(data)))? }
         return nil, nil
     }
     // Nothing more will be written: the other side reads the end.

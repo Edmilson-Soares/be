@@ -8,8 +8,9 @@ extern fn be_net_address(id: int, peer: int)
 extern fn be_net_is_open(id: int): int
 extern fn be_net_set_timeout(id: int, ms: int)
 extern fn be_net_close(id: int)
-extern fn be_net_write(id: int, text: str): int
-extern fn be_net_send(id: int, address: str, text: str): int
+extern fn be_net_data(): usize
+extern fn be_net_write(id: int, data: usize): int
+extern fn be_net_send(id: int, address: str, data: usize): int
 extern fn be_net_receive(id: int): int
 extern fn be_net_udp_connect(address: str): int
 
@@ -27,7 +28,8 @@ fn address(id: int, peer: int): String {
 }
 
 export struct Packet {
-    text: String = ""
+    text: String = ""           // what is not UTF-8, or is a zero, is U+FFFD here
+    data: bytes                 // exactly what arrived
     sender: String = ""         // its address
 }
 
@@ -39,14 +41,14 @@ export struct Socket {
     peer(): String { return address(self.id, 1) }
     isOpen(): bool { unsafe { return be_net_is_open(self.id) != 0 } }
 
-    // To the address of `connect`.
-    send(text: str) {
-        unsafe { check(be_net_write(self.id, text))? }
+    // To the address of `connect`: text, bytes or a list of int.
+    send(data: &bytes) {
+        unsafe { check(be_net_write(self.id, be_handle(data)))? }
         return nil, nil
     }
     // From a `server`, to any address, such as the `sender` of a packet.
-    sendTo(address: str, text: str) {
-        unsafe { check(be_net_send(self.id, address, text))? }
+    sendTo(address: str, data: &bytes) {
+        unsafe { check(be_net_send(self.id, address, be_handle(data)))? }
         return nil, nil
     }
     // Waits for the next one.
@@ -55,8 +57,9 @@ export struct Socket {
         unsafe {
             check(be_net_receive(self.id))?
             p.sender = String(be_net_sender())
+            p.data = be_own(be_net_data())
         }
-        p.text = text()
+        p.text = p.data.text()
         return p, nil
     }
 
