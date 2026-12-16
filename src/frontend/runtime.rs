@@ -56,6 +56,8 @@ symbols!(
     be_net_listen, be_net_next_line, be_net_problem, be_net_read, be_net_read_all, be_net_read_bytes,
     be_net_read_line, be_net_receive, be_net_resolve, be_net_send, be_net_sender, be_net_set_timeout,
     be_net_text, be_net_udp_connect, be_net_write,
+    // be:signal
+    be_signal_name, be_signal_next, be_signal_watch,
     // the methods of text
     be_text_out, be_text_item, be_text_case, be_text_trim, be_text_split, be_text_lines,
     be_text_chars, be_text_find, be_text_find_last, be_text_starts, be_text_ends, be_text_replace,

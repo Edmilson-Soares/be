@@ -15,7 +15,7 @@ fn main() {
 
 | | |
 |---|---|
-| `be:std` | `io` `json` `math` `net` `time` |
+| `be:std` | `io` `json` `math` `net` `signal` `time` |
 | `be:io` | `fs` `path` `process` `system`, also `be:fs`, `be:path`, `be:process` and `be:system` |
 | `be:net` | `tcp` `udp`, also `be:net/tcp` and `be:net/udp` |
 | `be:process` | `stdin` `stdout` `stderr` (and `io`, with the three) |
@@ -121,6 +121,7 @@ A file with a zero byte is not text, and reading it is an error. There are no bi
 | `cwd()` `chdir(path)` `execPath()` `exit(code)` | |
 | `stdin.readLine()` `stdin.read()` `stdin.readAll()` | a line, or what arrived; `nil` at the end |
 | `stdout.write(text)` `stdout.writeLine(text)` | and the same in `stderr` |
+| `on(name, f)` `off(name)` `emit(name, data)` | signals and events: those of `be:signal` |
 | `stdin.isTerminal()` | and in `stdout` and `stderr`: to know if there is someone to ask, or if colours make sense |
 
 ```
@@ -140,7 +141,7 @@ While a program runs, or the input has nothing, the other tasks go on (on Window
 
 ### Differences from Fogu
 
-`join` has two arguments, and `basename("..")` is `..` instead of nothing. The options of `run` and `spawn` are fields of `Command`, because there are no optional arguments. There are no streams of files yet. `process.on` and `process.emit` do not exist yet.
+`join` has two arguments, and `basename("..")` is `..` instead of nothing. The options of `run` and `spawn` are fields of `Command`, because there are no optional arguments. There are no streams of files yet.
 
 ## `be:json`
 
@@ -234,6 +235,47 @@ Addresses are `"host:port"`, with brackets for IPv6 (`"[::1]:8080"`). To listen,
 ### Differences from Fogu
 
 There are no bytes and no TLS yet, so binary protocols cannot be read. The shared handle is explicit (`share()`).
+
+## `be:signal`
+
+Holds the program until it has to end, and gives the signals of the system.
+
+```
+import * as signal from "be:signal"
+
+fn main() {
+    be serve()
+    print("stopping:", signal.wait())       // Ctrl+C, or the end of the service
+}
+```
+
+As in Go, the signals can arrive in a channel, next to other things:
+
+```
+const stop = signal.notify([signal.INTERRUPT, signal.TERMINATE])
+select {
+    case name = <-stop: print(name ?? "")
+    case <-timeout(10s): print("nobody stopped it")
+}
+```
+
+| | |
+|---|---|
+| `wait()` | until Ctrl+C (`SIGINT`) or the request to end (`SIGTERM`); which one. The other tasks go on |
+| `notify(names)` | a `chan<String>` with the names that arrive. It holds 8 that nobody has read; the next ones are lost |
+| `on(name, f)` | calls `f(data)` in a task of its own each time; for a signal, `data` is its name |
+| `off(name)` | ends all the `on` and `notify` of that name |
+| `emit(name, data)` | an event of the program, or a signal as if it had come from the system |
+| `INTERRUPT` `TERMINATE` `HANGUP` `QUIT` `USER1` `USER2` `BREAK` | the names: `"SIGINT"`, `"SIGTERM"`, `"SIGHUP"`, `"SIGQUIT"`, `"SIGUSR1"`, `"SIGUSR2"`, `"SIGBREAK"` |
+
+- A signal that the program listens to does not end it any more, also after `off`. If it is computing and does not see the first Ctrl+C, the second one ends it.
+- A signal that comes before the program listens has its normal effect.
+- When `main` ends the program ends, also with functions in `on`: `wait()` is what holds it.
+- Windows has Ctrl+C, Ctrl+Break (`BREAK`) and the end of the session or of the window (`TERMINATE`), for which it gives some seconds. The others never arrive there.
+
+### Differences from Fogu
+
+It is a module, not `Fogu.signal`. The data of an event is text, and `wait` has no names or limit of time: that is `notify` with `select`.
 
 ## `be:time`
 

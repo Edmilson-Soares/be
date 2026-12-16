@@ -110,6 +110,11 @@ fn poll(items: &mut [Poll], time: Option<Duration>) {
     }
 }
 
+/// Tasks can wait for the handles of the system.
+pub fn use_poller() {
+    task::set_poller(poll);
+}
+
 // ---- the sockets of the program: an id never means another socket, even after it is closed ----
 
 struct Open {
@@ -249,7 +254,7 @@ fn parse(address: &str, passive: bool) -> Done<Vec<SocketAddr>> {
 
 /// Does `f` with each address until one is good.
 fn first_good(address: &str, all: &[SocketAddr], f: impl Fn(&SocketAddr) -> Result<Socket, String>) -> Done<i64> {
-    task::set_poller(poll);
+    use_poller();
     let mut last = format!("{address}: it has no addresses");
     for a in all {
         match f(a) {

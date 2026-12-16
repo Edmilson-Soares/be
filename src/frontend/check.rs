@@ -480,6 +480,8 @@ pub struct TProgram {
     pub functions: Vec<TFunction>,
     pub main: TFunction,
     pub globals: Vec<Type>,
+    /// Those of `Program::constants` with text.
+    pub constants: HashSet<usize>,
     pub externs: Vec<TExtern>,
     /// Types of the fields of each struct.
     pub structs: Vec<Vec<Type>>,
@@ -552,6 +554,8 @@ struct Checker<'a> {
     lambdas: HashMap<usize, Lambda>,
     closures: std::collections::BTreeMap<usize, Closure>,
     globals: Vec<Type>,
+    /// For `TProgram::constants`.
+    constants: HashSet<usize>,
     global_names: HashMap<String, Var>,
     /// Names used inside functions: the top-level variables with these names are globals.
     shared: HashSet<String>,
@@ -647,6 +651,7 @@ pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
             lambdas: HashMap::new(),
             closures: Default::default(),
             globals: Vec::new(),
+            constants: HashSet::new(),
             global_names: HashMap::new(),
             shared: shared.clone(),
             depth: 0,
@@ -671,7 +676,7 @@ pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
                 return fail(format!("cannot infer the return type of '{}': annotate it", f.name), f.span);
             }
             let structs = c.structs.iter().map(|s| s.fields.iter().map(|f| f.1).collect()).collect();
-            return Ok(TProgram { closures: c.closures.into_values().collect(), functions: c.functions, main, globals: c.globals, externs: c.externs, structs });
+            return Ok(TProgram { closures: c.closures.into_values().collect(), functions: c.functions, main, globals: c.globals, constants: c.constants, externs: c.externs, structs });
         }
         hints = next;
         promoted = c.promoted;
@@ -1393,9 +1398,13 @@ impl<'a> Checker<'a> {
         {
             return fail(format!("'{name}' is already declared in this scope"), span);
         }
-        let place = if top && self.shared.contains(name) {
+        let constant = ty == Type::String && !mutable && self.prog.constants.contains(name);
+        let place = if top && (constant || self.shared.contains(name)) {
             self.globals.push(ty);
             let place = Place::Global(self.globals.len() - 1);
+            if constant {
+                self.constants.insert(self.globals.len() - 1);
+            }
             self.global_names.insert(name.to_string(), Var { place, ty, mutable, decl: None });
             place
         } else {

@@ -5,7 +5,9 @@ import * as stdin from "be:process/stdin"
 import * as stdout from "be:process/stdout"
 import * as stderr from "be:process/stderr"
 
-export { io, stdin, stdout, stderr }
+import { on, off, emit } from "be:signal"
+
+export { io, stdin, stdout, stderr, on, off, emit }
 
 extern fn be_io_text(): *u8
 extern fn be_io_problem(): *u8

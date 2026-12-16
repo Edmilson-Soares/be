@@ -5,6 +5,7 @@ import * as io from "be:io"
 import * as json from "be:json"
 import * as math from "be:math"
 import * as net from "be:net"
+import * as signal from "be:signal"
 import * as time from "be:time"
 
-export { io, json, math, net, time }
+export { io, json, math, net, signal, time }

@@ -4,7 +4,7 @@
 #   scripts/cross.sh run <folder>                on the other system: runs them and compares
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-names="math io json net time"
+names="math io json net signal time"
 case "${1:-}" in
   build)
     mkdir -p "$3"
