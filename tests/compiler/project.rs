@@ -126,7 +126,9 @@ fn check_as_json() {
 fn targets() {
     let dir = Scratch::new("targets");
     std::fs::write(dir.path("a.bex"), "fn main() { print(\"hi\") }\n").unwrap();
-    let cases: [(&str, &[u8]); 5] = [
+    let cases: [(&str, &[u8]); 7] = [
+        ("x86_64-unknown-linux-musl", b"\x7fELF"),
+        ("aarch64-unknown-linux-musl", b"\x7fELF"),
         ("x86_64-unknown-linux-gnu", b"\x7fELF"),
         ("aarch64-unknown-linux-gnu", b"\x7fELF"),
         ("x86_64-apple-darwin", b"\xcf\xfa\xed\xfe\x07"),

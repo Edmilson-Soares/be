@@ -9,6 +9,7 @@ pub struct Toolchain {
     /// What comes before the other arguments, such as `cc -target x86_64-linux-gnu`.
     arguments: Vec<String>,
     system: System,
+    is_static: bool,
     /// What to compile for, when the C compiler decides it: on Windows there are two C libraries.
     pub triple: Option<&'static str>,
 }
@@ -24,6 +25,7 @@ pub(super) fn find_for(target: Option<&'static Target>) -> Result<Toolchain, Str
         command: command.to_string(),
         arguments: arguments.iter().map(|a| a.to_string()).collect(),
         system: target.system,
+        is_static: target.is_static,
         triple: Some(target.triple),
     };
     if target.system == System::MacOs && target::host() == System::MacOs {
@@ -53,7 +55,7 @@ pub(super) fn find_for(target: Option<&'static Target>) -> Result<Toolchain, Str
 /// For this machine: `BE_CC`, or the first one that exists.
 pub fn find() -> Result<Toolchain, String> {
     let chosen = chosen();
-    let toolchain = |command: &str, triple| Toolchain { command: command.to_string(), arguments: Vec::new(), system: target::host(), triple };
+    let toolchain = |command: &str, triple| Toolchain { command: command.to_string(), arguments: Vec::new(), system: target::host(), is_static: false, triple };
     let names = match &chosen {
         Some(c) => vec![c.as_str()],
         None if cfg!(windows) => vec!["gcc", "clang", "cc"],
@@ -115,6 +117,9 @@ impl Toolchain {
         }
         if !msvc && !(sources.is_empty() && native.is_empty()) {
             command.arg("-lm");
+        }
+        if self.is_static {
+            command.arg("-static");
         }
         // the same main stack as on the other systems
         if self.system == System::Windows {

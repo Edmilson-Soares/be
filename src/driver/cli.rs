@@ -58,8 +58,10 @@ PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg
     -o <path>                  output file (text outputs go to stdout without it)
 
 TARGETS (be build --target):
-    x86_64-unknown-linux-gnu   or linux-x86_64
-    aarch64-unknown-linux-gnu  or linux-arm64
+    x86_64-unknown-linux-musl  or linux-x86_64       static: it runs on any Linux
+    aarch64-unknown-linux-musl or linux-arm64
+    x86_64-unknown-linux-gnu   or linux-x86_64-gnu   with the C library of the system
+    aarch64-unknown-linux-gnu  or linux-arm64-gnu
     x86_64-apple-darwin        or macos-x86_64
     aarch64-apple-darwin       or macos-arm64
     x86_64-pc-windows-gnu      or windows-x86_64

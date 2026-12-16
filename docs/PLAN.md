@@ -124,6 +124,20 @@ Ownership: a channel **moves** the value; an `emit` **lends it** to the listener
 - **IR:** add `f64`, pointers, indirect calls and checked arithmetic. SSA, GVN, SCCP and the verifiers come to cover them.
 - **Runtime:** library linked into each executable, with a documented internal ABI (in M1 it is C; it moves to Rust in M2): `memory`, `string`, `error`, `task`, `channel`, `sync`, `io`, `net`, `platform/{linux,macos}`.
 
+## Programs and compiler without dependencies
+
+Request: as in Go, the executable of `be` and the programs that it makes need nothing installed.
+
+| | State |
+|---|---|
+| Linux programs | **done** with `--target linux-x86_64` and `linux-arm64`: static, with musl |
+| macOS programs | only `libSystem`, which is part of the system (Go does the same) |
+| Windows programs | only DLLs of the system |
+| `be build` without a C compiler | `be` brings the runtime and the modules already compiled for each target, the C library (musl, MinGW-w64) and a linker (`lld`, part of LLVM). Any system then builds for all |
+| `be` on Linux | today it needs glibc 2.35; static, as its programs. `be jit` with `[link]` loads a library, which a static program cannot do: there it builds and runs an executable |
+
+A C compiler will only be needed for the C files of `[link]`.
+
 ## Platforms that Fogu has and BÊ does not
 
 | Platform | What is missing |

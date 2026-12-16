@@ -100,7 +100,7 @@ There is no `extern "rust"` nor `extern "go"`: languages have no fixed way to ca
 - Zig needs `zig`, and Go needs `go`. A program has at most one Go library: each one brings a complete Go runtime, with its threads and garbage collector. On Windows, Go needs MinGW-w64.
 - While one of these functions runs, the other tasks of BÊ wait.
 - A `system` library is searched with `pkg-config`, if it knows the name, and else with `-l<name>`.
-- With `be build --target`, each library must exist for that system: C is compiled for it; Rust needs `rustup target add <target>`; Zig and Go do it by themselves.
+- With `be build --target`, each library must exist for that system: C is compiled for it; Rust needs `rustup target add <target>`; Zig and Go do it by themselves. A Go library does not run in the static programs of Linux (`-musl`): use the `-gnu` target.
 - The native code of a package from git or an archive is not built until the project allows it, because to compile Rust runs programs of its author. A package cannot use files outside it.
 
 ## `be.lock` and the store

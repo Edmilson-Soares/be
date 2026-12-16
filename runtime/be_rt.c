@@ -1,7 +1,7 @@
 /* BÊ runtime. Linked into every executable and into the JIT.
  * All values that cross the boundary are int64, double or pointer.
  * Each `String` has one owner in the program, which frees it with be_str_drop. */
-/* `ucontext` (the tasks) needs these definitions before any header */
+/* what the system headers show: before any of them */
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE 1
 #define _DEFAULT_SOURCE 1
@@ -27,7 +27,6 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <time.h>
-#include <ucontext.h>
 #include <unistd.h>
 #endif
 /* so that valgrind knows there are several stacks; without the header, does nothing */
@@ -596,7 +595,7 @@ typedef struct Task {
 #if defined(_WIN32)
     void *fiber;
 #else
-    ucontext_t context;
+    void *stack_pointer; /* while another task runs; what `be_switch` keeps is there */
     void *stack;
     unsigned valgrind_id;
 #endif
@@ -701,17 +700,59 @@ static void sleep_ns(int64_t ns) {
     Sleep(ms > 1000000000 ? 1000000000 : (DWORD)ms);
 }
 #else
+/* Keeps the registers that a function cannot change in the stack of this task, and takes those of the other.
+ * The C library of static programs (musl) has no `swapcontext`. */
+void be_switch(void **from, void *to);
+#if defined(__APPLE__)
+#define FUNCTION(name) ".globl _" name "\n.p2align 4\n_" name ":\n"
+#else
+#define FUNCTION(name) ".globl " name "\n.hidden " name "\n.type " name ", %function\n.p2align 4\n" name ":\n"
+#endif
+#if defined(__x86_64__)
+__asm__(".text\n" FUNCTION("be_switch")
+        "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\n"
+        "subq $8, %rsp\nstmxcsr (%rsp)\nfnstcw 4(%rsp)\n"
+        "movq %rsp, (%rdi)\nmovq %rsi, %rsp\n"
+        "ldmxcsr (%rsp)\nfldcw 4(%rsp)\naddq $8, %rsp\n"
+        "popq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp\nretq\n");
+/* floating point control, six registers, where to return, and what a call would have left */
+static void *first_stack(char *top) {
+    uint64_t *at = (uint64_t *)top - 9;
+    uint32_t control[2] = {0, 0};
+    __asm__("stmxcsr %0\n\tfnstcw %1" : "=m"(control[0]), "=m"(control[1]));
+    memset(at, 0, 9 * sizeof *at);
+    memcpy(at, control, sizeof control);
+    at[7] = (uint64_t)(uintptr_t)task_body;
+    return at;
+}
+#elif defined(__aarch64__)
+__asm__(".text\n" FUNCTION("be_switch")
+        "sub sp, sp, #160\n"
+        "stp x19, x20, [sp, #0]\nstp x21, x22, [sp, #16]\nstp x23, x24, [sp, #32]\nstp x25, x26, [sp, #48]\n"
+        "stp x27, x28, [sp, #64]\nstp x29, x30, [sp, #80]\n"
+        "stp d8, d9, [sp, #96]\nstp d10, d11, [sp, #112]\nstp d12, d13, [sp, #128]\nstp d14, d15, [sp, #144]\n"
+        "mov x9, sp\nstr x9, [x0]\nmov sp, x1\n"
+        "ldp x19, x20, [sp, #0]\nldp x21, x22, [sp, #16]\nldp x23, x24, [sp, #32]\nldp x25, x26, [sp, #48]\n"
+        "ldp x27, x28, [sp, #64]\nldp x29, x30, [sp, #80]\n"
+        "ldp d8, d9, [sp, #96]\nldp d10, d11, [sp, #112]\nldp d12, d13, [sp, #128]\nldp d14, d15, [sp, #144]\n"
+        "add sp, sp, #160\nret\n");
+static void *first_stack(char *top) {
+    uint64_t *at = (uint64_t *)top - 20;
+    memset(at, 0, 160);
+    at[11] = (uint64_t)(uintptr_t)task_body;
+    return at;
+}
+#else
+#error "the tasks need a be_switch for this processor"
+#endif
+
 static int stack_new(Task *t) {
     t->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (t->stack == MAP_FAILED) return 0;
     /* without the guard an overflow would corrupt memory: refuse to start the task */
     if (mprotect(t->stack, GUARD_BYTES, PROT_NONE) != 0) return 0;
     t->valgrind_id = VALGRIND_STACK_REGISTER((char *)t->stack + GUARD_BYTES, (char *)t->stack + STACK_BYTES);
-    getcontext(&t->context);
-    t->context.uc_stack.ss_sp = (char *)t->stack + GUARD_BYTES;
-    t->context.uc_stack.ss_size = STACK_BYTES - GUARD_BYTES;
-    t->context.uc_link = NULL;
-    makecontext(&t->context, task_body, 0);
+    t->stack_pointer = first_stack((char *)t->stack + STACK_BYTES);
     return 1;
 }
 
@@ -720,7 +761,7 @@ static void stack_free(Task *t) {
     munmap(t->stack, STACK_BYTES);
 }
 
-static void switch_task(Task *from, Task *to) { swapcontext(&from->context, &to->context); }
+static void switch_task(Task *from, Task *to) { be_switch(&from->stack_pointer, to->stack_pointer); }
 
 static void stack_fault(int signal_number, siginfo_t *info, void *context) {
     (void)context;

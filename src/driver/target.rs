@@ -22,26 +22,50 @@ pub struct Target {
     pub system: System,
     /// As in `std::env::consts::ARCH`.
     pub arch: &'static str,
+    /// With its own C library (musl) inside: it runs on any Linux.
+    pub is_static: bool,
 }
 
-pub static TARGETS: [Target; 5] = [
+pub static TARGETS: [Target; 7] = [
+    Target {
+        name: "x86_64-unknown-linux-musl",
+        short: "linux-x86_64",
+        triple: "x86_64-unknown-linux-musl",
+        zig: "x86_64-linux-musl",
+        gcc: Some("x86_64-linux-musl-gcc"),
+        system: System::Linux,
+        arch: "x86_64",
+        is_static: true,
+    },
+    Target {
+        name: "aarch64-unknown-linux-musl",
+        short: "linux-arm64",
+        triple: "aarch64-unknown-linux-musl",
+        zig: "aarch64-linux-musl",
+        gcc: Some("aarch64-linux-musl-gcc"),
+        system: System::Linux,
+        arch: "aarch64",
+        is_static: true,
+    },
     Target {
         name: "x86_64-unknown-linux-gnu",
-        short: "linux-x86_64",
+        short: "linux-x86_64-gnu",
         triple: "x86_64-unknown-linux-gnu",
         zig: "x86_64-linux-gnu.2.28",
         gcc: Some("x86_64-linux-gnu-gcc"),
         system: System::Linux,
         arch: "x86_64",
+        is_static: false,
     },
     Target {
         name: "aarch64-unknown-linux-gnu",
-        short: "linux-arm64",
+        short: "linux-arm64-gnu",
         triple: "aarch64-unknown-linux-gnu",
         zig: "aarch64-linux-gnu.2.28",
         gcc: Some("aarch64-linux-gnu-gcc"),
         system: System::Linux,
         arch: "aarch64",
+        is_static: false,
     },
     Target {
         name: "x86_64-apple-darwin",
@@ -51,6 +75,7 @@ pub static TARGETS: [Target; 5] = [
         gcc: None,
         system: System::MacOs,
         arch: "x86_64",
+        is_static: false,
     },
     Target {
         name: "aarch64-apple-darwin",
@@ -60,6 +85,7 @@ pub static TARGETS: [Target; 5] = [
         gcc: None,
         system: System::MacOs,
         arch: "aarch64",
+        is_static: false,
     },
     Target {
         name: "x86_64-pc-windows-gnu",
@@ -69,6 +95,7 @@ pub static TARGETS: [Target; 5] = [
         gcc: Some("x86_64-w64-mingw32-gcc"),
         system: System::Windows,
         arch: "x86_64",
+        is_static: false,
     },
 ];
 
@@ -82,7 +109,7 @@ pub fn parse(name: &str) -> Result<&'static Target, String> {
 impl Target {
     /// Is it this machine? Then nothing changes: the usual C compiler links.
     pub fn is_host(&self) -> bool {
-        self.system == host() && self.arch == std::env::consts::ARCH
+        self.system == host() && self.arch == std::env::consts::ARCH && !self.is_static
     }
 
     /// The C compiler says of itself, with `-dumpmachine`, what it compiles for.
@@ -93,7 +120,7 @@ impl Target {
             None => "",
         };
         let system = match self.system {
-            System::Linux => machine.contains("linux") && !machine.contains("musl") && !machine.contains("android"),
+            System::Linux => machine.contains("linux") && machine.contains("musl") == self.is_static && !machine.contains("android"),
             System::MacOs => machine.contains("darwin") || machine.contains("macos"),
             System::Windows => machine.contains("mingw") || machine.contains("windows-gnu"),
         };
@@ -128,11 +155,12 @@ mod tests {
     #[test]
     fn compilers() {
         let only = |machine: &str| TARGETS.iter().filter(|t| t.matches(machine)).map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(only("x86_64-alpine-linux-musl"), ["x86_64-unknown-linux-musl"]);
         assert_eq!(only("x86_64-linux-gnu"), ["x86_64-unknown-linux-gnu"]);
         assert_eq!(only("aarch64-unknown-linux-gnu"), ["aarch64-unknown-linux-gnu"]);
         assert_eq!(only("arm64-apple-darwin25.6.0"), ["aarch64-apple-darwin"]);
         assert_eq!(only("x86_64-w64-mingw32"), ["x86_64-pc-windows-gnu"]);
-        for other in ["x86_64-alpine-linux-musl", "i686-w64-mingw32", "x86_64-pc-cygwin", ""] {
+        for other in ["i686-w64-mingw32", "x86_64-pc-cygwin", ""] {
             assert!(only(other).is_empty(), "{other}");
         }
     }

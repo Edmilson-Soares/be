@@ -169,6 +169,10 @@ impl Builder<'_> {
         if self.compiler.triple.is_some_and(|t| t.ends_with("msvc")) {
             return Err("Go needs MinGW-w64 on Windows: choose it with BE_CC=gcc".into());
         }
+        if let Some(t) = target.filter(|t| t.is_static) {
+            let gnu = t.name.replace("musl", "gnu");
+            return Err(format!("a Go library does not run in a static program: use --target {gnu}"));
+        }
         if !self.ready {
             let mut command = Command::new("go");
             command.args(["build", "-buildmode=c-archive", "-o"]).arg(&library).arg(".").current_dir(folder);
