@@ -5,9 +5,9 @@
 use super::check::{Place, TExpr, TKind, TOp, TProgram, TStmt, Type};
 use std::collections::HashSet;
 
-/// The native functions whose state belongs to each core. The modules with sockets, files, processes
+/// The native functions whose state belongs to each core, or has locks. The modules with files, processes
 /// and signals are not here, nor is what the program declares in C.
-const FREE: &[&str] = &["be_text_", "be_json_", "be_math_", "be_time_"];
+const FREE: &[&str] = &["be_text_", "be_json_", "be_math_", "be_time_", "be_net_", "be_http_", "be_io_print"];
 
 #[derive(Default)]
 struct Reach {
@@ -83,7 +83,8 @@ fn reach(part: Part, p: &TProgram, constant: &HashSet<usize>, r: &mut Reach) {
     }
 }
 
-/// The globals with a simple value that only `main` writes, once and outside a loop.
+/// The globals that never change: those of `const`, which cannot change inside either, and those with a
+/// simple value that only `main` writes, once and outside a loop.
 fn constants(p: &TProgram) -> HashSet<usize> {
     let mut writes = vec![0; p.globals.len()];
     let mut count = |place: Place, by: usize| {
@@ -113,7 +114,7 @@ fn constants(p: &TProgram) -> HashSet<usize> {
         }
     }
     main(&p.main.body, 1, &mut count);
-    (0..p.globals.len()).filter(|&g| writes[g] <= 1 && !p.globals[g].is_owned()).collect()
+    (0..p.globals.len()).filter(|g| p.fixed.contains(g) || (writes[*g] <= 1 && !p.globals[*g].is_owned())).collect()
 }
 
 /// Every expression and every write of the statements, also of what is inside them.

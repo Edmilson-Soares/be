@@ -46,6 +46,8 @@ struct Inbox {
     /// Tasks of this core that another one woke.
     woken: Vec<usize>,
     starts: Vec<Start>,
+    /// What was closed while a task of this core waited for it.
+    closed: Vec<i64>,
     /// It sleeps in `poll`, and not in the condition.
     polling: bool,
     /// It sleeps without a time and without waiting for the system: only another core can wake it.
@@ -302,6 +304,7 @@ pub type Poller = fn(&mut [Poll], Option<Duration>);
 
 struct Wait {
     handle: i64,
+    key: i64,
     writing: bool,
     op: *mut Op,
     next: *mut Wait,
@@ -346,11 +349,12 @@ unsafe fn poll_system(c: *mut Core, time: Option<Duration>, bell: Option<&Bell>)
     }
 }
 
-/// The current task waits until the handle is ready: 1; 0 after `ms` (< 0: no limit); -1 if it was closed.
-pub unsafe fn wait_system(handle: i64, writing: bool, ms: i64) -> i64 {
+/// The current task waits until the handle is ready: 1; 0 after `ms` (< 0: no limit); -1 if `key`, which is
+/// never used again, was closed.
+pub unsafe fn wait_system(handle: i64, key: i64, writing: bool, ms: i64) -> i64 {
     let mut op = Op::new();
     let op = &raw mut op;
-    let mut wait = Wait { handle, writing, op, next: null_mut() };
+    let mut wait = Wait { handle, key, writing, op, next: null_mut() };
     let wait = &raw mut wait;
     let mut end = &raw mut (*core()).waits;
     while !(*end).is_null() {
@@ -375,11 +379,24 @@ pub unsafe fn wait_system(handle: i64, writing: bool, ms: i64) -> i64 {
     (*op).chosen
 }
 
-/// Those who wait for the handle: it is going to be closed.
-pub unsafe fn wake_system(handle: i64) {
+/// Those who wait with this key, on any core: it was closed.
+pub unsafe fn wake_system(key: i64) {
+    wake_here(key);
+    if several() {
+        let own = (*core()).number;
+        for core in CORES.iter().take(COUNT.load(Acquire)) {
+            let core = &*core.load(Acquire);
+            if core.number != own {
+                ring(core, |inbox| inbox.closed.push(key));
+            }
+        }
+    }
+}
+
+unsafe fn wake_here(key: i64) {
     let mut w = (*core()).waits;
     while !w.is_null() {
-        if (*w).handle == handle && Op::claim((*w).op) {
+        if (*w).key == key && Op::claim((*w).op) {
             wake((*w).op, -1);
         }
         w = (*w).next;
@@ -448,14 +465,11 @@ pub struct End {
     pub running: bool,
 }
 
-/// The main program has ended: the other tasks do not run again. With `wait`, it gives time to the
-/// cores that are computing, to count what they have.
-pub unsafe fn discard(wait: bool) -> End {
-    let c = core();
-    let mut end = End { tasks: 0, live: 0, running: false };
+/// The tasks of the other cores do not run again. With `wait`, it gives time to those that are computing,
+/// to count what they have; false if some did not stop.
+pub unsafe fn stop(wait: bool) -> bool {
     let others = COUNT.load(Acquire) - 1;
-    if others > 0 {
-        STOPPING.store(true, SeqCst);
+    if !STOPPING.swap(true, SeqCst) {
         for i in 1..=others {
             ring(&*CORES[i].load(Acquire), |_| {});
         }
@@ -463,7 +477,17 @@ pub unsafe fn discard(wait: bool) -> End {
         while STOPPED.load(Acquire) < others && Instant::now() < limit {
             std::thread::sleep(Duration::from_micros(50));
         }
-        end.running = STOPPED.load(Acquire) < others;
+    }
+    STOPPED.load(Acquire) == others
+}
+
+/// The main program has ended: no task runs again.
+pub unsafe fn discard(wait: bool) -> End {
+    let c = core();
+    let others = COUNT.load(Acquire) - 1;
+    let mut end = End { tasks: 0, live: 0, running: false };
+    if others > 0 {
+        end.running = !stop(wait);
         end.tasks += locked(&QUEUE).len() as i64;
     }
     reap(c);
@@ -626,12 +650,13 @@ unsafe fn start_cores() {
 
     let c = core();
     prepare(c);
-    (*c).bell = Bell::new();
-    if (*c).bell.is_none() {
-        die("could not start the cores");
-    }
-    for i in 1..wanted() {
-        CORES[i].store(new_core(i), Release);
+    for (i, place) in CORES.iter().enumerate().take(wanted()) {
+        let core = if i == 0 { c } else { new_core(i) };
+        (*core).bell = Bell::new();
+        if (*core).bell.is_none() {
+            die("could not start the cores");
+        }
+        place.store(core, Release);
     }
     COUNT.store(wanted(), Release);
     SEVERAL.store(true, SeqCst);
@@ -679,14 +704,15 @@ unsafe fn read_mail(c: *mut Core) {
     if !(*c).mail.load(Acquire) {
         return;
     }
-    let (woken, starts) = {
+    let (woken, starts, closed) = {
         let mut inbox = locked(&(*c).inbox);
         (*c).mail.store(false, Relaxed);
-        (std::mem::take(&mut inbox.woken), std::mem::take(&mut inbox.starts))
+        (std::mem::take(&mut inbox.woken), std::mem::take(&mut inbox.starts), std::mem::take(&mut inbox.closed))
     };
     for t in woken {
         make_ready(c, t as *mut Task);
     }
+    closed.into_iter().for_each(|key| wake_here(key));
     for start in starts {
         let t = new_task(c, start);
         make_ready(c, t);

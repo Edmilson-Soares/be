@@ -1428,6 +1428,10 @@ impl FnLower<'_> {
     }
 
     fn drop_places(&mut self, places: &[Place]) {
+        if places.iter().any(|p| matches!(p, Place::Global(g) if self.m.owned_globals.contains(g))) {
+            // the end of `main`: the tasks of other cores may be reading them
+            self.rt("be_tasks_end", &[], Ty::Unit, vec![]);
+        }
         for &p in places {
             let owned = match p {
                 Place::Local(s) => self.owned_slots.contains(&s),

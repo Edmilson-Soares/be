@@ -93,6 +93,14 @@ pub unsafe extern "C" fn be_str_from_ptr(p: i64) -> text::Str {
     text::be_str_copy(p as text::Str)
 }
 
+/// Before the main program frees what the tasks can read.
+#[no_mangle]
+pub unsafe extern "C" fn be_tasks_end() {
+    if task::several() && !task::stop(!libc::getenv(c"BE_MEMCHECK".as_ptr()).is_null()) {
+        be_mem_report(); // which ends the process: a task is still computing
+    }
+}
+
 /// The end of the main program.
 #[no_mangle]
 pub unsafe extern "C" fn be_mem_report() {
