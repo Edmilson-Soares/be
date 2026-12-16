@@ -3,6 +3,7 @@
 
 mod be_test;
 mod check;
+mod dev;
 mod gen;
 mod integration;
 mod ir;

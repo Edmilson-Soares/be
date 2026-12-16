@@ -1,8 +1,8 @@
 //! Projects: `be new`, `be init` and the `be.toml` file.
 //!
 //! `be.toml` says where a program starts, so that `be run` needs no file. It is a small subset of
-//! TOML: one `key = "value"` per line, the sections `[dependencies]` (see `packages`) and `[link]`
-//! (see `native`), and comments.
+//! TOML: one `key = "value"` per line, the sections `[dependencies]` (see `packages`), `[link]`
+//! (see `native`) and `[scripts]`, and comments.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ pub struct Project {
     pub dependencies: BTreeMap<String, String>,
     /// Name of a native library -> where it comes from.
     pub link: BTreeMap<String, String>,
+    /// `be <name>` -> a command for the shell.
+    pub scripts: BTreeMap<String, String>,
 }
 
 impl Project {
@@ -78,10 +80,11 @@ fn write_files(root: &Path, name: &str, library: bool) -> Result<(), String> {
     } else {
         (ENTRY, format!("fn main() {{\n    print(\"Hello from {name}!\")\n}}\n"))
     };
+    let scripts = if library { "" } else { "\n[scripts]\ndev = \"be run --watch\"\n" };
     let mut files = vec![
-        (MANIFEST, format!("name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\n")),
+        (MANIFEST, format!("name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\n{scripts}")),
         (entry, code),
-        (".gitignore", "/build/\n".to_string()),
+        (".gitignore", "/build/\n.env\n".to_string()),
     ];
     if library {
         let test = "import { equal } from \"be:test\"\nimport { greet } from \"../src/lib\"\n\nfn test_greet() {\n    equal(greet(\"Ana\"), \"Hello, Ana!\")\n}\n";
@@ -109,6 +112,13 @@ pub fn find(dir: &Path) -> Result<Option<Project>, String> {
         }
     }
     Ok(None)
+}
+
+/// The folder of the project with `dir`, or `dir` if it is in none. `be.toml` may have mistakes: a file runs without it.
+pub fn root_of(dir: &Path) -> Result<PathBuf, String> {
+    let here = Path::new(".");
+    let dir = std::path::absolute(if dir.as_os_str().is_empty() { here } else { dir }).map_err(|e| e.to_string())?;
+    Ok(dir.ancestors().find(|d| d.join(MANIFEST).is_file()).unwrap_or(&dir).to_path_buf())
 }
 
 /// The project in `root` itself, if it is one.
@@ -147,7 +157,10 @@ pub fn entries(text: &str) -> Result<Vec<Entry<'_>>, String> {
         let Some((key, rest)) = line.split_once('=') else {
             return fail("expected key = \"value\"");
         };
-        let Some((value, after)) = rest.trim().strip_prefix('"').and_then(|r| r.split_once('"')) else {
+        // between single quotes a command can have the others
+        let rest = rest.trim();
+        let quote = rest.chars().next().filter(|c| "\"'".contains(*c));
+        let Some((value, after)) = quote.and_then(|q| rest[1..].split_once(q)) else {
             return fail("expected a value between quotes");
         };
         if !(after.trim().is_empty() || after.trim().starts_with('#')) {
@@ -172,6 +185,7 @@ fn parse(text: &str, root: &Path) -> Result<Project, String> {
     let (mut name, mut entry) = (None, ENTRY.to_string());
     let mut dependencies = BTreeMap::new();
     let mut link = BTreeMap::new();
+    let mut scripts = BTreeMap::new();
     for e in entries(text)? {
         let fail = |message: String| Err(format!("{}: {message}", e.line));
         match (e.section, e.key) {
@@ -199,11 +213,20 @@ fn parse(text: &str, root: &Path) -> Result<Project, String> {
                 }
                 link.insert(library.to_string(), e.value.to_string());
             }
-            (other, _) => return fail(format!("unknown section '[{other}]' (dependencies, link)")),
+            ("scripts", script) => {
+                if let Err(e) = check_name(script) {
+                    return fail(e.replace("project", "script"));
+                }
+                if super::cli::COMMANDS.contains(&script) {
+                    return fail(format!("'{script}' is a command of be: choose another name for the script"));
+                }
+                scripts.insert(script.to_string(), e.value.to_string());
+            }
+            (other, _) => return fail(format!("unknown section '[{other}]' (dependencies, link, scripts)")),
         }
     }
     let name = name.ok_or("1: missing 'name'")?;
-    Ok(Project { root: root.to_path_buf(), name, entry: root.join(entry), dependencies, link })
+    Ok(Project { root: root.to_path_buf(), name, entry: root.join(entry), dependencies, link, scripts })
 }
 
 /// The text of `be.toml` with one dependency more, changed, or less; the rest stays as the person wrote it.
@@ -273,6 +296,14 @@ mod tests {
         assert_eq!(p.dependencies["y"], "./y");
         assert!(parse("name = \"a\"\n[dependencies]\nx = \"1\"\nx = \"2\"", Path::new("/p")).unwrap_err().starts_with("4: 'x' is repeated"));
         assert!(parse("name = \"a\"\n[deps]\nx = \"1\"", Path::new("/p")).unwrap_err().contains("unknown section"));
+    }
+
+    #[test]
+    fn scripts() {
+        let p = parse("name = \"a\"\n[scripts]\ndev = \"be run --watch\"\nsay = 'echo \"a b\"' # x\n", Path::new("/p")).unwrap();
+        assert_eq!((p.scripts["dev"].as_str(), p.scripts["say"].as_str()), ("be run --watch", "echo \"a b\""));
+        assert!(parse("name = \"a\"\n[scripts]\ntest = \"x\"", Path::new("/p")).unwrap_err().starts_with("3: 'test' is a command"));
+        assert!(parse("name = \"a\"\n[scripts]\na b = \"x\"", Path::new("/p")).unwrap_err().starts_with("3: invalid script name"));
     }
 
     #[test]
