@@ -39,12 +39,14 @@ fn code(t: Type) -> &'static str {
     }
 }
 
-fn size_of(t: Type) -> i64 {
+/// In C, for `__be_offset`.
+fn size_of(t: Type) -> &'static str {
     match code(t) {
-        "b" | "i8" | "u8" => 1,
-        "i16" | "u16" => 2,
-        "i32" | "u32" | "f32" => 4,
-        _ => 8,
+        "b" | "i8" | "u8" => "1",
+        "i16" | "u16" => "2",
+        "i32" | "u32" | "f32" => "4",
+        "p" | "s" | "usize" | "isize" => "p",
+        _ => "8",
     }
 }
 
@@ -1273,7 +1275,7 @@ impl FnLower<'_> {
                 Value::Unit
             }
             Type::Error => self.rt("be_print_error", &[Ty::Str], Ty::Unit, vec![v]),
-            Type::Sized(IntKind::U64) => self.rt("be_print_uint", &[Ty::I64], Ty::Unit, vec![v]),
+            Type::Sized(IntKind::U64 | IntKind::Usize) => self.rt("be_print_uint", &[Ty::I64], Ty::Unit, vec![v]),
             Type::Char => self.rt("be_print_char", &[Ty::I64], Ty::Unit, vec![v]),
             Type::Int | Type::Sized(_) => self.rt("be_print_int", &[Ty::I64], Ty::Unit, vec![v]),
             Type::Float | Type::F32 => self.rt("be_print_float", &[Ty::F64], Ty::Unit, vec![v]),
@@ -1901,7 +1903,7 @@ impl FnLower<'_> {
     /// Trap if `v` is outside the range of the sized type.
     fn in_range(&mut self, ty: Type, v: Value) -> Value {
         match ty {
-            Type::Sized(k) if k != IntKind::U64 => {
+            Type::Sized(k) if !k.is_whole() => {
                 let (lo, hi) = k.range();
                 self.rt(&format!("__be_range.{}", k.name()), &[Ty::I64, Ty::I64, Ty::I64], Ty::I64, vec![
                     v,
@@ -1978,7 +1980,7 @@ impl FnLower<'_> {
             }
             (_, Bool) => self.cmp(CmpKind::Ne, Ty::I64, v, Value::ConstInt(0, Ty::I64)),
             (_, Char) => self.rt("be_int_to_char", &[Ty::I64], Ty::I64, vec![v]),
-            (_, Type::Sized(k)) if k != IntKind::U64 => {
+            (_, Type::Sized(k)) if !k.is_whole() => {
                 self.rt(&format!("__be_wrap.{}", k.name()), &[Ty::I64], Ty::I64, vec![v])
             }
             _ => v,
@@ -2037,7 +2039,7 @@ impl FnLower<'_> {
                 r
             }
             Type::Bool => self.cmp(cmp.expect("checked: bool comparison"), Ty::Bool, x, y),
-            Type::Sized(IntKind::U64) => {
+            Type::Sized(IntKind::U64 | IntKind::Usize) => {
                 let p = [Ty::I64, Ty::I64];
                 match op {
                     Eq => self.cmp(CmpKind::Eq, Ty::I64, x, y),

@@ -128,6 +128,12 @@ jobs:
           export BE=$(echo "$PWD"/be-*-linux-x86_64/be)
           scripts/cross.sh build x86_64-pc-windows-gnu cross/windows
           scripts/cross.sh build aarch64-unknown-linux-gnu cross/arm64
+          # 32-bit ARM: no system has a compiler with musl, and zig does
+          pip install --target zig ziglang==0.17.1
+          mkdir bin && printf '#!/bin/sh\nPYTHONPATH=%s exec python3 -m ziglang "$@"\n' "$PWD/zig" > bin/zig && chmod +x bin/zig
+          export PATH="$PWD/bin:$PATH"
+          scripts/cross.sh build armv7-unknown-linux-musleabihf cross/armv7
+          scripts/cross.sh build arm-unknown-linux-musleabihf cross/armv6
       - uses: actions/upload-artifact@v7
         with:
           name: cross
@@ -142,6 +148,9 @@ jobs:
         include:
           - { os: windows-2022, folder: windows }
           - { os: ubuntu-24.04-arm, folder: arm64 }
+          # the processors of a Raspberry Pi 2 and of a Zero
+          - { os: ubuntu-24.04, folder: armv7, runner: qemu-arm -cpu cortex-a7 }
+          - { os: ubuntu-24.04, folder: armv6, runner: qemu-arm -cpu arm1176 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -152,7 +161,11 @@ jobs:
         with:
           name: cross
           path: cross
+      - if: matrix.runner
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
       - run: scripts/cross.sh run cross/${{ matrix.folder }}
+        env:
+          BE_RUNNER: ${{ matrix.runner }}
 
   vscode:
     runs-on: ubuntu-24.04

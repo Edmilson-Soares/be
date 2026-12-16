@@ -12,7 +12,7 @@ Summary of the specification proposed on 2026-12-16. It replaces, where there is
 
 ## Types
 
-- Integers: `i8` `i16` `i32` `i64` `u8` `u16` `u32` `u64`; `int` = `i64`.
+- Integers: `i8` `i16` `i32` `i64` `u8` `u16` `u32` `u64`; `int` = `i64`. `usize` and `isize` are `size_t` and `ssize_t` of C: in memory and in a C function they have the size of a pointer of the target, and in BÊ 64 bits.
 - `float32`, `float64`; `float` = `float64`. IEEE 754.
 - `bool`; `char` (Unicode scalar value); `u8` is the byte.
 - `str` (UTF-8 text view) and `String` (owning); `nil`; `duration` (i64, nanoseconds).

@@ -49,7 +49,11 @@ impl<'ctx> LlvmBackend<'ctx> {
             return Ok(());
         }
         if let Some(size) = f.name.strip_prefix("__be_offset.") {
-            let size = i64t.const_int(size.parse().map_err(|_| "bad offset".to_string())?, false);
+            // `p`: a pointer of C, with 4 bytes in a system of 32 bits
+            let size = match size {
+                "p" => i64t.const_int(u64::from(self.word_bits / 8), false),
+                n => i64t.const_int(n.parse().map_err(|_| "bad offset".to_string())?, false),
+            };
             let bytes = b.build_int_mul(int(1), size, "bytes").map_err(be)?;
             return ret(&b.build_int_add(int(0), bytes, "addr").map_err(be)?);
         }
@@ -165,12 +169,18 @@ impl<'ctx> LlvmBackend<'ctx> {
             "i8" | "u8" => ctx.i8_type().into(),
             "i16" | "u16" => ctx.i16_type().into(),
             "i32" | "u32" => ctx.i32_type().into(),
+            "usize" | "isize" => self.word().into(),
             "f32" => ctx.f32_type().into(),
             "f64" => ctx.f64_type().into(),
             "p" | "s" => ctx.ptr_type(Default::default()).into(),
             _ => ctx.i64_type().into(),
         };
         (t, signed)
+    }
+
+    /// `size_t`.
+    fn word(&self) -> inkwell::types::IntType<'ctx> {
+        self.context.custom_width_int_type(std::num::NonZeroU32::new(self.word_bits).expect("a pointer has bits")).expect("32 or 64")
     }
 
     fn address(&self, v: IntValue<'ctx>) -> Result<PointerValue<'ctx>, String> {
@@ -183,6 +193,8 @@ impl<'ctx> LlvmBackend<'ctx> {
         let b = &self.builder;
         let i64t = self.context.i64_type();
         Ok(match code {
+            "isize" => b.build_int_s_extend_or_bit_cast(v.into_int_value(), i64t, "w").map_err(be)?.into(),
+            "usize" => b.build_int_z_extend_or_bit_cast(v.into_int_value(), i64t, "w").map_err(be)?.into(),
             "i8" | "i16" | "i32" if signed => b.build_int_s_extend(v.into_int_value(), i64t, "w").map_err(be)?.into(),
             "u8" | "u16" | "u32" => b.build_int_z_extend(v.into_int_value(), i64t, "w").map_err(be)?.into(),
             "f32" => b.build_float_ext(v.into_float_value(), self.context.f64_type(), "w").map_err(be)?.into(),
@@ -199,6 +211,7 @@ impl<'ctx> LlvmBackend<'ctx> {
                 let t = self.c_type(code).0.into_int_type();
                 b.build_int_truncate(v.into_int_value(), t, "n").map_err(be)?.into()
             }
+            "usize" | "isize" => b.build_int_truncate_or_bit_cast(v.into_int_value(), self.word(), "n").map_err(be)?.into(),
             "f32" => b.build_float_trunc(v.into_float_value(), self.context.f32_type(), "n").map_err(be)?.into(),
             "p" => self.address(v.into_int_value())?.into(),
             _ => v,

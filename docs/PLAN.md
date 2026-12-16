@@ -142,7 +142,7 @@ Request: as in Go, the executable of `be` and the programs that it makes need no
 
 | | State |
 |---|---|
-| Linux programs | **done** with `--target linux-x86_64` and `linux-arm64`: static, with musl |
+| Linux programs | **done** with `--target linux-x86_64`, `linux-arm64`, `linux-armv7` and `linux-armv6`: static, with musl |
 | macOS programs | only `libSystem`, which is part of the system (Go does the same) |
 | Windows programs | only DLLs of the system |
 | `be build` without a C compiler | `be` brings the runtime and the modules already compiled for each target, the C library (musl, MinGW-w64) and a linker (`lld`, part of LLVM). Any system then builds for all |
@@ -178,7 +178,7 @@ To measure before the design is closed:
 | Platform | What is missing |
 |---|---|
 | Windows x86 (32-bit) and arm64 | x86_64 is done (fibers, MinGW-w64 or clang to link); the others need an LLVM and a machine to test them |
-| Linux armv7 | a 32-bit LLVM and compiler, and the runtime checked with 32-bit pointers; GitHub has no machine to test it |
+| Linux armv7 and armv6 | programs **done** (`--target linux-armv7`, `linux-armv6`), tested with QEMU; not yet on a real Raspberry Pi. `be` itself needs a 32-bit LLVM |
 
 ## Open decisions
 

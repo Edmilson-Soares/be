@@ -36,16 +36,19 @@ pub struct LlvmBackend<'ctx> {
     pub(super) builder: Builder<'ctx>,
     strings: RefCell<Vec<PointerValue<'ctx>>>,
     traps: RefCell<HashMap<ir::TrapKind, FunctionValue<'ctx>>>,
+    /// Of a pointer of the target.
+    pub(super) word_bits: u32,
 }
 
 impl<'ctx> LlvmBackend<'ctx> {
-    pub fn new(context: &'ctx Context, name: &str) -> Self {
+    pub fn new(context: &'ctx Context, name: &str, machine: &TargetMachine) -> Self {
         LlvmBackend {
             context,
             module: context.create_module(name),
             builder: context.create_builder(),
             strings: RefCell::new(Vec::new()),
             traps: RefCell::new(HashMap::new()),
+            word_bits: machine.get_target_data().get_pointer_byte_size(None) * 8,
         }
     }
 
@@ -89,6 +92,7 @@ impl<'ctx> LlvmBackend<'ctx> {
         );
         let noreturn = self.context.create_enum_attribute(Attribute::get_named_enum_kind_id("noreturn"), 0);
         f.add_attribute(AttributeLoc::Function, noreturn);
+        // with 32 bits the length has 4 bytes: they are the low half of this one, in the same register
         let write = self.module.get_function("write").unwrap_or_else(|| {
             self.module.add_function(
                 "write",
@@ -391,10 +395,12 @@ pub fn target_machine(opt: u8, triple: Option<&str>) -> Result<TargetMachine, St
     // every processor of `--target`, whatever this one is
     Target::initialize_x86(&InitializationConfig::default());
     Target::initialize_aarch64(&InitializationConfig::default());
+    Target::initialize_arm(&InitializationConfig::default());
+    let features = crate::driver::target::TARGETS.iter().find(|t| Some(t.triple) == triple).map_or("", |t| t.features);
     let triple = triple.map_or_else(TargetMachine::get_default_triple, TargetTriple::create);
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
     target
-        .create_target_machine(&triple, "generic", "", opt_level(opt), RelocMode::PIC, CodeModel::Default)
+        .create_target_machine(&triple, "generic", features, opt_level(opt), RelocMode::PIC, CodeModel::Default)
         .ok_or_else(|| "could not create LLVM target machine".to_string())
 }
 

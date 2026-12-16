@@ -155,6 +155,9 @@ impl Builder<'_> {
         command.arg("-fcompiler-rt").arg(format!("-femit-bin={}", library.display())).current_dir(&self.out);
         if let Some(t) = self.target.filter(|t| !t.is_host()) {
             command.args(["-target", t.zig]);
+            if !t.cpu.is_empty() {
+                command.arg(format!("-mcpu={}", t.cpu));
+            }
         } else if let Some(triple) = self.compiler.triple {
             command.args(["-target", if triple.ends_with("msvc") { "x86_64-windows-msvc" } else { "x86_64-windows-gnu" }]);
         }
@@ -171,6 +174,9 @@ impl Builder<'_> {
             return Err("Go needs MinGW-w64 on Windows: choose it with BE_CC=gcc".into());
         }
         if let Some(t) = target.filter(|t| t.is_static) {
+            if t.arch == "arm" {
+                return Err("a Go library does not run in a static program, the only kind for 32-bit ARM".into());
+            }
             let gnu = t.name.replace("musl", "gnu");
             return Err(format!("a Go library does not run in a static program: use --target {gnu}"));
         }

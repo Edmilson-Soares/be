@@ -66,7 +66,9 @@ PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg
 
 TARGETS (be build --target):
     x86_64-unknown-linux-musl  or linux-x86_64       static: it runs on any Linux
-    aarch64-unknown-linux-musl or linux-arm64
+    aarch64-unknown-linux-musl or linux-arm64        also a Raspberry Pi with a 64-bit system
+    armv7-unknown-linux-musleabihf or linux-armv7    32 bits: a Raspberry Pi 2 or later
+    arm-unknown-linux-musleabihf   or linux-armv6    32 bits: any Raspberry Pi, also the first and the Zero
     x86_64-unknown-linux-gnu   or linux-x86_64-gnu   with the C library of the system
     aarch64-unknown-linux-gnu  or linux-arm64-gnu
     x86_64-apple-darwin        or macos-x86_64
