@@ -252,9 +252,16 @@ fn ring(c: &Core, leave: impl FnOnce(&mut Inbox)) {
     }
 }
 
+/// The list is in the order of the deadlines: tasks whose time ended together, because another one took
+/// long, go on in the order that they should have.
 pub unsafe fn add_timer(t: *mut Timer, after: i64, op: *mut Op, index: i64) {
-    t.write(Timer { deadline: now().saturating_add(after), op, index, next: (*core()).timers });
-    (*core()).timers = t;
+    let deadline = now().saturating_add(after);
+    let mut place = &raw mut (*core()).timers;
+    while !(*place).is_null() && (**place).deadline <= deadline {
+        place = &raw mut (**place).next;
+    }
+    t.write(Timer { deadline, op, index, next: *place });
+    *place = t;
 }
 
 pub unsafe fn remove_timer(t: *mut Timer) {
@@ -271,8 +278,8 @@ pub unsafe fn remove_timer(t: *mut Timer) {
 unsafe fn expire_timers() {
     let now = now();
     let mut t = (*core()).timers;
-    while !t.is_null() {
-        if (*t).deadline <= now && Op::claim((*t).op) {
+    while !t.is_null() && (*t).deadline <= now {
+        if Op::claim((*t).op) {
             wake((*t).op, (*t).index);
         }
         t = (*t).next;
@@ -280,15 +287,14 @@ unsafe fn expire_timers() {
 }
 
 unsafe fn next_deadline() -> Option<i64> {
-    let mut next = None;
     let mut t = (*core()).timers;
     while !t.is_null() {
         if !(*(*t).op).fired.load(Relaxed) {
-            next = Some(next.map_or((*t).deadline, |n: i64| n.min((*t).deadline)));
+            return Some((*t).deadline);
         }
         t = (*t).next;
     }
-    next
+    None
 }
 
 // ---- waiting for the system ----

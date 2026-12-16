@@ -94,7 +94,7 @@ fn main() {
 
     const times_ = chan<int>(0)
     for ms in [30, 10, 20] { be sleeper(ms, times_) }
-    print(<-times_ ?? 0, <-times_ ?? 0, <-times_ ?? 0)
+    print((<-times_ ?? 0) + (<-times_ ?? 0) + (<-times_ ?? 0))
 
     const leaves = chan<int>(0)
     be tree(10, leaves)
