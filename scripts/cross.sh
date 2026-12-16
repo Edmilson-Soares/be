@@ -1,0 +1,32 @@
+#!/bin/sh
+# Programs compiled on one system to run on another (`be build --target`):
+#   scripts/cross.sh build <target> <folder>     compiles the tests of the standard modules, with $BE
+#   scripts/cross.sh run <folder>                on the other system: runs them and compares
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+names="math io json net time"
+case "${1:-}" in
+  build)
+    mkdir -p "$3"
+    for name in $names; do
+      for level in O0 O2; do "${BE:-$root/bin/be}" build "$root/tests/std/$name.bex" --target "$2" -$level -o "$3/$name-$level"; done
+    done ;;
+  run)
+    fail=0
+    out=$(mktemp)
+    for name in $names; do
+      for level in O0 O2; do
+        program=$2/$name-$level
+        [ -f "$program.exe" ] && program=$program.exe
+        chmod +x "$program"
+        if "$program" </dev/null >"$out" && cmp -s "$out" "$root/tests/std/$name.out"; then
+          echo "ok $name-$level"
+        else
+          echo "FAIL $name-$level"; diff "$root/tests/std/$name.out" "$out" | head -10 || true; fail=1
+        fi
+      done
+    done
+    rm -f "$out"
+    exit $fail ;;
+  *) sed -n 2,4p "$0"; exit 2 ;;
+esac

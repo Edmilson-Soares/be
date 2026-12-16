@@ -50,6 +50,12 @@ Builds and tests are done with Bazel (`scripts/bazel.sh` points to LLVM 19 and t
     cargo run -- build examples/fib.bex --emit llvm-ir -O2   # compare -O0 with -O2
     cargo run -- build examples/fib.bex --stats --emit be-ir # metrics and time per phase
 
+`be build --target <system>` compiles for another system or processor: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`, `x86_64-apple-darwin` or `aarch64-apple-darwin`. In a project the executable goes to `build/<target>/`. LLVM is ready for all of them; the C compiler that links is another one:
+
+- between two Macs, the one of Apple already does it;
+- for Linux and Windows, the cross compiler of GCC (`x86_64-linux-gnu-gcc`, `aarch64-linux-gnu-gcc`, `x86_64-w64-mingw32-gcc`);
+- for any of them, if that one is missing, [zig](https://ziglang.org/download), or a C compiler in `BE_CC` that compiles for that system.
+
 The exit code is 0, or 1 after an error. `BE_MEMCHECK=1` makes the program report how many values are still alive when it ends.
 
 The programs in `examples/` declare what they print in comments (`// expect-out:`, one per line) and the exit code (`// expect-exit:`). `scripts/smoke.sh` checks them in JIT and native.

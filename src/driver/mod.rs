@@ -5,6 +5,7 @@ pub mod packages;
 pub mod project;
 pub mod semver;
 pub mod tests;
+mod target;
 pub mod toolchain;
 
 use crate::codegen::llvm::{self, LlvmBackend};
@@ -143,7 +144,11 @@ pub fn with_llvm_for<R>(
 }
 
 pub fn llvm_ir_text(ir: &ir::Module, opt: u8) -> Result<String, String> {
-    with_llvm(ir, opt, |m, _| Ok(m.print_to_string().to_string()))
+    llvm_ir_text_for(ir, opt, None)
+}
+
+fn llvm_ir_text_for(ir: &ir::Module, opt: u8, triple: Option<&str>) -> Result<String, String> {
+    with_llvm_for(ir, opt, triple, |m, _| Ok(m.print_to_string().to_string()))
 }
 
 /// Compiles and runs `main` through the JIT; returns the return value.
@@ -175,7 +180,12 @@ pub fn jit_run_passes(src: &str, opt: u8, p: &Passes) -> Result<i32, String> {
 
 /// Compiles to a native executable at `out`.
 pub fn build_executable(ir: &ir::Module, opt: u8, out: &Path) -> Result<(), String> {
-    let compiler = toolchain::find()?;
+    build_executable_for(ir, opt, None, out)
+}
+
+/// For another system or processor (`--target`).
+fn build_executable_for(ir: &ir::Module, opt: u8, target: Option<&'static target::Target>, out: &Path) -> Result<(), String> {
+    let compiler = toolchain::find_for(target)?;
     let obj = out.with_extension("o");
     with_llvm_for(ir, opt, compiler.triple, |m, machine| llvm::write_object(m, machine, &obj))?;
     // the C runtime is only compiled and linked when the program uses it
@@ -209,7 +219,13 @@ pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
 
 /// The name that an executable has on this system.
 pub fn executable_name(path: PathBuf) -> PathBuf {
-    if cfg!(windows) && path.extension().is_none() { path.with_extension("exe") } else { path }
+    executable_name_for(path, None)
+}
+
+/// The name on the system of the target.
+fn executable_name_for(path: PathBuf, target: Option<&target::Target>) -> PathBuf {
+    let system = target.map_or(target::host(), |t| t.system);
+    if system == target::System::Windows && path.extension().is_none() { path.with_extension("exe") } else { path }
 }
 
 /// Why the system ended a process, if it did not end by itself.

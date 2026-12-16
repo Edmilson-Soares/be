@@ -42,6 +42,7 @@ PACKAGES (be add):
 
 OPTIONS:
     -O0 | -O1 | -O2 | -O3      LLVM optimisation level (default -O0)
+    --target <system>          with build: compile for another system or processor (see TARGETS)
     --emit <what>              tokens | ast | be-ir | llvm-ir | asm | obj | exe (default exe)
     --json                     with check: the error as one line of JSON in stdout, for editors
     --stdin                    with check: the text of <file> comes from stdin (it may not be saved yet)
@@ -56,13 +57,22 @@ PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg
                                (--gvn and --sccp need SSA)
     -o <path>                  output file (text outputs go to stdout without it)
 
+TARGETS (be build --target):
+    x86_64-unknown-linux-gnu   or linux-x86_64
+    aarch64-unknown-linux-gnu  or linux-arm64
+    x86_64-apple-darwin        or macos-x86_64
+    aarch64-apple-darwin       or macos-arm64
+    x86_64-pc-windows-gnu      or windows-x86_64
+
 The C compiler that links the programs is the first of cc, clang and gcc, or the one in BE_CC.
+For another system it is the cross compiler of GCC (such as x86_64-w64-mingw32-gcc), or zig.
 ";
 
 struct Opts {
     cmd: String,
     input: PathBuf,
     output: Option<PathBuf>,
+    target: Option<&'static target::Target>,
     opt: u8,
     emit: String,
     passes: Passes,
@@ -86,6 +96,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let (mut input, mut output, mut opt, mut emit) = (None, None, 0u8, "exe".to_string());
     let (mut be_opt, mut ssa, mut gvn, mut sccp, mut stats) = (false, false, false, false, false);
     let (mut no_opt, mut no_ssa) = (false, false);
+    let mut target = None;
     let (mut library, mut json, mut stdin, mut test, mut program_args) = (false, false, false, None, Vec::new());
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -106,6 +117,8 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--stdin" => stdin = true,
             "--lib" => library = true,
             "--" if cmd == "run" || cmd == "jit" => program_args = it.by_ref().cloned().collect(),
+            "--target" if cmd != "build" => return Err("`--target` is only for `be build`".into()),
+            "--target" => target = Some(target::parse(it.next().ok_or("`--target` needs a value")?)?),
             "-o" => output = Some(PathBuf::from(it.next().ok_or("`-o` needs a path")?)),
             "--emit" => emit = it.next().ok_or("`--emit` needs a value")?.clone(),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
@@ -122,8 +135,9 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
                 return Err(format!("'{}' is a library: it has nothing to run (use `be check`)", project.name));
             }
             if cmd == "build" && emit == "exe" && output.is_none() {
-                std::fs::create_dir_all(project.root.join("build")).map_err(|e| e.to_string())?;
-                output = Some(project.executable());
+                let executable = project.executable(target);
+                std::fs::create_dir_all(executable.parent().expect("a file in build/")).map_err(|e| e.to_string())?;
+                output = Some(executable);
             }
             // shorter paths in the messages
             project.entry.strip_prefix(&here).map(PathBuf::from).unwrap_or(project.entry)
@@ -138,7 +152,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         gvn,
         sccp,
     };
-    Ok(Opts { cmd, input, output, opt, emit, passes, stats, library, json, stdin, test, args: program_args })
+    Ok(Opts { cmd, input, output, target, opt, emit, passes, stats, library, json, stdin, test, args: program_args })
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
@@ -239,6 +253,7 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         }
         return Ok(report.is_some() as u8);
     }
+    let triple = opts.target.filter(|t| !t.is_host()).map(|t| t.triple);
     let t0 = std::time::Instant::now();
     let (mut module, nfunctions) = crate::frontend::compile_file(&src, &name, start)?;
     let t_front = t0.elapsed();
@@ -275,7 +290,7 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             eprintln!("[stats] be-ir final    : {}", crate::ir::metrics::Metrics::of(&module));
         }
         let t = std::time::Instant::now();
-        let lm = with_llvm(&module, opts.opt, |m, _| Ok(llvm::llvm_metrics(m)))?;
+        let lm = with_llvm_for(&module, opts.opt, triple, |m, _| Ok(llvm::llvm_metrics(m)))?;
         let t_llvm = t.elapsed();
         eprintln!("[stats] llvm-ir -O{}     : {lm}", opts.opt);
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
@@ -293,11 +308,11 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             Ok(0)
         }
         (_, "be-ir") => emit_text(opts, module.to_string()),
-        (_, "llvm-ir") => emit_text(opts, llvm_ir_text(&module, opts.opt)?),
+        (_, "llvm-ir") => emit_text(opts, llvm_ir_text_for(&module, opts.opt, triple)?),
         (_, "asm") | (_, "obj") => {
             let ext = if opts.emit == "asm" { "s" } else { "o" };
             let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension(ext));
-            with_llvm(&module, opts.opt, |m, mc| {
+            with_llvm_for(&module, opts.opt, triple, |m, mc| {
                 if ext == "s" { llvm::write_asm(m, mc, &out) } else { llvm::write_object(m, mc, &out) }
             })?;
             eprintln!("wrote {}", out.display());
@@ -312,8 +327,8 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             Ok((code & 0xff) as u8)
         }
         ("build", "exe") => {
-            let out = executable_name(opts.output.clone().unwrap_or_else(|| opts.input.with_extension("")));
-            build_executable(&module, opts.opt, &out)?;
+            let out = executable_name_for(opts.output.clone().unwrap_or_else(|| opts.input.with_extension("")), opts.target);
+            build_executable_for(&module, opts.opt, opts.target, &out)?;
             eprintln!("wrote {}", out.display());
             Ok(0)
         }
