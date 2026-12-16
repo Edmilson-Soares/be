@@ -25,9 +25,11 @@ impl Project {
         self.entry.file_name().is_some_and(|f| f == "lib.bex")
     }
 
-    /// The executable that `be build` writes.
-    pub fn executable(&self) -> PathBuf {
-        super::executable_name(self.root.join("build").join(&self.name))
+    /// The executable that `be build` writes: in `build/`, or in a folder of its own for a target.
+    pub(super) fn executable(&self, target: Option<&super::target::Target>) -> PathBuf {
+        let folder = self.root.join("build");
+        let folder = target.map_or(folder.clone(), |t| folder.join(t.name));
+        super::executable_name_for(folder.join(&self.name), target)
     }
 }
 
@@ -229,7 +231,7 @@ mod tests {
     fn reads_the_manifest() {
         let p = parse("# app\nname = \"hello\" # here\nversion = \"0.1.0\"\nentry = \"app.bex\"\n", Path::new("/p")).unwrap();
         assert_eq!(p.entry, Path::new("/p/app.bex"));
-        assert_eq!(p.executable(), Path::new("/p/build/hello").with_extension(std::env::consts::EXE_EXTENSION));
+        assert_eq!(p.executable(None), Path::new("/p/build/hello").with_extension(std::env::consts::EXE_EXTENSION));
         assert_eq!(parse("name = \"a\"", Path::new("/p")).unwrap().entry, Path::new("/p/src/main.bex"));
     }
 

@@ -388,7 +388,9 @@ pub fn opt_level(n: u8) -> OptimizationLevel {
 
 /// `triple`: the target, if it is not the default one of this LLVM.
 pub fn target_machine(opt: u8, triple: Option<&str>) -> Result<TargetMachine, String> {
-    Target::initialize_native(&InitializationConfig::default())?;
+    // every processor of `--target`, whatever this one is
+    Target::initialize_x86(&InitializationConfig::default());
+    Target::initialize_aarch64(&InitializationConfig::default());
     let triple = triple.map_or_else(TargetMachine::get_default_triple, TargetTriple::create);
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
     target

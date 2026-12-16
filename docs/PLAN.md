@@ -55,6 +55,25 @@ Without the `import`, the name does not exist. Names use `be:` (like `fogu:`), n
 | `be:math` | **done** (`docs/STDLIB.md`) |
 | `be:time`, `be:json` | like the equivalent `fogu:*` |
 
+### Security and other modules
+
+Requested: `ssh`, `tls`, `password`, `oidc`, `jwt` and others. The API follows the module of Fogu with the same name; `be:oidc` has none there. In the order in which each one becomes possible:
+
+| Module | Content | Needs |
+|---|---|---|
+| `be:crypto` | SHA-2, HMAC, random bytes, hexadecimal and Base64, comparison in constant time | nothing: first, because the others use it |
+| `be:password` | Argon2id: hash and verify | `be:crypto` |
+| `be:jwt` | create and verify; HS256 first, then RS256, ES256 and EdDSA with key sets (JWKS) | `be:crypto`, `be:json`, `be:time`; the public keys, a library |
+| `be:log`, `be:csv`, `be:toml`, `be:regex` | like the equivalent `fogu:*` | nothing |
+| `be:tls` | client and server over `be:net`, with the certificates of the system | `be:net` with bytes, a library |
+| `be:http` with HTTPS, `be:websocket`, `be:mail` | like the equivalent `fogu:*` | `be:tls` |
+| `be:oidc` | OpenID Connect client: discovery, code flow with PKCE, verification of the ID token | HTTPS, `be:jwt` with public keys |
+| `be:ssh` | commands, files (SFTP) and tunnels, with keys and `known_hosts` | `be:net` with bytes, a library |
+
+- Protocols and public-key algorithms are not written here: they come from audited libraries.
+- These libraries need a way to link native code: `[link]` in `be.toml`, for C libraries and for Rust ones with functions `extern "C"`. It comes after `be build --target`, because each target needs its own library.
+- A value of bytes is needed before `be:tls` and `be:ssh`: today the data of `be:net` is text.
+
 ### `be:sqlx`
 
 Request: like `fogu:sql`, which uses SQLx and chooses the engine by the URL scheme.

@@ -1,0 +1,139 @@
+//! What a program is compiled for: this machine, or another one with `--target`.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum System {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub struct Target {
+    /// What the messages and the folders of `build/` say.
+    pub name: &'static str,
+    /// The names of the downloads are also accepted.
+    short: &'static str,
+    /// For LLVM.
+    pub triple: &'static str,
+    /// For `zig cc -target`; on Linux, with the oldest glibc that the programs accept.
+    pub zig: &'static str,
+    /// The cross compiler of GCC, as Debian and Homebrew call it.
+    pub gcc: Option<&'static str>,
+    pub system: System,
+    /// As in `std::env::consts::ARCH`.
+    pub arch: &'static str,
+}
+
+pub static TARGETS: [Target; 5] = [
+    Target {
+        name: "x86_64-unknown-linux-gnu",
+        short: "linux-x86_64",
+        triple: "x86_64-unknown-linux-gnu",
+        zig: "x86_64-linux-gnu.2.28",
+        gcc: Some("x86_64-linux-gnu-gcc"),
+        system: System::Linux,
+        arch: "x86_64",
+    },
+    Target {
+        name: "aarch64-unknown-linux-gnu",
+        short: "linux-arm64",
+        triple: "aarch64-unknown-linux-gnu",
+        zig: "aarch64-linux-gnu.2.28",
+        gcc: Some("aarch64-linux-gnu-gcc"),
+        system: System::Linux,
+        arch: "aarch64",
+    },
+    Target {
+        name: "x86_64-apple-darwin",
+        short: "macos-x86_64",
+        triple: "x86_64-apple-macosx11.0.0",
+        zig: "x86_64-macos",
+        gcc: None,
+        system: System::MacOs,
+        arch: "x86_64",
+    },
+    Target {
+        name: "aarch64-apple-darwin",
+        short: "macos-arm64",
+        triple: "arm64-apple-macosx11.0.0",
+        zig: "aarch64-macos",
+        gcc: None,
+        system: System::MacOs,
+        arch: "aarch64",
+    },
+    Target {
+        name: "x86_64-pc-windows-gnu",
+        short: "windows-x86_64",
+        triple: "x86_64-pc-windows-gnu",
+        zig: "x86_64-windows-gnu",
+        gcc: Some("x86_64-w64-mingw32-gcc"),
+        system: System::Windows,
+        arch: "x86_64",
+    },
+];
+
+pub fn parse(name: &str) -> Result<&'static Target, String> {
+    TARGETS.iter().find(|t| t.name == name || t.short == name).ok_or_else(|| {
+        let known: Vec<_> = TARGETS.iter().map(|t| format!("\n    {:<26} or {}", t.name, t.short)).collect();
+        format!("unknown target `{name}`; the targets are:{}", known.concat())
+    })
+}
+
+impl Target {
+    /// Is it this machine? Then nothing changes: the usual C compiler links.
+    pub fn is_host(&self) -> bool {
+        self.system == host() && self.arch == std::env::consts::ARCH
+    }
+
+    /// The C compiler says of itself, with `-dumpmachine`, what it compiles for.
+    pub fn matches(&self, machine: &str) -> bool {
+        let arch = match machine.split('-').next() {
+            Some("arm64") => "aarch64",
+            Some(arch) => arch,
+            None => "",
+        };
+        let system = match self.system {
+            System::Linux => machine.contains("linux") && !machine.contains("musl") && !machine.contains("android"),
+            System::MacOs => machine.contains("darwin") || machine.contains("macos"),
+            System::Windows => machine.contains("mingw") || machine.contains("windows-gnu"),
+        };
+        arch == self.arch && system
+    }
+}
+
+pub fn host() -> System {
+    if cfg!(windows) {
+        System::Windows
+    } else if cfg!(target_os = "macos") {
+        System::MacOs
+    } else {
+        System::Linux
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        for t in &TARGETS {
+            assert_eq!(parse(t.name), Ok(t));
+            assert_eq!(parse(t.short), Ok(t));
+        }
+        assert!(parse("sparc").unwrap_err().contains("x86_64-unknown-linux-gnu"));
+        assert_eq!(TARGETS.iter().filter(|t| t.is_host()).count(), 1);
+    }
+
+    #[test]
+    fn compilers() {
+        let only = |machine: &str| TARGETS.iter().filter(|t| t.matches(machine)).map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(only("x86_64-linux-gnu"), ["x86_64-unknown-linux-gnu"]);
+        assert_eq!(only("aarch64-unknown-linux-gnu"), ["aarch64-unknown-linux-gnu"]);
+        assert_eq!(only("arm64-apple-darwin25.6.0"), ["aarch64-apple-darwin"]);
+        assert_eq!(only("x86_64-w64-mingw32"), ["x86_64-pc-windows-gnu"]);
+        for other in ["x86_64-alpine-linux-musl", "i686-w64-mingw32", "x86_64-pc-cygwin", ""] {
+            assert!(only(other).is_empty(), "{other}");
+        }
+    }
+}

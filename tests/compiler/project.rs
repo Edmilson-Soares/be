@@ -120,3 +120,29 @@ fn check_as_json() {
     let o = at(&root, &["run", "--json", "new.bex"]);
     assert!(stderr(&o).contains("`--json` is only for `be check`"), "{}", stderr(&o));
 }
+
+/// Every target, on every system: without a C compiler for it the object file is already possible.
+#[test]
+fn targets() {
+    let dir = Scratch::new("targets");
+    std::fs::write(dir.path("a.bex"), "fn main() { print(\"hi\") }\n").unwrap();
+    let cases: [(&str, &[u8]); 5] = [
+        ("x86_64-unknown-linux-gnu", b"\x7fELF"),
+        ("aarch64-unknown-linux-gnu", b"\x7fELF"),
+        ("x86_64-apple-darwin", b"\xcf\xfa\xed\xfe\x07"),
+        ("aarch64-apple-darwin", b"\xcf\xfa\xed\xfe\x0c"),
+        ("x86_64-pc-windows-gnu", b"\x64\x86"),
+    ];
+    for (target, magic) in cases {
+        let o = at(&dir.path(""), &["build", "a.bex", "--target", target, "--emit", "obj", "-o", "a.o"]);
+        assert!(o.status.success(), "{target}: {}", stderr(&o));
+        assert!(std::fs::read(dir.path("a.o")).unwrap().starts_with(magic), "{target}");
+    }
+    for (arguments, message) in [
+        (["build", "a.bex", "--target", "sparc"], "unknown target `sparc`"),
+        (["run", "a.bex", "--target", "linux-x86_64"], "only for `be build`"),
+    ] {
+        let o = at(&dir.path(""), &arguments);
+        assert!(!o.status.success() && stderr(&o).contains(message), "{arguments:?}");
+    }
+}
