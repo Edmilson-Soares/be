@@ -317,7 +317,7 @@ fn clone(url: &str, version: &Wanted, commit: Option<String>, dir: &Path) -> Res
 fn unpack(url: &str, dir: &Path) -> Result<PathBuf, String> {
     let (file, files) = (dir.join("package.tar.gz"), dir.join("files"));
     std::fs::create_dir(&files).map_err(|e| e.to_string())?;
-    run(Command::new("curl").args(["-fsSL", "--proto", "=https", "-o"]).arg(&file).arg("--").arg(url))?;
+    run(Command::new("curl").args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o"]).arg(&file).arg("--").arg(url))?;
     run(Command::new("tar").arg("-xzf").arg(&file).arg("-C").arg(&files))?;
     let top: Vec<_> = std::fs::read_dir(&files).map_err(|e| e.to_string())?.flatten().collect();
     match &top[..] {
