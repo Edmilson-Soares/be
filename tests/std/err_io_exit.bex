@@ -5,10 +5,10 @@ fn main() {
     const text = "a" + "b"
     leave()
     print("never", text)
-    io.writeError("never")
+    io.system.writeError("never")
 }
 
 fn leave() {
-    io.writeError("leaving\n")
-    io.exit(1)
+    io.system.writeError("leaving\n")
+    io.system.exit(1)
 }

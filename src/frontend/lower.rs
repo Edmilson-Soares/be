@@ -1434,6 +1434,27 @@ impl FnLower<'_> {
                 self.poke(inner.ty, cell.clone(), v);
                 cell
             }
+            TKind::Bind(local, value, body) => {
+                let v = self.expr(value);
+                self.declare(Place::Local(*local), v.clone());
+                // an address was taken: the variable is in a cell
+                let held = if self.boxed.contains(local) {
+                    (Held::Temp(value.ty), self.load(*local))
+                } else {
+                    (Held::Owned(value.ty), v)
+                };
+                let mark = self.held.len();
+                self.held.push(held);
+                let result = self.expr(body);
+                self.held.truncate(mark);
+                let object = self.read(Place::Local(*local));
+                self.free(value.ty, object);
+                if self.boxed.contains(local) {
+                    let cell = self.load(*local);
+                    self.rt("be_cell_drop", &[Ty::I64], Ty::Unit, vec![cell]);
+                }
+                result
+            }
             TKind::ListNew(items) => {
                 let n = Value::ConstInt(items.len() as i64, Ty::I64);
                 let h = self.rt("be_list_new", &[Ty::I64], Ty::I64, vec![n]);

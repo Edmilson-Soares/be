@@ -1,6 +1,7 @@
 //! What a program asks of the system: files, folders, the environment and other programs.
 
 pub mod io;
+pub mod process;
 
 use std::ffi::OsString;
 use std::io::Error;

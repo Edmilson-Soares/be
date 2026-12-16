@@ -82,6 +82,7 @@ struct Opts {
     /// A library has no `main`: it can only be checked.
     library: bool,
     json: bool,
+    types: bool,
     stdin: bool,
     /// For `be test`: the function that takes the place of `main`.
     test: Option<String>,
@@ -99,7 +100,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let (mut be_opt, mut ssa, mut gvn, mut sccp, mut stats) = (false, false, false, false, false);
     let (mut no_opt, mut no_ssa) = (false, false);
     let mut target = None;
-    let (mut library, mut json, mut stdin, mut test, mut program_args) = (false, false, false, None, Vec::new());
+    let (mut library, mut json, mut types, mut stdin, mut test, mut program_args) = (false, false, false, false, None, Vec::new());
     while let Some(a) = it.next() {
         match a.as_str() {
             "-O0" => opt = 0,
@@ -114,8 +115,9 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--no-opt" => no_opt = true,
             "--stats" => stats = true,
             "--test" if cmd == "jit" => test = Some(it.next().ok_or("`--test` needs a name")?.clone()),
-            "--json" | "--stdin" | "--lib" if cmd != "check" => return Err(format!("`{a}` is only for `be check`")),
+            "--json" | "--types" | "--stdin" | "--lib" if cmd != "check" => return Err(format!("`{a}` is only for `be check`")),
             "--json" => json = true,
+            "--types" => types = true,
             "--stdin" => stdin = true,
             "--lib" => library = true,
             "--" if cmd == "run" || cmd == "jit" => program_args = it.by_ref().cloned().collect(),
@@ -154,7 +156,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         gvn,
         sccp,
     };
-    Ok(Opts { cmd, input, output, target, opt, emit, passes, stats, library, json, stdin, test, args: program_args })
+    Ok(Opts { cmd, input, output, target, opt, emit, passes, stats, library, json, types, stdin, test, args: program_args })
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
@@ -164,6 +166,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    // for editors: the text of the standard modules, with their comments
+    if args[0] == "modules" {
+        use crate::frontend::{modules::quoted, stdlib::MODULES};
+        let all: Vec<String> = MODULES.iter().map(|m| format!("{}:{}", quoted(m.name), quoted(m.source))).collect();
+        println!("{{{}}}", all.join(","));
         return ExitCode::SUCCESS;
     }
     if args[0] == "test" {
@@ -249,9 +258,12 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         None => Start::Main,
     };
     if opts.json {
-        let report = crate::frontend::diagnose(&src, &file, start);
+        let (report, types) = crate::frontend::diagnose(&src, &file, start);
         if let Some(report) = &report {
             println!("{}", report.json());
+        }
+        if opts.types {
+            println!("{types}");
         }
         return Ok(report.is_some() as u8);
     }

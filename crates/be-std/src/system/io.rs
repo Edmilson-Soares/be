@@ -9,12 +9,11 @@ use std::ffi::{c_int, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
 static TEXT: Global<Buffer> = Global::new(Buffer::new());
 static PROBLEM: Global<Buffer> = Global::new(Buffer::new());
-static STDERR: Global<Buffer> = Global::new(Buffer::new());
+pub(super) static STDERR: Global<Buffer> = Global::new(Buffer::new());
 /// The lines of a file, the names in a folder or the arguments of the program.
 static ITEMS: Global<Vec<Buffer>> = Global::new(Vec::new());
 
@@ -40,14 +39,14 @@ pub unsafe extern "C" fn be_io_item(i: i64) -> Str {
 }
 
 /// What to tell the program: `<path>: <why>`.
-struct Problem(Vec<u8>);
-type Done<T = ()> = Result<T, Problem>;
+pub(super) struct Problem(Vec<u8>);
+pub(super) type Done<T = ()> = Result<T, Problem>;
 
-fn problem(path: &[u8], why: impl AsRef<[u8]>) -> Problem {
+pub(super) fn problem(path: &[u8], why: impl AsRef<[u8]>) -> Problem {
     Problem([path, b": ", why.as_ref()].concat())
 }
 
-trait At<T> {
+pub(super) trait At<T> {
     fn at(self, path: &[u8]) -> Done<T>;
 }
 impl<T> At<T> for io::Result<T> {
@@ -57,7 +56,7 @@ impl<T> At<T> for io::Result<T> {
 }
 
 /// 1, or 0 and the problem.
-fn tell(done: Done) -> i64 {
+pub(super) fn tell(done: Done) -> i64 {
     match done {
         Ok(()) => 1,
         Err(Problem(text)) => {
@@ -67,7 +66,7 @@ fn tell(done: Done) -> i64 {
     }
 }
 
-fn set_text(text: impl AsRef<[u8]>) {
+pub(super) fn set_text(text: impl AsRef<[u8]>) {
     unsafe { TEXT.get() }.set(text);
 }
 
@@ -217,6 +216,60 @@ fn names(p: &[u8]) -> Done<Vec<Vec<u8>>> {
 pub unsafe extern "C" fn be_io_list(p: Str) -> i64 {
     ITEMS.get().clear();
     tell(names(bytes(p)).map(|names| ITEMS.get().extend(names.into_iter().map(Buffer))))
+}
+
+/// Does the name match, with `*` and `?`?
+fn matches(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|n| matches(rest, &name[n..])),
+        Some((b'?', rest)) => {
+            let first = name.iter().skip(1).take_while(|c| **c & 0xC0 == 0x80).count() + 1;
+            name.get(first..).is_some_and(|name| matches(rest, name))
+        }
+        Some((c, rest)) => name.first() == Some(c) && matches(rest, &name[1..]),
+    }
+}
+
+/// Adds what matches the parts of the pattern, inside the folder `at` ("" or with its `/`).
+fn glob(at: &[u8], parts: &[&[u8]], found: &mut Vec<Vec<u8>>) {
+    let Some((part, rest)) = parts.split_first() else { return };
+    let mut go_on = |name: &[u8]| {
+        let full = [at, name].concat();
+        if !rest.is_empty() {
+            glob(&[&full, &b"/"[..]].concat(), rest, found);
+        } else if fs::symlink_metadata(path(&full)).is_ok() {
+            found.push(full);
+        }
+    };
+    if !part.iter().any(|c| matches!(c, b'*' | b'?')) {
+        return go_on(part);
+    }
+    let names = names(if at.is_empty() { b"." } else { at }).unwrap_or_default();
+    let visible = |name: &&Vec<u8>| name[0] != b'.' || part[0] == b'.';
+    if *part != b"**" {
+        names.iter().filter(visible).filter(|n| matches(part, n)).for_each(|n| go_on(n));
+        return;
+    }
+    // no folder, and then each one: links are not followed, or it might not end
+    glob(at, if rest.is_empty() { &[b"*"] } else { rest }, found);
+    for name in names.iter().filter(visible) {
+        let full = [at, name].concat();
+        if is_own_folder(&path(&full)) {
+            glob(&[&full, &b"/"[..]].concat(), parts, found);
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn be_io_glob(pattern: Str) {
+    let pattern = bytes(pattern);
+    let (root, rest) = pattern.split_at(root_length(pattern));
+    let parts: Vec<&[u8]> = rest.split(|c| is_slash(*c)).filter(|p| !p.is_empty() && *p != b".").collect();
+    let mut found = Vec::new();
+    glob(root, &parts, &mut found);
+    found.sort();
+    found.dedup();
+    *ITEMS.get() = found.into_iter().map(Buffer).collect();
 }
 
 fn make_folders(p: &[u8]) -> Done {
@@ -381,12 +434,19 @@ pub unsafe extern "C" fn be_io_dirname(p: Str) {
 pub unsafe extern "C" fn be_io_basename(p: Str) {
     set_text(split(bytes(p)).1);
 }
-/// With the dot; a name like ".profile" has none.
+/// The name, and the extension with its dot; a name like ".profile" has none.
+fn extension(p: &[u8]) -> (&[u8], &[u8]) {
+    let last = split(p).1;
+    let dot = last.iter().rposition(|c| *c == b'.').filter(|dot| *dot > 0 && last != b"..");
+    last.split_at(dot.unwrap_or(last.len()))
+}
 #[no_mangle]
 pub unsafe extern "C" fn be_io_extname(p: Str) {
-    let last = split(bytes(p)).1;
-    let dot = last.iter().rposition(|c| *c == b'.').filter(|dot| *dot > 0 && last != b"..");
-    set_text(dot.map_or(&b""[..], |dot| &last[dot..]));
+    set_text(extension(bytes(p)).1);
+}
+#[no_mangle]
+pub unsafe extern "C" fn be_io_stem(p: Str) {
+    set_text(extension(bytes(p)).0);
 }
 
 #[no_mangle]
@@ -417,6 +477,32 @@ pub unsafe extern "C" fn be_io_real(p: Str) -> i64 {
         let plain = text.strip_prefix(b"//?/").filter(|t| cfg!(windows) && t.get(1) == Some(&b':'));
         set_text(plain.unwrap_or(&text));
     }))
+}
+
+/// The place of a path, with what exists of it resolved.
+fn resolved(p: &Path) -> Option<PathBuf> {
+    let full = std::path::absolute(p).ok()?;
+    let mut out = PathBuf::new();
+    for part in full.components() {
+        match part {
+            std::path::Component::ParentDir => drop(out.pop()),
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+        if let Ok(real) = fs::canonicalize(&out) {
+            out = real;
+        } else if fs::symlink_metadata(&out).is_ok() {
+            return None; // a link to nothing, or a cycle
+        }
+    }
+    Some(out)
+}
+#[no_mangle]
+pub unsafe extern "C" fn be_io_is_inside(base: Str, p: Str) -> i64 {
+    match (resolved(&path(bytes(base))), resolved(&path(bytes(p)))) {
+        (Some(base), Some(p)) => p.starts_with(base).into(),
+        _ => 0,
+    }
 }
 
 // ---- the program and the environment ----
@@ -487,26 +573,79 @@ pub extern "C" fn be_io_arch() -> Str {
     if cfg!(target_arch = "aarch64") { c"aarch64" } else { c"x86_64" }.as_ptr()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn be_io_read_line() -> i64 {
-    extern "C" {
-        fn getchar() -> c_int;
+static INPUT: Global<(Vec<u8>, bool)> = Global::new((Vec::new(), false));
+
+/// Would a read of the input not wait?
+fn input_ready() -> bool {
+    #[cfg(unix)]
+    unsafe {
+        let mut wanted = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // an error or the end is also an answer
+        libc::poll(&mut wanted, 1, 0) != 0
     }
-    be_flush();
-    let line = &mut TEXT.get().0;
-    line.clear();
+    #[cfg(not(unix))]
+    true
+}
+
+/// Takes from the input a part (0), a line (1) or everything (2) to `be_io_text`.
+/// 0: not here yet, 1: done, 2: the input ended.
+#[no_mangle]
+pub unsafe extern "C" fn be_io_stdin_take(what: i64) -> i64 {
+    let (held, ended) = INPUT.get();
+    // what was read before, for a part or a line, may be enough
+    let mut seen = 0;
     loop {
-        match getchar() {
-            c if c < 0 && line.is_empty() => return 0,
-            c if c < 0 || c == c_int::from(b'\n') => break,
-            0 => {}
-            c => line.push(c as u8),
+        let found = match what {
+            1 => held[seen..].iter().position(|c| *c == b'\n').map(|i| seen + i + 1),
+            // a character may have arrived only in part
+            0 => Some(match std::str::from_utf8(held) {
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                _ => held.len(),
+            })
+            .filter(|n| *n > 0),
+            _ => None,
+        };
+        seen = held.len();
+        if let Some(n) = found.or((*ended && !held.is_empty()).then_some(held.len())) {
+            let mut taken: Vec<u8> = held.drain(..n).collect();
+            if what == 1 {
+                if taken.last() == Some(&b'\n') {
+                    taken.pop();
+                }
+                if taken.last() == Some(&b'\r') {
+                    taken.pop();
+                }
+            }
+            taken.retain(|c| *c != 0);
+            set_text(taken);
+            return 1;
+        }
+        if *ended {
+            set_text(b"");
+            return 2;
+        }
+        be_flush();
+        if !input_ready() {
+            return 0;
+        }
+        let mut part = [0; 16 * 1024];
+        match io::stdin().lock().read(&mut part) {
+            Ok(n) if n > 0 => held.extend_from_slice(&part[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            _ => *ended = true,
         }
     }
-    if line.last() == Some(&b'\r') {
-        line.pop();
+}
+/// 0 the input, 1 the output, 2 the errors.
+#[no_mangle]
+pub extern "C" fn be_io_is_terminal(stream: i64) -> i64 {
+    use std::io::IsTerminal;
+    match stream {
+        0 => io::stdin().is_terminal(),
+        1 => io::stdout().is_terminal(),
+        _ => io::stderr().is_terminal(),
     }
-    1
+    .into()
 }
 #[no_mangle]
 pub unsafe extern "C" fn be_io_print(text: Str, to_error: i64) {
@@ -521,52 +660,28 @@ pub extern "C" fn be_io_exit(code: i64) {
     unsafe { libc::exit((code & 255) as c_int) }
 }
 
-// ---- other programs: be_io_command, be_io_argument for each one, be_io_run ----
-
-static COMMAND: Global<Vec<Vec<u8>>> = Global::new(Vec::new());
-static EXIT_CODE: Global<i64> = Global::new(0);
-
+/// A name with the value after it, for each variable.
 #[no_mangle]
-pub unsafe extern "C" fn be_io_command(program: Str) {
-    COMMAND.get().clear();
-    be_io_argument(program);
-}
-#[no_mangle]
-pub unsafe extern "C" fn be_io_argument(text: Str) {
-    COMMAND.get().push(bytes(text).to_vec());
-}
-#[no_mangle]
-pub unsafe extern "C" fn be_io_exit_code() -> i64 {
-    *EXIT_CODE.get()
-}
-
-fn run(command: &[Vec<u8>]) -> Done {
-    let program = &command[0];
-    let end = program.len().saturating_sub(4);
-    if cfg!(windows) && [&b".bat"[..], b".cmd"].iter().any(|e| program[end..].eq_ignore_ascii_case(e)) {
-        return Err(problem(program, "a batch file cannot receive arguments safely: run cmd with /c"));
+pub unsafe extern "C" fn be_io_environment() {
+    let items = ITEMS.get();
+    items.clear();
+    for (key, value) in std::env::vars_os() {
+        for part in [key, value] {
+            let mut item = Buffer::new();
+            item.set(part.to_string_lossy().as_bytes());
+            items.push(item);
+        }
     }
-    let o = Command::new(name(program)).args(command[1..].iter().map(|a| name(a))).stdin(Stdio::inherit()).output().at(program)?;
-    #[cfg(unix)]
-    let signal = std::os::unix::process::ExitStatusExt::signal(&o.status);
-    #[cfg(not(unix))]
-    let signal = None;
-    // as the shells do for a program that a signal ended
-    let code = o.status.code().unwrap_or(128 + signal.unwrap_or(0));
-    // what a program writes may not be text: the zero bytes are left out
-    let text = |mut t: Vec<u8>| {
-        t.retain(|c| *c != 0);
-        t
-    };
-    unsafe {
-        *EXIT_CODE.get() = code.into();
-        STDERR.get().set(text(o.stderr));
-    }
-    set_text(text(o.stdout));
-    Ok(())
 }
 #[no_mangle]
-pub unsafe extern "C" fn be_io_run() -> i64 {
-    be_flush();
-    tell(run(COMMAND.get()))
+pub unsafe extern "C" fn be_io_unset_env(key: Str) {
+    let key = bytes(key);
+    if !key.is_empty() && !key.contains(&b'=') {
+        std::env::remove_var(name(key));
+    }
+}
+/// The file of this program.
+#[no_mangle]
+pub unsafe extern "C" fn be_io_exec_path() {
+    set_text(std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default().as_bytes());
 }

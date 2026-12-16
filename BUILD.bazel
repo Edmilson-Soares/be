@@ -5,7 +5,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 rust_library(
     name = "be_lib",
     srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs"]),
-    compile_data = ["prebuilt/std.pack"] + glob(["std/*"]),  # include_str! in src/frontend and src/driver
+    compile_data = ["prebuilt/std.pack"] + glob(["std/**"]),  # include_str! in src/frontend and src/driver
     crate_name = "be",
     edition = "2021",
     deps = all_crate_deps(normal = True) + ["//crates/be-std:be_std"],

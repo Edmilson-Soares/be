@@ -3,7 +3,7 @@
 use super::ast::*;
 use super::lexer::{Part, Tok, Token};
 use crate::diag::{Diagnostic, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type R<T> = Result<T, Diagnostic>;
 
@@ -18,13 +18,15 @@ pub struct Parser {
     depth: usize,
     /// What was decided for the `?` at each position: deciding reads ahead, and nested ones repeat.
     tries: HashMap<usize, bool>,
+    /// The `?.` that were a `?` and a `.`.
+    split: HashSet<usize>,
 }
 
 const MAX_DEPTH: usize = 200;
 
 pub fn parse(toks: Vec<Token>) -> R<Program> {
-    let mut p = Parser { toks, pos: 0, depth: 0, tries: HashMap::new() };
-    let mut prog = Program { structs: Vec::new(), externs: Vec::new(), functions: Vec::new(), main: Vec::new(), imports: Vec::new(), exports: Vec::new(), standard: Vec::new() };
+    let mut p = Parser { toks, pos: 0, depth: 0, tries: HashMap::new(), split: HashSet::new() };
+    let mut prog = Program { structs: Vec::new(), externs: Vec::new(), functions: Vec::new(), main: Vec::new(), imports: Vec::new(), exports: Vec::new(), standard: Vec::new(), prelude: None, modules: Vec::new() };
     loop {
         p.semicolons();
         if p.peek() == &Tok::Eof {
@@ -302,7 +304,7 @@ impl Parser {
             return Ok((format!("map<{key},{value}>"), start.to(self.prev_span())));
         }
         let mut t = t;
-        if self.eat(".") {
+        while self.eat(".") {
             let (name, span) = self.ident()?;
             t = (format!("{}.{name}", t.0), t.1.to(span));
         }
@@ -330,7 +332,8 @@ impl Parser {
 
     /// After a call, `?` propagates the error, unless it opens a `?:`.
     fn is_try(&mut self) -> bool {
-        if self.is("?.") {
+        // the parser may read the same place twice
+        if self.is("?.") || self.split.contains(&self.pos) {
             return true;
         }
         if !self.is("?") {
@@ -843,7 +846,7 @@ impl Parser {
                     out.push(match part {
                         Part::Lit(s) => Expr { kind: ExprKind::Str(s), span },
                         Part::Code(toks) => {
-                            let mut p = Parser { toks, pos: 0, depth: self.depth, tries: HashMap::new() };
+                            let mut p = Parser { toks, pos: 0, depth: self.depth, tries: HashMap::new(), split: HashSet::new() };
                             let e = p.expr()?;
                             if p.peek() != &Tok::Eof {
                                 return p.error("`${...}` takes exactly one expression");
@@ -862,7 +865,7 @@ impl Parser {
             Tok::Ident(s) if s == "new" => {
                 self.bump();
                 let (mut name, _) = self.ident()?;
-                if self.eat(".") {
+                while self.eat(".") {
                     name = format!("{name}.{}", self.ident()?.0);
                 }
                 let args = if self.is("(") && !self.nl() { self.arguments()? } else { Vec::new() };
@@ -938,8 +941,9 @@ impl Parser {
         loop {
             let call = matches!(r.kind, ExprKind::Call(..) | ExprKind::MethodCall(..));
             if call && !self.nl() && self.is_try() {
-                if self.is("?.") {
+                if self.is("?.") || self.split.contains(&self.pos) {
                     self.toks[self.pos].tok = Tok::Punct(".");
+                    self.split.insert(self.pos);
                 } else {
                     self.bump();
                 }

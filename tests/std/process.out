@@ -1,0 +1,14 @@
+false 3 out err
+before direct
+0
+from the shell
+5
+[given, two words]
+false true first
+true true
+true false
+true
+1 1
+unset
+no/such/folder: no such folder
+true

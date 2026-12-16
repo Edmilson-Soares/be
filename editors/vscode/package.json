@@ -1,8 +1,8 @@
 {
   "name": "be-lang",
   "displayName": "BÊ",
-  "description": "BÊ language support: highlighting, errors while typing (be check), run and build, outline, definitions, completion and snippets.",
-  "version": "0.2.0",
+  "description": "BÊ language support: highlighting, errors while typing (be check), run and build, types, completion and documentation of the standard modules, signatures, outline, definitions and snippets.",
+  "version": "0.3.0",
   "publisher": "microaitec",
   "license": "MIT",
   "icon": "images/icon.png",

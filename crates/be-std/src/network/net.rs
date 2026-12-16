@@ -515,6 +515,19 @@ pub unsafe extern "C" fn be_net_send(id: i64, address: Str, data: Str) -> i64 {
     tell(send(id, &text(address), bytes(data)))
 }
 
+/// A socket that only talks with one address.
+#[no_mangle]
+pub unsafe extern "C" fn be_net_udp_connect(address: Str) -> i64 {
+    let address = text(address);
+    let connected = |a: &SocketAddr| {
+        let s = new_socket(a, Type::DGRAM)?;
+        s.connect(&(*a).into())?;
+        s.set_nonblocking(true)?;
+        Ok(s)
+    };
+    tell(parse(&address, false).and_then(|all| first_good(&address, &all, |a| connected(a).map_err(|e| problem(&address, &e)))))
+}
+
 #[no_mangle]
 pub extern "C" fn be_net_receive(id: i64) -> i64 {
     count_operation();

@@ -200,6 +200,10 @@ pub struct Program {
     pub exports: Vec<Export>,
     /// The text that belongs to the standard modules, in the linked program.
     pub standard: Vec<Span>,
+    /// The number of the module `be:prelude`, if the program may need it.
+    pub prelude: Option<usize>,
+    /// The file of each module: `x$m2` is from the third one.
+    pub modules: Vec<String>,
 }
 
 /// `import d from "p"`, `import * as n from "p"`, `import { a, b as c } from "p"`.

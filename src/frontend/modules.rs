@@ -8,6 +8,7 @@ use super::ast::*;
 use super::{check, lexer, parser, stdlib};
 use crate::diag::{Diagnostic, Span};
 use crate::driver::canonicalize;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -34,19 +35,22 @@ pub struct Report {
     pub note: Option<String>,
 }
 
+/// A text in JSON.
+pub fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
 impl Report {
     pub fn json(&self) -> String {
-        let text = |s: &str| {
-            let mut out = String::from("\"");
-            for c in s.chars() {
-                match c {
-                    '"' | '\\' => out.extend(['\\', c]),
-                    c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
-                    c => out.push(c),
-                }
-            }
-            out + "\""
-        };
+        let text = quoted;
         format!(
             "{{\"file\":{},\"line\":{},\"column\":{},\"endLine\":{},\"endColumn\":{},\"message\":{},\"note\":{}}}",
             text(&self.file),
@@ -87,6 +91,26 @@ impl Sources {
         let s = self.0.iter().rev().find(|s| s.base <= span.start).unwrap_or(&self.0[0]);
         let before = &s.src.as_bytes()[..(span.start - s.base).min(s.src.len())];
         format!("{}:{}", s.path, before.iter().filter(|b| **b == b'\n').count() + 1)
+    }
+
+    /// The types of the names in the first file, for editors: where each one is, and its type.
+    pub fn types(&self, seen: &[(String, Span, String)], modules: &[String]) -> String {
+        let own = &self.0[0];
+        let mut lines = vec![0];
+        lines.extend(own.src.match_indices('\n').map(|(i, _)| i + 1));
+        // a function is checked for each use: the last one stays
+        let found: std::collections::BTreeMap<usize, (&str, &str)> =
+            seen.iter().filter(|s| s.1.start <= own.src.len()).map(|(name, span, ty)| (span.start, (name.as_str(), ty.as_str()))).collect();
+        let names: Vec<String> = found
+            .into_iter()
+            .map(|(at, (name, ty))| {
+                let line = lines.partition_point(|l| *l <= at);
+                let before = own.src.get(lines[line - 1]..at).unwrap_or_default();
+                format!("[{},{},{},{}]", quoted(&demangle(name)), line, before.encode_utf16().count() + 1, quoted(ty))
+            })
+            .collect();
+        let modules: Vec<String> = modules.iter().map(|m| quoted(m)).collect();
+        format!("{{\"types\":[{}],\"modules\":[{}]}}", names.join(","), modules.join(","))
     }
 
     pub fn render(&self, d: &Diagnostic) -> String {
@@ -141,7 +165,7 @@ struct Symbol {
 }
 
 /// What an imported name refers to.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Binding {
     Symbol(Symbol),
     Namespace(usize),
@@ -149,7 +173,9 @@ enum Binding {
 
 struct Module {
     program: Program,
-    exports: HashMap<String, Symbol>,
+    standard: bool,
+    path: String,
+    exports: HashMap<String, Binding>,
 }
 
 /// An installed package: `import` finds it by name.
@@ -189,6 +215,8 @@ struct Loader<'a> {
     seen: HashMap<PathBuf, Option<usize>>,
     /// For each module, the module of each `from "..."` in source order.
     targets: Vec<HashMap<String, usize>>,
+    /// Some module uses the methods of `be:prelude`.
+    methods: bool,
 }
 
 /// Reads the entry and everything it imports.
@@ -220,14 +248,39 @@ pub fn load(src: &str, file: &str, start: Start, locate: Locate, sources: &mut S
         // the others are like other programs: they may use `?`, which only `main` can
         program.functions.retain(|f| !f.name.starts_with(TEST_PREFIX));
     }
-    if program.imports.is_empty() && program.exports.is_empty() {
+    let methods = uses_methods(src, sources.0[entry].base);
+    if program.imports.is_empty() && program.exports.is_empty() && !methods {
         return Ok(program);
     }
-    let mut loader = Loader { locate, roots: Vec::new(), sources, modules: Vec::new(), seen: HashMap::new(), targets: Vec::new() };
+    let mut loader = Loader { locate, roots: Vec::new(), sources, modules: Vec::new(), seen: HashMap::new(), targets: Vec::new(), methods };
     let canonical = canonicalize(Path::new(file)).unwrap_or_else(|_| PathBuf::from(file));
     loader.seen.insert(canonical.clone(), None);
-    loader.module(program, entry, &canonical)?;
-    link(loader.modules, loader.targets, loader.sources)
+    let main = loader.module(program, entry, &canonical)?;
+    let mut prelude = None;
+    if loader.methods {
+        let module = stdlib::find(stdlib::PRELUDE).expect("it is in the list");
+        let source = loader.sources.add(module.name.into(), module.source.into());
+        let parsed = parse(loader.sources, source)?;
+        prelude = Some(loader.module(parsed, source, Path::new(module.name))?);
+    }
+    link(loader.modules, loader.targets, loader.sources, main, prelude)
+}
+
+/// Does the text have a call to a method of `be:prelude`?
+fn uses_methods(src: &str, base: usize) -> bool {
+    use lexer::{Part, Tok};
+    fn any(tokens: &[lexer::Token]) -> bool {
+        let template = |t: &lexer::Token| match &t.tok {
+            Tok::Template(parts) => parts.iter().any(|p| matches!(p, Part::Code(inner) if any(inner))),
+            _ => false,
+        };
+        tokens.iter().any(template)
+            || tokens.windows(2).any(|w| match &w[1].tok {
+                Tok::Ident(name) => w[0].tok == Tok::Punct(".") && stdlib::METHODS.contains(&name.as_str()),
+                _ => false,
+            })
+    }
+    lexer::lex_at(src, base).is_ok_and(|tokens| any(&tokens))
 }
 
 /// The program starts in `fn main()`: its body becomes the last block of the entry file.
@@ -252,8 +305,8 @@ fn take_main(p: &mut Program, name: &str, base: usize) -> R<Stmt> {
 fn parse(sources: &Sources, i: usize) -> R<Program> {
     let s = &sources.0[i];
     let program = parser::parse(lexer::lex_at(&s.src, s.base)?)?;
-    let own = stdlib::find(&s.path).map(|m| m.prefix);
-    match program.externs.iter().find(|f| f.name.starts_with("be_") && own.is_none_or(|prefix| !f.name.starts_with(prefix))) {
+    let standard = stdlib::find(&s.path).is_some();
+    match program.externs.iter().find(|f| f.name.starts_with("be_") && !standard) {
         Some(f) => fail(format!("'{}' is already declared or reserved", f.name), f.span),
         None => Ok(program),
     }
@@ -291,6 +344,8 @@ impl Loader<'_> {
                     let shown = if is_path(&spec) { display_path(&self.sources.0[source].path, &spec) } else { file.display().to_string() };
                     let next = self.sources.add(shown, text);
                     let parsed = parse(self.sources, next)?;
+                    let s = &self.sources.0[next];
+                    self.methods |= uses_methods(&s.src, s.base);
                     if let Some(f) = parsed.functions.iter().find(|f| f.name == "main") {
                         return fail("only the program has a 'main' function: an imported module only has declarations", f.span);
                     }
@@ -301,7 +356,9 @@ impl Loader<'_> {
             targets.insert(spec, index);
         }
         let index = self.modules.len();
-        self.modules.push(Module { program, exports: HashMap::new() });
+        let shown = self.sources.0[source].path.clone();
+        let standard = stdlib::find(&shown).is_some();
+        self.modules.push(Module { program, standard, path: shown, exports: HashMap::new() });
         self.targets.push(targets);
         self.seen.insert(path.to_path_buf(), Some(index));
         Ok(index)
@@ -392,7 +449,7 @@ fn declared(p: &Program, m: usize) -> R<HashMap<String, Symbol>> {
     Ok(out)
 }
 
-fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources: &Sources) -> R<Program> {
+fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources: &Sources, entry: usize, prelude: Option<usize>) -> R<Program> {
     let mut all = Program {
         structs: Vec::new(),
         externs: Vec::new(),
@@ -401,9 +458,12 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
         imports: Vec::new(),
         exports: Vec::new(),
         standard: sources.0.iter().filter(|s| stdlib::find(&s.path).is_some()).map(|s| Span::new(s.base, s.base + s.src.len())).collect(),
+        prelude,
+        modules: modules.iter().map(|m| m.path.clone()).collect(),
     };
     let mut externs: HashMap<String, String> = HashMap::new();
     let mut mains: Vec<Vec<Stmt>> = Vec::new();
+    let (mut roots, mut inner) = (HashSet::new(), HashMap::<String, HashSet<String>>::new());
     // dependencies are always resolved before whoever imports them
     for m in 0..modules.len() {
         let own = declared(&modules[m].program, m)?;
@@ -420,7 +480,7 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
             if let Some((name, span)) = &import.default {
                 // as in Fogu: the `export default`, or the whole module if there is none
                 let b = match exports.get("default") {
-                    Some(s) => Binding::Symbol(s.clone()),
+                    Some(b) => b.clone(),
                     None => Binding::Namespace(from),
                 };
                 bind(name, b, *span)?;
@@ -429,14 +489,14 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
                 bind(name, Binding::Namespace(from), *span)?;
             }
             for (name, alias, span) in &import.names {
-                let Some(s) = exports.get(name) else {
-                    return fail(format!("'{name}' is not exported by '{}'", import.path), *span);
+                let Some(b) = exports.get(name) else {
+                    return Err(missing(format!("'{name}' is not exported by '{}'", import.path), name, &modules, from, *span));
                 };
-                if s.kind == Kind::Let {
+                if matches!(b, Binding::Symbol(s) if s.kind == Kind::Let) {
                     return Err(Diagnostic::new(format!("'{name}' is a 'let' in '{}': it cannot be imported by name", import.path), *span)
                         .with_note(format!("import the module and read it as m.{name}")));
                 }
-                bind(alias, Binding::Symbol(s.clone()), *span)?;
+                bind(alias, b.clone(), *span)?;
             }
         }
         modules[m].exports = exports_of(&modules, &targets, m, &own, &imports)?;
@@ -447,9 +507,19 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
             test: targets[m].get(stdlib::TEST).copied(),
             sources,
             scopes: Vec::new(),
+            uses: RefCell::default(),
         };
         let mut p = modules[m].program.clone();
-        r.program(&mut p)?;
+        let uses = r.program(&mut p)?;
+        // of the standard modules, only what is used goes into the program; the checker looks for the
+        // functions of the prelude by itself
+        if modules[m].standard && prelude != Some(m) {
+            for (name, names) in uses {
+                inner.entry(name).or_default().extend(names);
+            }
+        } else {
+            roots.extend(uses.into_iter().flat_map(|(name, names)| names.into_iter().chain([name])));
+        }
         for e in p.externs {
             // the same `extern` in two modules is the same C function
             let signature = format!(
@@ -470,9 +540,17 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
         all.functions.extend(p.functions);
         mains.push(p.main);
     }
-    // the entry was the last one to be loaded
-    let entry = modules.len() - 1;
     splice(entry, &modules, &targets, &mut mains, &mut vec![false; modules.len()], &mut all.main);
+    let standard: HashSet<String> = inner.keys().cloned().collect();
+    let reached = reachable(roots, inner);
+    let keep = |name: &str| reached.contains(name) || !standard.contains(name);
+    all.structs.retain(|s| keep(&s.name));
+    all.functions.retain(|f| keep(&f.name));
+    all.externs.retain(|f| keep(&f.name));
+    all.main.retain(|s| {
+        let names = variables(s);
+        names.is_empty() || names.into_iter().any(keep)
+    });
     Ok(all)
 }
 
@@ -505,15 +583,16 @@ fn exports_of(
     m: usize,
     own: &HashMap<String, Symbol>,
     imports: &HashMap<String, Binding>,
-) -> R<HashMap<String, Symbol>> {
-    let mut out: HashMap<String, Symbol> = HashMap::new();
+) -> R<HashMap<String, Binding>> {
+    let mut out: HashMap<String, Binding> = HashMap::new();
     let mut star = Vec::new();
     for e in &modules[m].program.exports {
         match e {
             Export::Local { name, exported, span } => {
                 let symbol = match (own.get(name), imports.get(name)) {
-                    (Some(s), _) | (None, Some(Binding::Symbol(s))) => s.clone(),
-                    (None, Some(Binding::Namespace(_))) => return fail("a whole module cannot be exported: use 'export * from'", *span),
+                    (Some(s), _) => Binding::Symbol(s.clone()),
+                    // a whole module too: then `m.name.x`
+                    (None, Some(b)) => b.clone(),
                     (None, None) => return fail(format!("cannot export '{name}': it is not defined"), *span),
                 };
                 if out.insert(exported.clone(), symbol).is_some() {
@@ -549,6 +628,40 @@ fn exports_of(
     Ok(out)
 }
 
+/// The error of a name that a module does not export, with where it is if one of its modules has it.
+fn missing(message: String, name: &str, modules: &[Module], m: usize, span: Span) -> Diagnostic {
+    let inside = |b: &Binding| matches!(b, Binding::Namespace(inner) if modules[*inner].exports.contains_key(name));
+    let mut places: Vec<_> = modules[m].exports.iter().filter(|(_, b)| inside(b)).map(|(ns, _)| format!("'{ns}.{name}'")).collect();
+    places.sort();
+    let error = Diagnostic::new(message, span);
+    if places.is_empty() { error } else { error.with_note(format!("it has {}", places.join(" and "))) }
+}
+
+/// What each declaration refers to; the statements that declare nothing have no name.
+type Uses = Vec<(String, HashSet<String>)>;
+
+/// The top-level variables that a statement declares.
+fn variables(s: &Stmt) -> Vec<&str> {
+    match &s.kind {
+        StmtKind::Let { name, .. } => vec![name],
+        StmtKind::LetPair { value, error, .. } => vec![value, error],
+        _ => Vec::new(),
+    }
+}
+
+/// Everything that the program reaches from `roots`.
+fn reachable(roots: HashSet<String>, uses: HashMap<String, HashSet<String>>) -> HashSet<String> {
+    let mut pending: Vec<String> = roots.into_iter().collect();
+    let mut found = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if let Some(more) = uses.get(&name) {
+            pending.extend(more.iter().filter(|n| !found.contains(*n)).cloned());
+        }
+        found.insert(name);
+    }
+    found
+}
+
 /// Rewrites the names of a module, respecting the local variables that shadow them.
 struct Resolver<'a> {
     own: &'a HashMap<String, Symbol>,
@@ -559,6 +672,8 @@ struct Resolver<'a> {
     sources: &'a Sources,
     /// Empty at the top level of the module: there a `let` declares a symbol, not a local.
     scopes: Vec<HashSet<String>>,
+    /// The symbols that the declaration being resolved refers to.
+    uses: RefCell<HashSet<String>>,
 }
 
 impl Resolver<'_> {
@@ -584,7 +699,16 @@ impl Resolver<'_> {
         if self.is_local(name) {
             return None;
         }
-        self.own.get(name).map(|s| Binding::Symbol(s.clone())).or_else(|| self.imports.get(name).cloned())
+        self.global(name)
+    }
+
+    /// The same, where there are no local names.
+    fn global(&self, name: &str) -> Option<Binding> {
+        let found = self.own.get(name).map(|s| Binding::Symbol(s.clone())).or_else(|| self.imports.get(name).cloned());
+        if let Some(Binding::Symbol(s)) = &found {
+            self.uses.borrow_mut().insert(s.target.clone());
+        }
+        found
     }
 
     fn name(&self, name: &mut String, span: Span) -> R<()> {
@@ -607,13 +731,34 @@ impl Resolver<'_> {
         Ok(())
     }
 
-    /// `ns.name`, if `object` is an imported module.
+    /// The module that `object` is, as `io` or `io.fs`, and how it is written.
+    fn module(&self, object: &Expr) -> Option<(usize, String)> {
+        match &object.kind {
+            ExprKind::Var(name) => match self.symbol(name) {
+                Some(Binding::Namespace(m)) => Some((m, name.clone())),
+                _ => None,
+            },
+            ExprKind::Field(outer, name) => {
+                let (m, path) = self.module(outer)?;
+                match self.modules[m].exports.get(name) {
+                    Some(Binding::Namespace(inner)) => Some((*inner, format!("{path}.{name}"))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `ns.name`, if `object` is a module.
     fn member(&self, object: &Expr, name: &str, span: Span) -> R<Option<Symbol>> {
-        let ExprKind::Var(ns) = &object.kind else { return Ok(None) };
-        let Some(Binding::Namespace(m)) = self.symbol(ns) else { return Ok(None) };
+        let Some((m, ns)) = self.module(object) else { return Ok(None) };
         match self.modules[m].exports.get(name) {
-            Some(s) => Ok(Some(s.clone())),
-            None => fail(format!("'{name}' is not exported by the module '{ns}'"), span),
+            Some(Binding::Symbol(s)) => {
+                self.uses.borrow_mut().insert(s.target.clone());
+                Ok(Some(s.clone()))
+            }
+            Some(Binding::Namespace(_)) => fail(format!("'{ns}.{name}' is a module: use '{ns}.{name}.name'"), span),
+            None => Err(missing(format!("'{name}' is not exported by the module '{ns}'"), name, self.modules, m, span)),
         }
     }
 
@@ -632,15 +777,17 @@ impl Resolver<'_> {
             let n = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
             let word = &rest[..n];
             rest = &rest[n..];
-            if let Some((ns, name)) = word.split_once('.') {
-                let object = Expr { kind: ExprKind::Var(ns.to_string()), span };
+            if let Some((ns, name)) = word.rsplit_once('.') {
+                let mut parts = ns.split('.').map(str::to_string);
+                let first = Expr { kind: ExprKind::Var(parts.next().unwrap_or_default()), span };
+                let object = parts.fold(first, |object, part| Expr { kind: ExprKind::Field(Box::new(object), part), span });
                 match self.member(&object, name, span)? {
                     Some(s) if s.kind == Kind::Struct => out.push_str(&s.target),
                     Some(_) => return fail(format!("'{word}' is not a type"), span),
                     None => return fail(format!("'{ns}' is not an imported module"), span),
                 }
             } else {
-                match self.own.get(word).cloned().map(Binding::Symbol).or_else(|| self.imports.get(word).cloned()) {
+                match self.global(word) {
                     Some(Binding::Symbol(s)) if s.kind == Kind::Struct => out.push_str(&s.target),
                     _ => out.push_str(word),
                 }
@@ -650,7 +797,9 @@ impl Resolver<'_> {
         Ok(())
     }
 
-    fn program(&mut self, p: &mut Program) -> R<()> {
+    /// Also says what each declaration refers to: the name of the declaration, and those names.
+    fn program(&mut self, p: &mut Program) -> R<Uses> {
+        let mut all = Uses::new();
         for s in &mut p.structs {
             s.name = self.own[&s.name].target.clone();
             for f in &mut s.fields {
@@ -664,10 +813,12 @@ impl Resolver<'_> {
             for f in s.ctor.iter_mut().chain(&mut s.methods) {
                 self.function(f, true)?;
             }
+            all.push((s.name.clone(), self.uses.take()));
         }
         for f in &mut p.functions {
             f.name = self.own[&f.name].target.clone();
             self.function(f, false)?;
+            all.push((f.name.clone(), self.uses.take()));
         }
         for f in &mut p.externs {
             for param in &mut f.params {
@@ -678,11 +829,18 @@ impl Resolver<'_> {
             if let Some(t) = &mut f.ret {
                 self.ty(t)?;
             }
+            all.push((f.name.clone(), self.uses.take()));
         }
         for s in &mut p.main {
             self.stmt(s)?;
+            let uses = self.uses.take();
+            let names = variables(s);
+            if names.is_empty() {
+                all.push((String::new(), uses.clone()));
+            }
+            all.extend(names.into_iter().map(|n| (n.to_string(), uses.clone())));
         }
-        Ok(())
+        Ok(all)
     }
 
     fn function(&mut self, f: &mut Function, method: bool) -> R<()> {

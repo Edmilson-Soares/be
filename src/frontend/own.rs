@@ -751,6 +751,13 @@ impl Func<'_> {
                 self.part_address(o, e.ty, span)?;
             }
             TKind::TempRef(v) => self.expr(v, Mode::Borrow)?,
+            TKind::Bind(local, v, body) => {
+                self.expr(v, Mode::Consume)?;
+                self.state.moved.remove(local);
+                self.expr(body, mode)?;
+                self.borrowed.remove(local);
+                self.borrowed_mut.remove(local);
+            }
             TKind::Nil => {}
             TKind::Some(a) => self.expr(a, mode)?,
             TKind::MakeChan(a) | TKind::Recv(a) | TKind::Close(a) => self.expr(a, Mode::Borrow)?,
@@ -909,7 +916,7 @@ pub fn contains(e: &TExpr, hit: &dyn Fn(&TKind) -> bool) -> bool {
     match &e.kind {
         TKind::Neg(a) | TKind::Not(a) | TKind::Convert(a) | TKind::Len(a) | TKind::Deref(a) => contains(a, hit),
         TKind::Field(a, _) | TKind::FieldAddr(a, _) | TKind::Pop(a) | TKind::TempRef(a) => contains(a, hit),
-        TKind::Index(a, b) | TKind::IndexAddr(a, b) | TKind::Push(a, b) | TKind::Contains(a, b) => contains(a, hit) || contains(b, hit),
+        TKind::Index(a, b) | TKind::IndexAddr(a, b) | TKind::Push(a, b) | TKind::Contains(a, b) | TKind::Bind(_, a, b) => contains(a, hit) || contains(b, hit),
         TKind::ListNew(v) => v.iter().any(|a| contains(a, hit)),
         TKind::MapNew(v) => v.iter().any(|(k, a)| contains(k, hit) || contains(a, hit)),
         TKind::MapGet(a, b, c) => contains(a, hit) || contains(b, hit) || contains(c, hit),

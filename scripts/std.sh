@@ -1,6 +1,7 @@
 #!/bin/sh
 # Compiles crates/be-std for the targets of `be build` and leaves prebuilt/std.pack, which goes inside the compiler.
 # usage: scripts/std.sh          this machine and the other targets that rustup has
+#        scripts/std.sh --host   only this machine, which is quicker
 #        scripts/std.sh --all    every target, as in the downloads (rustup adds what is missing)
 #        scripts/std.sh --ready  it is already there (CI makes it once for every system)
 set -eu
@@ -14,6 +15,8 @@ if [ "${1:-}" = --ready ]; then
 elif [ "${1:-}" = --all ]; then
     rustup target add $all
     targets=$all
+elif [ "${1:-}" = --host ]; then
+    targets=$(rustc -vV | sed -n 's/^host: //p')
 else
     targets=
     for t in $all; do

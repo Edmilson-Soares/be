@@ -1,7 +1,7 @@
 import * as net from "be:net"
 
 // one task per connection
-fn serve(server: net.Listener, log: chan<String>) {
+fn serve(server: net.tcp.Server, log: chan<String>) {
     while true {
         const conn, err = server.accept()
         if err {
@@ -12,7 +12,7 @@ fn serve(server: net.Listener, log: chan<String>) {
     }
 }
 
-fn echo(conn: net.Stream) {
+fn echo(conn: net.tcp.Stream) {
     while true {
         const line, err = conn.readLine()
         if err { break }
@@ -24,7 +24,7 @@ fn echo(conn: net.Stream) {
 }
 
 fn client(address: String, n: int, done: chan<String>) {
-    const c, err = net.tcpConnect(address)
+    const c, err = net.tcp.connect(address)
     if err { done <- "failed" return }
     let last = ""
     for i in 0..20 {
@@ -39,12 +39,12 @@ fn client(address: String, n: int, done: chan<String>) {
 }
 
 fn main() {
-    const server = net.tcpListen("127.0.0.1:0")?
+    const server = net.tcp.server("127.0.0.1:0")?
     const address = server.addr()
     const log = chan<String>(1)
     be serve(server.share(), log)
 
-    const c = net.tcpConnect(address)?
+    const c = net.tcp.connect(address)?
     print(c.peer() == address, c.isOpen())
     c.write("one\r\ntwo\nolá")?
     c.finish()
@@ -66,7 +66,7 @@ fn main() {
     print(good)
 
     // a wait with a limit, and one that another task ends
-    const quiet = net.tcpConnect(address)?
+    const quiet = net.tcp.connect(address)?
     quiet.setTimeout(20)
     const _, late = quiet.read()
     print(late)
@@ -76,10 +76,10 @@ fn main() {
     print(ended)
 
     // more than the system keeps: the writer waits for the reader
-    const big = net.tcpListen("127.0.0.1:0")?
+    const big = net.tcp.server("127.0.0.1:0")?
     const sizes = chan<int>()
     be receive(big.share(), sizes)
-    const sender = net.tcpConnect(big.addr())?
+    const sender = net.tcp.connect(big.addr())?
     let block = "0123456789abcdef"
     for i in 0..12 { block = block + block }
     for i in 0..40 { sender.write(block)? }
@@ -88,18 +88,24 @@ fn main() {
 
     server.close()
     print(<-log)
-    const _, refused = net.tcpConnect(address)
+    const _, refused = net.tcp.connect(address)
     print(refused != nil)
     for wrong in ["", "localhost", "127.0.0.1:99999", "127.0.0.1:x", "::1:80", ":80"] {
-        const _, err = net.tcpConnect(wrong)
+        const _, err = net.tcp.connect(wrong)
         print(err)
     }
 
-    const a = net.udpBind("127.0.0.1:0")?
-    const b = net.udpBind("127.0.0.1:0")?
+    const a = net.udp.server("127.0.0.1:0")?
+    const b = net.udp.server("127.0.0.1:0")?
     a.sendTo(b.addr(), "hello udp")?
     const p = b.receive()?
     print(p.text, p.sender == a.addr())
+    const one = net.udp.connect(b.addr())?
+    one.send("from one")?
+    const q = b.receive()?
+    b.sendTo(q.sender, "back to one")?
+    const answer = one.receive()?
+    print(q.text, answer.text, answer.sender == one.peer(), q.sender == one.addr())
     b.setTimeout(20)
     const _, none = b.receive()
     print(none)
@@ -111,11 +117,11 @@ fn main() {
     print(unknown != nil)
 }
 
-fn closeSoon(s: net.Stream) {
+fn closeSoon(s: net.tcp.Stream) {
     select { case <-timeout(10): s.close() }
 }
 
-fn receive(server: net.Listener, sizes: chan<int>) {
+fn receive(server: net.tcp.Server, sizes: chan<int>) {
     const conn, err = server.accept()
     if err { sizes <- -1 return }
     let total = 0

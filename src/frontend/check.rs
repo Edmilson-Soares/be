@@ -314,6 +314,8 @@ pub enum TKind {
     ListNew(Vec<TExpr>),
     /// Borrow of a temporary, freed after the call that receives it.
     TempRef(Box<TExpr>),
+    /// Holds a temporary in a hidden local while the second expression uses it.
+    Bind(usize, Box<TExpr>, Box<TExpr>),
     Index(Box<TExpr>, Box<TExpr>),
     IndexAddr(Box<TExpr>, Box<TExpr>),
     Push(Box<TExpr>, Box<TExpr>),
@@ -462,6 +464,7 @@ struct Frame {
 
 struct Checker<'a> {
     prog: &'a Program,
+    seen: &'a super::Seen,
     hints: HashMap<(usize, Vec<Type>), Type>,
     instances: HashMap<(usize, Vec<Type>), usize>,
     functions: Vec<TFunction>,
@@ -493,7 +496,7 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name) || (name != "bool" && type_from_name(name).is_some())
 }
 
-pub fn check(source: &Program) -> R<TProgram> {
+pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
     let mut type_names = HashSet::new();
     for st in &source.structs {
         if is_builtin(&st.name) || st.name == "bool" || st.name == "String" || !type_names.insert(st.name.as_str()) {
@@ -550,8 +553,10 @@ pub fn check(source: &Program) -> R<TProgram> {
     let mut hints = HashMap::new();
     let mut promoted = Vec::new();
     for _ in 0..16 {
+        notes.types.borrow_mut().clear();
         let mut c = Checker {
             prog,
+            seen: notes,
             hints: hints.clone(),
             instances: HashMap::new(),
             functions: Vec::new(),
@@ -1197,6 +1202,7 @@ impl<'a> Checker<'a> {
         for (p, ty) in f.params.iter().zip(&key.1) {
             let place = Place::Local(fr.locals.len());
             fr.locals.push((p.name.clone(), *ty));
+            self.note(&p.name, p.span, *ty);
             fr.scopes[0].insert(p.name.clone(), Var { place, ty: *ty, mutable: true, decl: None });
         }
         let mut body = self.stmts(&mut fr, &f.body)?;
@@ -1296,7 +1302,13 @@ impl<'a> Checker<'a> {
             Place::Local(fr.locals.len() - 1)
         };
         fr.scopes.last_mut().unwrap().insert(name.to_string(), Var { place, ty, mutable, decl: None });
+        self.note(name, span, ty);
         Ok(place)
+    }
+
+    /// For the editors.
+    fn note(&self, name: &str, span: Span, ty: Type) {
+        self.seen.types.borrow_mut().push((name.to_string(), span, ty.name()));
     }
 
     fn lookup(&self, fr: &Frame, name: &str, span: Span) -> R<Var> {
@@ -1308,11 +1320,13 @@ impl<'a> Checker<'a> {
                         return fail(format!("'{name}' is only valid after checking '{error}'"), span);
                     }
                 }
+                self.note(name, span, v.ty);
                 return Ok(*v);
             }
         }
         if fr.in_function {
             if let Some(v) = self.global_names.get(name) {
+                self.note(name, span, v.ty);
                 return Ok(*v);
             }
         }
@@ -2194,6 +2208,104 @@ impl<'a> Checker<'a> {
         Ok(to)
     }
 
+    /// What a field, an index or a method is taken from. A temporary goes to a hidden local, which
+    /// `binds` keeps for `release`: `f()?.size`, `a.b().c()`.
+    fn object(&mut self, fr: &mut Frame, e: &Expr, binds: &mut Vec<(usize, TExpr)>) -> R<TExpr> {
+        let v = match &e.kind {
+            ExprKind::Field(object, field) => self.field_of(fr, object, field, e.span, binds)?,
+            ExprKind::Index(object, index) => self.index_of(fr, object, index, e.span, binds)?,
+            _ => self.value(fr, e)?,
+        };
+        let holds = matches!(v.ty, Type::Struct(..) | Type::Map(..)) || v.ty.element().is_some();
+        if !holds || is_place(&v) {
+            return Ok(v);
+        }
+        let (local, ty, span) = (fr.locals.len(), v.ty, v.span);
+        fr.locals.push(("$temporary".into(), ty));
+        binds.push((local, v));
+        Ok(TExpr { kind: TKind::Load(Place::Local(local)), ty, span })
+    }
+
+    /// The value of an expression that used the temporaries in `binds`, which end here.
+    fn release(&self, v: TExpr, binds: Vec<(usize, TExpr)>) -> R<TExpr> {
+        if binds.is_empty() {
+            return Ok(v);
+        }
+        let span = v.span;
+        let mut v = v;
+        if is_place(&v) {
+            // the part ends with the whole: what is left is a copy
+            v = match v.ty {
+                t if t.is_text() => owned(v),
+                Type::Chan(_) => TExpr { ty: v.ty, kind: TKind::CloneOpt(Box::new(v)), span },
+                Type::Optional(t) if !t.is_owned() || *t == Type::String => {
+                    TExpr { ty: v.ty, kind: TKind::CloneOpt(Box::new(v)), span }
+                }
+                t if t.is_compound() || t.is_owned() => {
+                    return fail(format!("this {} belongs to a temporary value: bind that value to a variable before using it", t.name()), span)
+                }
+                _ => v,
+            };
+        }
+        for (local, value) in binds.into_iter().rev() {
+            v = TExpr { ty: v.ty, kind: TKind::Bind(local, Box::new(value), Box::new(v)), span };
+        }
+        Ok(v)
+    }
+
+    fn field_of(&mut self, fr: &mut Frame, object: &Expr, field: &str, span: Span, binds: &mut Vec<(usize, TExpr)>) -> R<TExpr> {
+        let obj = self.object(fr, object, binds)?;
+        if obj.ty == Type::Error {
+            if field != "message" {
+                return fail("an error only has '.message'", span);
+            }
+            return Ok(TExpr { kind: TKind::ErrorMessage(Box::new(obj)), ty: Type::Str, span });
+        }
+        let (obj, id) = self.as_struct(obj, object.span)?;
+        let (index, ty) = self.field(id, field, span)?;
+        Ok(TExpr { kind: TKind::Field(Box::new(obj), index), ty, span })
+    }
+
+    fn index_of(&mut self, fr: &mut Frame, object: &Expr, index: &Expr, span: Span, binds: &mut Vec<(usize, TExpr)>) -> R<TExpr> {
+        let obj = self.object(fr, object, binds)?;
+        let (obj, key, elem) = self.as_indexable(obj, object.span)?;
+        let at = self.value_as(fr, index, key)?;
+        Ok(TExpr { kind: TKind::Index(Box::new(obj), Box::new(at)), ty: elem, span })
+    }
+
+    /// A method of a text or a list: a function of `be:prelude`, whose names start with `kind`.
+    /// `None` if there is no such method.
+    fn prelude(&mut self, fr: &mut Frame, kind: &str, this: TExpr, name: &str, args: &[Expr], span: Span) -> Option<R<TExpr>> {
+        let module = self.prog.prelude?;
+        let named = |suffix: &str| {
+            let name = format!("{kind}_{name}{suffix}$m{module}");
+            self.prog.functions.iter().position(|f| f.name == name)
+        };
+        let (first, second) = (named("")?, named("_to"));
+        let takes = |i: usize| self.prog.functions[i].params.len() - 1;
+        let f = [Some(first), second].into_iter().flatten().find(|&i| takes(i) == args.len());
+        let Some(f) = f else {
+            let or = second.map_or(String::new(), |i| format!(" or {}", takes(i)));
+            return Some(fail(format!("'{name}' takes {}{or} argument(s), got {}", takes(first), args.len()), span));
+        };
+        Some(self.user_call(fr, f, Some(this), args, span))
+    }
+
+    fn text_method(&mut self, fr: &mut Frame, obj: TExpr, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
+        let obj = coerce(self.follow(obj), Type::Str, span)?;
+        if name == "len" && args.is_empty() {
+            return Ok(TExpr { kind: TKind::Len(Box::new(obj)), ty: Type::Int, span });
+        }
+        if let Some(call) = self.prelude(fr, "text", obj, name, args, span) {
+            return call;
+        }
+        let d = Diagnostic::new(format!("a text has no method '{name}'"), span);
+        // `startsWith` of other languages
+        let snake: String = name.chars().flat_map(|c| if c.is_uppercase() { vec!['_', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+        let known = super::stdlib::METHODS.contains(&snake.as_str()) && snake != name;
+        Err(if known { d.with_note(format!("it is called '{snake}'")) } else { d })
+    }
+
     /// Object of a field or method access; a reference is followed.
     fn as_struct(&self, e: TExpr, span: Span) -> R<(TExpr, u32)> {
         match e.ty {
@@ -2305,6 +2417,15 @@ impl<'a> Checker<'a> {
         let want = match name {
             "push" | "contains" => 1,
             "pop" | "len" => 0,
+            _ if super::stdlib::METHODS.contains(&name) => {
+                let place = obj.clone();
+                let this = self.address_of(fr, place, false)?;
+                let kind = if elem == Type::String && matches!(name, "first" | "last") { "texts" } else { "list" };
+                match self.prelude(fr, kind, this, name, args, span) {
+                    Some(call) => return call,
+                    None => return fail(format!("{} has no method '{name}'", obj.ty.name()), span),
+                }
+            }
             _ => return fail(format!("{} has no method '{name}'", obj.ty.name()), span),
         };
         if args.len() != want {
@@ -2532,6 +2653,8 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Field(o, _) | ExprKind::Index(o, _) => self.writable(fr, o),
             ExprKind::Deref(_) => Ok(()),
+            // a temporary: `server()?.setTimeout(5)`
+            ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::New(..) | ExprKind::Try(_) => Ok(()),
             _ => fail("this value cannot be changed", e.span),
         }
     }
@@ -2603,11 +2726,20 @@ impl<'a> Checker<'a> {
     }
 
     fn method_call(&mut self, fr: &mut Frame, object: &Expr, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
-        let obj = self.value(fr, object)?;
+        let mut binds = Vec::new();
+        let v = self.method_of(fr, object, name, args, span, &mut binds)?;
+        self.release(v, binds)
+    }
+
+    fn method_of(&mut self, fr: &mut Frame, object: &Expr, name: &str, args: &[Expr], span: Span, binds: &mut Vec<(usize, TExpr)>) -> R<TExpr> {
+        let obj = self.object(fr, object, binds)?;
         let target = match obj.ty {
             Type::Ref(_, t) => *t,
             t => t,
         };
+        if target.is_text() {
+            return self.text_method(fr, obj, name, args, span);
+        }
         if target.element().is_some() {
             return self.list_method(fr, object, obj, name, args, span);
         }
@@ -2774,23 +2906,15 @@ impl<'a> Checker<'a> {
                 self.value_as(fr, e, ty)
             }
             ExprKind::Index(object, index) => {
-                let obj = self.value(fr, object)?;
-                let (obj, key, elem) = self.as_indexable(obj, object.span)?;
-                let at = self.value_as(fr, index, key)?;
-                t(TKind::Index(Box::new(obj), Box::new(at)), elem)
+                let mut binds = Vec::new();
+                let v = self.index_of(fr, object, index, span, &mut binds)?;
+                self.release(v, binds)
             }
             ExprKind::MethodCall(object, name, args) => self.method_call(fr, object, name, args, e.span),
             ExprKind::Field(object, field) => {
-                let obj = self.value(fr, object)?;
-                if obj.ty == Type::Error {
-                    if field != "message" {
-                        return fail("an error only has '.message'", e.span);
-                    }
-                    return t(TKind::ErrorMessage(Box::new(obj)), Type::Str);
-                }
-                let (obj, id) = self.as_struct(obj, object.span)?;
-                let (index, ty) = self.field(id, field, e.span)?;
-                t(TKind::Field(Box::new(obj), index), ty)
+                let mut binds = Vec::new();
+                let v = self.field_of(fr, object, field, span, &mut binds)?;
+                self.release(v, binds)
             }
             ExprKind::Deref(p) => {
                 let p = self.value(fr, p)?;

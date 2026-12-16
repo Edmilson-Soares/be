@@ -21,10 +21,12 @@ function isExecutable(path: string): boolean {
 
 /** The setting, then the PATH, then ~/.be/bin: an application opened from the desktop may not have the shell's PATH. */
 export function findBe(setting: string, env: Record<string, string | undefined> = process.env): string | undefined {
-  const home = env.HOME ?? ''
-  if (setting) return setting.replace(/^~(?=\/)/, home)
-  const folders = (env.PATH ?? '').split(delimiter).filter(Boolean)
-  return [...folders, join(env.BE_HOME || join(home, '.be'), 'bin')].map((f) => join(f, 'be')).find(isExecutable)
+  const home = env.HOME ?? env.USERPROFILE ?? ''
+  if (setting) return setting.replace(/^~(?=[\\/])/, home)
+  // on Windows the variable is `Path`, and the file be.exe
+  const path = env.PATH ?? Object.entries(env).find(([name]) => name.toUpperCase() === 'PATH')?.[1]
+  const folders = (path ?? '').split(delimiter).filter(Boolean)
+  return [...folders, join(env.BE_HOME || join(home, '.be'), 'bin')].map((f) => join(f, process.platform === 'win32' ? 'be.exe' : 'be')).find(isExecutable)
 }
 
 /** The folder with the be.toml of the project that has `file`. */

@@ -5,7 +5,8 @@ Support for `.bex` files:
 - highlighting, also in the code blocks of Markdown (` ```be `);
 - errors while typing, from `be check`;
 - **Run** above `fn main`, in the title of the editor and in the command palette; **Run Test** above each test of a `*.test.bex` file; also *Run All Tests*, *Build Executable*, *New Project*, *Add Package* and *Install Packages*;
-- outline, go to definition (in the file and in the modules it imports by path), completion, descriptions and snippets.
+- types: what can come after a dot, also in `std.io.fs.`, `f()?.` and `text.split(",")[0].`; the type of a variable, the declaration and the comment of a function, and its arguments while they are written;
+- go to definition, also inside the standard modules; outline and snippets.
 
 It needs `be`: from the `PATH`, from `~/.be/bin/be`, or from the setting `be.path`. `be.check` chooses when to look for errors: `type`, `save` or `off`. The compiler stops at the first error, so each file shows one at a time.
 
@@ -17,4 +18,4 @@ npm run package
 code --install-extension be-lang.vsix
 ```
 
-Go to definition and completion read the text of the files, without types: `x.name` may suggest the members of another struct.
+The types come from `be check --types` and `be modules`, so they are those of the installed version: with a `be` older than 0.5.0-beta.3 there is only what is in the text of the files.

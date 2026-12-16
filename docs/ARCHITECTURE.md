@@ -37,7 +37,13 @@ The types of the language live in `check.rs`. By the time a program is in BÊ IR
 
 ## Runtime
 
-The same C file is used in two ways: it is linked into the compiler, for `be jit`, and its source is compiled and linked into each native executable that needs it. That is why `be build` and `be run` need a C compiler (`cc`) on the machine.
+`crates/be-std` is compiled twice: as a Rust library linked into the compiler, for `be jit`, and as a static library for each target, for `be build`. `scripts/std.sh` makes the second one and packs it into `prebuilt/std.pack`, which the compiler carries; the linker then takes only the functions that the program uses. `be build` and `be run` still need a C compiler (`cc`), but only to link.
+
+A program also leaves behind what it does not use of the standard modules written in BÊ: `modules.rs` follows the names from the program and drops the other declarations, with their top-level variables. `s.upper()` and the other methods of text and lists are functions of `std/prelude.bex`, which is loaded only if one of those names appears.
+
+## Editors
+
+`be check --json` prints the first error, and with `--types` also the names of the file where they are used, with the types that the checker found: those before an error are there too. `be modules` prints the source of the standard modules. With both, the VS Code extension (`editors/vscode/src/types.ts`) knows what can come after a dot, so it always describes the installed version.
 
 ## Tests
 

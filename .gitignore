@@ -4,3 +4,4 @@ bazel-*
 bin/
 dist/
 prebuilt/
+examples/*/build/

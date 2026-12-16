@@ -1,5 +1,5 @@
 // be:time - clocks, waiting and dates. A Date is an instant and an offset from UTC in minutes.
-// What needs C is in time.c: the clocks, the zone of the system, and dates as text.
+// What needs the system is in Rust (`base/time.rs`): the clocks, the zone of the system, and dates as text.
 
 extern fn be_time_now(): int
 extern fn be_time_monotonic(): float

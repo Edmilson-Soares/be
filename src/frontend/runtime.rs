@@ -39,11 +39,13 @@ symbols!(
     be_math_round, be_math_seed, be_math_shl, be_math_shr, be_math_sin, be_math_sinh,
     be_math_sqrt, be_math_tan, be_math_tanh, be_math_trunc, be_math_ushr,
     // be:io
-    be_io_arch, be_io_args, be_io_argument, be_io_basename, be_io_chdir, be_io_command, be_io_copy,
-    be_io_cores, be_io_cwd, be_io_dirname, be_io_env, be_io_exit, be_io_exit_code, be_io_extname, be_io_fsync,
-    be_io_is_absolute, be_io_item, be_io_item_count, be_io_kind, be_io_list, be_io_mkdir, be_io_modified,
-    be_io_move, be_io_normalize, be_io_os, be_io_pid, be_io_print, be_io_problem, be_io_read, be_io_read_line,
-    be_io_real, be_io_remove, be_io_remove_all, be_io_run, be_io_set_env, be_io_size, be_io_split_lines,
+    be_io_arch, be_io_args, be_io_basename, be_io_chdir, be_io_command, be_io_command_argument, be_io_command_env, be_io_command_cwd, be_io_command_input,
+    be_io_command_timeout, be_io_command_start, be_io_child_done, be_io_child_result, be_io_child_timed_out, be_io_child_pid,
+    be_io_child_kill, be_io_environment, be_io_unset_env, be_io_exec_path, be_io_copy,
+    be_io_cores, be_io_cwd, be_io_dirname, be_io_env, be_io_exit, be_io_extname, be_io_fsync,
+    be_io_glob, be_io_is_absolute, be_io_is_inside, be_io_item, be_io_item_count, be_io_kind, be_io_list, be_io_mkdir, be_io_modified,
+    be_io_move, be_io_normalize, be_io_os, be_io_pid, be_io_print, be_io_problem, be_io_read, be_io_stdin_take, be_io_is_terminal,
+    be_io_real, be_io_remove, be_io_remove_all, be_io_set_env, be_io_size, be_io_split_lines, be_io_stem,
     be_io_stderr, be_io_temp_dir, be_io_text, be_io_write, be_io_write_atomic,
     // be:json
     be_json_fail, be_json_integer, be_json_next, be_json_number, be_json_out, be_json_out_line,
@@ -53,7 +55,11 @@ symbols!(
     be_net_accept, be_net_address, be_net_bind, be_net_close, be_net_connect, be_net_finish, be_net_is_open,
     be_net_listen, be_net_next_line, be_net_problem, be_net_read, be_net_read_all, be_net_read_bytes,
     be_net_read_line, be_net_receive, be_net_resolve, be_net_send, be_net_sender, be_net_set_timeout,
-    be_net_text, be_net_write,
+    be_net_text, be_net_udp_connect, be_net_write,
+    // the methods of text
+    be_text_out, be_text_item, be_text_case, be_text_trim, be_text_split, be_text_lines,
+    be_text_chars, be_text_find, be_text_find_last, be_text_starts, be_text_ends, be_text_replace,
+    be_text_repeat, be_text_slice, be_text_pad, be_text_begin, be_text_add,
     // be:time
     be_time_days, be_time_format, be_time_local_offset, be_time_monotonic, be_time_now, be_time_parse, be_time_parse_format, be_time_parsed_ms, be_time_parsed_offset, be_time_part, be_time_week,
 );

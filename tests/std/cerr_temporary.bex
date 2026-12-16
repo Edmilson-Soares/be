@@ -1,0 +1,6 @@
+struct Box { items: list<int> = [1, 2] }
+fn box(): Box { return new Box() }
+fn main() {
+    const l = box().items
+    print(l)
+}

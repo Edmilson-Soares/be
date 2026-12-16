@@ -1,0 +1,116 @@
+// The methods of text and lists. `s.upper()` calls `text_upper(s)`, and `s.slice(1, 3)`, which has
+// one more argument than `s.slice(1)`, `text_slice_to(s, 1, 3)`. Nothing here uses those methods,
+// and there are no top-level variables: no one imports this module.
+// Positions are of characters; a negative one counts from the end.
+
+extern fn be_text_out(): *u8
+extern fn be_text_item(i: int): *u8
+extern fn be_text_case(s: str, up: int)
+extern fn be_text_trim(s: str, start: int, end: int)
+extern fn be_text_split(s: str, by: str): int
+extern fn be_text_lines(s: str): int
+extern fn be_text_chars(s: str): int
+extern fn be_text_find(s: str, part: str): int
+extern fn be_text_find_last(s: str, part: str): int
+extern fn be_text_starts(s: str, part: str): int
+extern fn be_text_ends(s: str, part: str): int
+extern fn be_text_replace(s: str, old: str, by: str)
+extern fn be_text_repeat(s: str, n: int)
+extern fn be_text_slice(s: str, from: int, to: int)
+extern fn be_text_pad(s: str, n: int, by: str, start: int)
+extern fn be_text_begin()
+extern fn be_text_add(s: str)
+
+fn out(): String { unsafe { return String(be_text_out()) } }
+
+fn items(n: int): list<String> {
+    let all: list<String> = []
+    unsafe { for i in 0..n { all.push(String(be_text_item(i))) } }
+    return all
+}
+
+fn text_upper(s: str): String {
+    unsafe { be_text_case(s, 1) }
+    return out()
+}
+fn text_lower(s: str): String {
+    unsafe { be_text_case(s, 0) }
+    return out()
+}
+fn text_trim(s: str): String {
+    unsafe { be_text_trim(s, 1, 1) }
+    return out()
+}
+fn text_trim_start(s: str): String {
+    unsafe { be_text_trim(s, 1, 0) }
+    return out()
+}
+fn text_trim_end(s: str): String {
+    unsafe { be_text_trim(s, 0, 1) }
+    return out()
+}
+// With an empty `by`, the characters.
+fn text_split(s: str, by: str): list<String> { unsafe { return items(be_text_split(s, by)) } }
+fn text_lines(s: str): list<String> { unsafe { return items(be_text_lines(s)) } }
+fn text_chars(s: str): list<String> { unsafe { return items(be_text_chars(s)) } }
+fn text_contains(s: str, part: str): bool { unsafe { return be_text_find(s, part) >= 0 } }
+fn text_starts_with(s: str, part: str): bool { unsafe { return be_text_starts(s, part) != 0 } }
+fn text_ends_with(s: str, part: str): bool { unsafe { return be_text_ends(s, part) != 0 } }
+// -1 if it is not there.
+fn text_index_of(s: str, part: str): int { unsafe { return be_text_find(s, part) } }
+fn text_last_index_of(s: str, part: str): int { unsafe { return be_text_find_last(s, part) } }
+fn text_replace(s: str, old: str, by: str): String {
+    unsafe { be_text_replace(s, old, by) }
+    return out()
+}
+fn text_repeat(s: str, n: int): String {
+    unsafe { be_text_repeat(s, n) }
+    return out()
+}
+fn text_slice(s: str, from: int): String { return text_slice_to(s, from, 9223372036854775807) }
+fn text_slice_to(s: str, from: int, to: int): String {
+    unsafe { be_text_slice(s, from, to) }
+    return out()
+}
+// Up to `n` characters, with `by` repeated before or after the text.
+fn text_pad_start(s: str, n: int, by: str): String {
+    unsafe { be_text_pad(s, n, by, 1) }
+    return out()
+}
+fn text_pad_end(s: str, n: int, by: str): String {
+    unsafe { be_text_pad(s, n, by, 0) }
+    return out()
+}
+
+fn list_join(l, by: str): String {
+    unsafe {
+        be_text_begin()
+        for i, x in l {
+            if i > 0 { be_text_add(by) }
+            be_text_add(str(x))
+        }
+    }
+    return out()
+}
+// nil if it is empty.
+fn list_first(l) {
+    if len(l) == 0 { return nil }
+    return l[0]
+}
+fn list_last(l) {
+    if len(l) == 0 { return nil }
+    return l[len(l) - 1]
+}
+// The same for a list of text, whose values are copied.
+fn texts_first(l): String? {
+    if len(l) == 0 { return nil }
+    return String(l[0])
+}
+fn texts_last(l): String? {
+    if len(l) == 0 { return nil }
+    return String(l[len(l) - 1])
+}
+fn list_index_of(l, value): int {
+    for i, x in l { if x == value { return i } }
+    return -1
+}

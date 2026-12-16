@@ -50,6 +50,7 @@ The rest of this page is for building the compiler from its source.
 ## Usage
 Builds and tests are done with Bazel (`scripts/bazel.sh` points to LLVM 19 and the cache); Cargo still works.
 
+    export BE_STD=--host                                     # the runtime in Rust only for this machine; without it, for the installed targets
     scripts/bazel.sh build //:be
     scripts/bazel.sh test //...                              # everything
     scripts/bazel.sh test //... --nocache_test_results       # validate a milestone: really runs
