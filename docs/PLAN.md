@@ -129,7 +129,8 @@ Ownership: a channel **moves** the value; an `emit` **lends it** to the listener
 | keep the object code of `be run` between runs, by the hash of the sources, the options and the version | next: measure first, with a program of several modules |
 | compile each function when it is called for the first time (ORC, lazy) | after that, if the start of large programs needs it; here `llvm-sys` may be necessary |
 | the short forms of the CLI of Fogu: `be app.bex args`, `be .`, `be -e`, `be -p`, `#!/usr/bin/env be` | **done** in 0.5.0-beta.3 |
-| the others: `--watch` (run again when a file changes), scripts in `be.toml` (`be dev`), `.env`, `be doc`, a REPL | in this order, after `be:http`: a server is what most needs `--watch` |
+| `--watch`, `[scripts]` in `be.toml` (`be dev`) and `.env` | **done** |
+| the others: `be doc`, a REPL | not started |
 
 ## Architecture of what is missing
 

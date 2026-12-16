@@ -20,8 +20,8 @@ fn a_new_project_runs_and_builds() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(stdout(&o).contains("created project 'hello'") && stdout(&o).contains("be run"), "{}", stdout(&o));
     let root = dir.path("hello");
-    assert_eq!(read(root.join("be.toml")), "name = \"hello\"\nversion = \"0.1.0\"\nentry = \"src/main.bex\"\n");
-    assert_eq!(read(root.join(".gitignore")), "/build/\n");
+    assert_eq!(read(root.join("be.toml")), "name = \"hello\"\nversion = \"0.1.0\"\nentry = \"src/main.bex\"\n\n[scripts]\ndev = \"be run --watch\"\n");
+    assert_eq!(read(root.join(".gitignore")), "/build/\n.env\n");
 
     // the project is found from any of its folders
     for here in [root.clone(), root.join("src")] {

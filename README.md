@@ -78,6 +78,21 @@ The three have the same optimisation options (`-O0` to `-O3`, `-O0` without one)
     be -e 'print("hi")'             # code, which can use all of `std`
     be -p 'std.math.sqrt(2.0)'      # the value of an expression
 
+While you write a program:
+
+    be --watch app.bex              # runs it again when a .bex, be.toml or .env changes; also `be run --watch`
+    be dev                          # a command of [scripts], in be.toml; `be new` writes this one
+
+```toml
+[scripts]
+dev = "be run --watch"
+deploy = 'scp build/app "$SERVER:"'
+```
+
+A script runs with the shell in the folder of the project, and receives the arguments that follow its name. The scripts of packages never run. `be check --watch` and `be test --watch` also exist. When a program is stopped to run again it receives `SIGTERM`, and has 3 seconds to end.
+
+`be run`, `be build run`, `be test` and the scripts read the file `.env` of the project (`NAME=value` per line), which `process.env(name)` gives. The variables that the system already has stay, and `BE_DOTENV=0` ignores the file. The executables of `be build` do not read it. It can have passwords: `be new` leaves it out of git.
+
 `be build --target <system>` compiles for another system or processor: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static: they run on any Linux, with nothing installed), `linux-armv7` and `linux-armv6` (static, for 32-bit ARM: see below), the same two with `-gnu` (with the C library of the system), `x86_64-pc-windows-gnu`, `x86_64-apple-darwin` or `aarch64-apple-darwin`. In a project the executable goes to `build/<target>/`. LLVM is ready for all of them; the C compiler that links is another one:
 
 For a Raspberry Pi, compile on your computer and copy the executable, which needs nothing there:

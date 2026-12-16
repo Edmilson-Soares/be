@@ -31,12 +31,16 @@ USAGE:
     be build run [options] <file.bex> [-o out] [args]
                                             compile to a native executable and run it
     be check <file.bex>                     type-check only
+    be <script> [args]                      run a command of [scripts], in be.toml (also: be run <script>)
+    be --watch <file.bex> [args]            run it again when a .bex, be.toml or .env changes. Also an option
+                                            of `be run`, `be check` and `be test`
     be test [path]... [-t text] [--timeout 30s]
                                             run the functions test_* of the files *.test.bex
     be --version                            print the version
 
 Inside a project (a folder with be.toml) the file can be omitted: `be run`, `be build`, `be build run`, `be check`.
-A program starts in `fn main()`.
+A program starts in `fn main()`. `be run`, `be build run` and `be test` give it the variables of the file .env,
+of the project or of this folder, that the system does not have (BE_DOTENV=0: none).
 
 PACKAGES (be add):
     user/repo                  GitHub; also gitlab:, bitbucket: and codeberg:
@@ -78,6 +82,10 @@ TARGETS (be build --target):
 The C compiler that links the programs is the first of cc, clang and gcc, or the one in BE_CC.
 For another system it is the cross compiler of GCC (such as x86_64-w64-mingw32-gcc), or zig.
 ";
+
+/// No script can have these names.
+pub const COMMANDS: [&str; 18] =
+    ["new", "init", "add", "get", "remove", "rm", "install", "i", "update", "up", "list", "ls", "test", "run", "jit", "build", "check", "modules"];
 
 struct Opts {
     cmd: String,
@@ -192,7 +200,124 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     Ok(Opts { cmd, run, input, code: None, output, target, opt, emit, passes, stats, library, json, types, stdin, test, args: program_args })
 }
 
+fn finish(result: Result<u8, String>) -> ExitCode {
+    result.map_or_else(
+        |e| {
+            eprintln!("be: {e}");
+            ExitCode::from(1)
+        },
+        ExitCode::from,
+    )
+}
+
+/// Takes `--watch` out, if it is one of `be` and not of the program: that is, before `--` and, when a program
+/// runs, before its second name.
+fn take_watch(args: &mut Vec<String>) -> bool {
+    let runs = args.first().is_some_and(|a| a == "run" || a == "jit");
+    let mut names = 0;
+    for i in 1..args.len() {
+        match args[i].as_str() {
+            "--watch" => {
+                args.remove(i);
+                return true;
+            }
+            "--" => return false,
+            a if !a.starts_with('-') => {
+                names += 1;
+                if runs && names == 2 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn watch(args: &[String]) -> Result<u8, String> {
+    let command = args[0].as_str();
+    if !["run", "jit", "check", "test"].contains(&command) {
+        return Err("`--watch` is for `be run`, `be check` and `be test`".into());
+    }
+    // the first one that is a file or a folder, and not the value of an option
+    let given = args[1..].iter().take_while(|a| *a != "--").map(PathBuf::from).find(|a| a.exists());
+    if given.is_none() && args.get(1).is_some_and(|a| !a.starts_with('-')) {
+        return Err(format!("{}: there is no such file or folder (for a script, `--watch` goes in its command)", args[1]));
+    }
+    let folder = match given {
+        Some(path) if path.is_dir() => path,
+        Some(path) => path.parent().map(PathBuf::from).unwrap_or_default(),
+        None => PathBuf::new(),
+    };
+    watch::run(args, &std::env::current_dir().map_err(|e| e.to_string())?.join(folder), command == "check" || command == "test")
+}
+
+/// The script with the name of `args[0]`, or of `args[1]` after `run`: the project, the name and its arguments.
+fn script(args: &[String]) -> Result<Option<(project::Project, String, Vec<String>)>, String> {
+    let (name, rest) = match args {
+        [run, name, rest @ ..] if run == "run" && !PathBuf::from(name).exists() => (name, rest),
+        [name, rest @ ..] if !COMMANDS.contains(&name.as_str()) => (name, rest),
+        _ => return Ok(None),
+    };
+    if name.starts_with('-') || name.ends_with(".bex") {
+        return Ok(None);
+    }
+    let here = std::env::current_dir().map_err(|e| e.to_string())?;
+    let Some(project) = project::find(&here)? else { return Ok(None) };
+    if !project.scripts.contains_key(name) {
+        let known: Vec<_> = project.scripts.keys().map(String::as_str).collect();
+        let known = if known.is_empty() { "be.toml has no [scripts]".into() } else { format!("the scripts are: {}", known.join(", ")) };
+        return Err(format!("`{name}` is not a command, a file or a script ({known})"));
+    }
+    Ok(Some((project, name.clone(), rest.to_vec())))
+}
+
+/// In the folder of the project, with this `be` as `be` and the variables of `.env`.
+fn run_script(project: &project::Project, name: &str, args: &[String]) -> Result<u8, String> {
+    let text = &project.scripts[name];
+    let mut command;
+    #[cfg(unix)]
+    {
+        command = Command::new("/bin/sh");
+        if args.is_empty() {
+            command.arg("-c").arg(text);
+        } else {
+            command.arg("-c").arg(format!("{text} \"$@\"")).arg(name).args(args);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if args.iter().any(|a| a.contains(['"', '%', '\n', '\r'])) {
+            return Err("on Windows, an argument of a script cannot have quotes, % or line breaks".into());
+        }
+        command = Command::new("cmd");
+        let all: String = args.iter().map(|a| format!(" \"{a}\"")).collect();
+        command.raw_arg("/D /S /C").raw_arg(format!("\"{text}{all}\""));
+    }
+    let own = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let folders = own.parent().map(PathBuf::from).into_iter().chain(std::env::split_paths(&path));
+    command.env("PATH", std::env::join_paths(folders).map_err(|e| e.to_string())?);
+    let variables = env::load(&project.root)?;
+    let names: Vec<&str> = variables.iter().map(|v| v.0.as_str()).collect();
+    command.env(env::FROM_FILE, names.join(",")).envs(variables.iter().map(|v| (&v.0, &v.1))).current_dir(&project.root);
+    // in its place: what stops `be` stops the script
+    #[cfg(unix)]
+    return Err(std::os::unix::process::CommandExt::exec(&mut command).to_string());
+    #[cfg(not(unix))]
+    exit_code(command.status())
+}
+
 pub fn run(mut args: Vec<String>) -> ExitCode {
+    watch::follow_parent();
+    let watched = args.first().is_some_and(|a| a == "--watch");
+    if watched {
+        args.remove(0);
+        if args.is_empty() {
+            args.push("run".into());
+        }
+    }
     let mut code = None;
     if let Some(first) = args.first().cloned() {
         let shown = first == "-p";
@@ -212,6 +337,12 @@ pub fn run(mut args: Vec<String>) -> ExitCode {
                 args.insert(2, "--".into());
             }
         }
+    }
+    if args.len() > 0 && (take_watch(&mut args) || watched) {
+        return match code {
+            Some(_) => finish(Err("`--watch` needs a file".into())),
+            None => finish(watch(&args)),
+        };
     }
     if args.first().is_some_and(|a| a == "-V" || a == "--version") {
         println!("be {VERSION}");
@@ -259,6 +390,16 @@ pub fn run(mut args: Vec<String>) -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+    if code.is_none() {
+        match script(&args) {
+            Ok(None) => {}
+            Ok(Some((project, name, rest))) => return finish(run_script(&project, &name, &rest)),
+            Err(e) => {
+                eprintln!("be: {e}");
+                return ExitCode::from(2);
+            }
+        }
     }
     let opts = match parse_args(&args) {
         Ok(o) => Opts { code, ..o },
@@ -392,6 +533,9 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         ("run" | "jit", "exe") => {
             // `be test` already built them
             let libraries = native::load(&module, &opts.input, opts.test.is_some())?;
+            for (name, value) in env::load(opts.input.parent().unwrap_or(&opts.input))? {
+                std::env::set_var(name, value);
+            }
             let run = || with_llvm(&module, opts.opt, |m, _| llvm::jit_main_with(m, opts.opt, libraries.as_ref()));
             let code = crate::frontend::runtime::with_program_args(&opts.args, run)?;
             Ok((code & 0xff) as u8)
@@ -403,19 +547,20 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             Ok(0)
         }
         ("build", "exe") => {
+            let variables = env::load(opts.input.parent().unwrap_or(&opts.input))?;
             // in a project, or with `-o`, the executable stays; that of a single file is only for now
             if let Some(out) = &opts.output {
                 let exe = executable_name_for(out.clone(), None);
                 build_executable_for(&module, opts.opt, None, Some(&opts.input), &exe)?;
                 // a name without a folder would be looked for in the PATH
                 let exe = std::path::absolute(&exe).map_err(|e| e.to_string())?;
-                return exit_code(Command::new(&exe).args(&opts.args).status());
+                return exit_code(Command::new(&exe).args(&opts.args).envs(variables).status());
             }
             let dir = std::env::temp_dir().join(format!("be-run-{}", std::process::id()));
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let exe = dir.join(if cfg!(windows) { "a.exe" } else { "a.out" });
             let built = build_executable_for(&module, opts.opt, None, Some(&opts.input), &exe);
-            let code = built.and_then(|_| exit_code(Command::new(&exe).args(&opts.args).status()));
+            let code = built.and_then(|_| exit_code(Command::new(&exe).args(&opts.args).envs(variables).status()));
             let _ = std::fs::remove_dir_all(&dir);
             code
         }

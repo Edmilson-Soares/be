@@ -8,6 +8,8 @@ pub mod tests;
 pub mod native;
 pub mod prebuilt;
 pub(crate) mod target;
+mod env;
+mod watch;
 pub mod toolchain;
 
 use crate::codegen::llvm::{self, LlvmBackend};
