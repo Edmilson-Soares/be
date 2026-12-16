@@ -1,0 +1,33 @@
+//! Text that a module gives to the program, which copies it before the next call: no one has to free it.
+
+use crate::runtime::text::Str;
+
+pub struct Buffer(pub Vec<u8>);
+
+impl Buffer {
+    pub const fn new() -> Buffer {
+        Buffer(Vec::new())
+    }
+
+    pub fn set(&mut self, text: impl AsRef<[u8]>) {
+        self.0.clear();
+        self.add(text);
+    }
+
+    pub fn add(&mut self, text: impl AsRef<[u8]>) {
+        self.0.extend_from_slice(text.as_ref());
+    }
+
+    /// With the zero that ends the text in the program.
+    pub fn pointer(&mut self) -> Str {
+        self.0.push(0);
+        self.0.pop();
+        self.0.as_ptr().cast()
+    }
+}
+
+impl Default for Buffer {
+    fn default() -> Buffer {
+        Buffer::new()
+    }
+}

@@ -3,11 +3,58 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import * as core from './core.ts'
+import * as types from './types.ts'
 
 const LANGUAGE = 'be'
 const settings = () => vscode.workspace.getConfiguration('be')
 let output: vscode.OutputChannel
 let warned = false
+/** The last types that the compiler gave for each file: the text being written may not be a program. */
+const known = new Map<string, types.Info>()
+/** `be:fs` -> its source, of the installed compiler. */
+let standard: Record<string, string> = {}
+const STANDARD = 'be-std'
+
+async function loadStandard(): Promise<void> {
+  const be = vscode.workspace.isTrusted ? executable() : undefined
+  if (!be) return
+  try {
+    const r = await run(be, ['modules'], process.cwd())
+    if (r.status === 0) standard = JSON.parse(r.stdout) as Record<string, string>
+    else output.appendLine('This version of be does not describe its modules: install the latest one.')
+  } catch (e) {
+    output.appendLine(`be modules: ${e}`)
+  }
+}
+
+/** `be:net/tcp` <-> be-std:/be/net/tcp.bex */
+const standardUri = (module: string) => vscode.Uri.from({ scheme: STANDARD, path: `/${module.replace(':', '/')}.bex` })
+const standardName = (uri: vscode.Uri) => uri.path.slice(1).replace('/', ':').replace(/\.bex$/, '')
+
+function world(doc: vscode.TextDocument): types.World {
+  const file = doc.uri.scheme === STANDARD ? standardName(doc.uri) : doc.uri.fsPath
+  return {
+    file,
+    text: doc.getText(),
+    info: known.get(doc.uri.toString()) ?? { types: [], modules: [] },
+    standard,
+    read: (path) => {
+      const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === 'file' && d.uri.fsPath === path)
+      if (open) return open.getText()
+      try {
+        return readFileSync(path, 'utf8')
+      } catch {
+        return undefined
+      }
+    },
+  }
+}
+
+/** A declaration, and the comment above it. */
+function show(m: types.Member): vscode.MarkdownString {
+  const text = new vscode.MarkdownString().appendCodeblock(m.detail, LANGUAGE)
+  return m.doc ? text.appendMarkdown(`\n${m.doc}`) : text
+}
 
 function executable(): string | undefined {
   const be = core.findBe(settings().get('path', ''))
@@ -38,13 +85,16 @@ class Checker implements vscode.Disposable {
     const be = executable()
     if (!be || doc.isClosed) return
     const { version } = doc
+    const typed = Object.keys(standard).length > 0
     const text = doc.getText()
     const file = doc.uri.fsPath
-    const args = ['check', '--json', '--stdin', ...(core.hasMain(text) ? [] : ['--lib']), file]
+    const args = ['check', '--json', ...(typed ? ['--types'] : []), '--stdin', ...(core.hasMain(text) ? [] : ['--lib']), file]
     let report: core.Report | undefined
+    let info: types.Info | undefined
     try {
       const r = await run(be, args, dirname(file), text)
       report = core.parseReport(r.stdout)
+      info = types.parseInfo(r.stdout)
       if (!report && r.status !== 0) output.appendLine(`be ${args.join(' ')}: exit ${r.status}\n${r.stderr}`)
     } catch (e) {
       output.appendLine(`be check: ${e}`)
@@ -53,6 +103,8 @@ class Checker implements vscode.Disposable {
     // the text changed meanwhile: another check is on its way
     if (doc.isClosed || doc.version !== version) return
     this.clear(doc)
+    // with an error in the syntax there are no types: the old ones are better than none
+    if (info && (info.types.length || !report)) known.set(doc.uri.toString(), info)
     if (!report) return
     const where = vscode.Uri.file(isAbsolute(report.file) ? report.file : resolve(dirname(file), report.file))
     const range = new vscode.Range(report.line - 1, report.column - 1, report.endLine - 1, report.endColumn - 1)
@@ -73,6 +125,7 @@ class Checker implements vscode.Disposable {
   close(doc: vscode.TextDocument): void {
     clearTimeout(this.timers.get(doc.uri.toString()))
     this.timers.delete(doc.uri.toString())
+    known.delete(doc.uri.toString())
     this.clear(doc)
   }
 
@@ -113,13 +166,13 @@ async function runTests(uri?: vscode.Uri, name?: string): Promise<void> {
 }
 
 /** The project when the file is its entry or one of its modules; a file with its own main runs alone. */
-async function program(command: 'run' | 'build', uri?: vscode.Uri): Promise<void> {
+async function program(command: 'run' | 'build' | 'build run', uri?: vscode.Uri): Promise<void> {
   const file = (uri ?? vscode.window.activeTextEditor?.document.uri)?.fsPath
   if (!file) return
   await vscode.workspace.saveAll(false)
   const root = core.projectOf(file)
   const alone = !root || (core.entryOf(root) !== file && core.hasMain(readFileSync(file, 'utf8')))
-  await terminal(command, alone ? [command, file] : [command], alone ? dirname(file) : root)
+  await terminal(command, [...command.split(' '), ...(alone ? [file] : [])], alone ? dirname(file) : root)
 }
 
 function currentProject(): string | undefined {
@@ -179,6 +232,15 @@ async function find(doc: vscode.TextDocument, at: vscode.Position): Promise<Foun
   const range = doc.getWordRangeAtPosition(at)
   if (!range) return []
   const text = doc.getText()
+  const member = types.describe(world(doc), doc.offsetAt(range.start))
+  if (member?.module || member?.target) {
+    const uri = member.module in standard ? standardUri(member.module) : vscode.Uri.file(member.module)
+    const target = await vscode.workspace.openTextDocument(member.module === world(doc).file ? doc.uri : uri)
+    const { detail, kind } = member
+    const name = member.target ? '' : (/^(?:fn|struct|let|const)?\s*([\p{L}_][\p{L}\p{N}_]*)/u.exec(detail)?.[1] ?? member.name)
+    const declaration: core.Declaration = { name, kind: kind === 'module' ? 'constant' : kind, detail, start: member.start, end: member.start + name.length, stop: member.start }
+    return [{ doc: target, declaration }]
+  }
   if (core.code(text)[doc.offsetAt(range.start)] === ' ') return []
   const word = doc.getText(range)
   const owner = /([\p{L}_][\p{L}\p{N}_]*)\s*\.\s*$/u.exec(doc.lineAt(range.start.line).text.slice(0, range.start.character))?.[1]
@@ -198,7 +260,21 @@ async function complete(doc: vscode.TextDocument, at: vscode.Position): Promise<
   const item = (name: string, kind: vscode.CompletionItemKind, detail?: string) => Object.assign(new vscode.CompletionItem(name, kind), { detail })
   const of = (d: core.Declaration) => item(d.name, KINDS[d.kind][1], d.detail)
   const { CompletionItemKind: K } = vscode
-  const owner = /([\p{L}_][\p{L}\p{N}_]*)\s*\.\s*[\p{L}\p{N}_]*$/u.exec(doc.lineAt(at.line).text.slice(0, at.character))?.[1]
+  const line = doc.lineAt(at.line).text.slice(0, at.character)
+  // the names of the modules, in `from "..."`
+  if (/\bfrom\s*["'][^"']*$/.test(line)) {
+    const start = at.translate(0, -/[^"']*$/.exec(line)![0].length)
+    return Object.keys(standard).filter((m) => m !== 'be:prelude').map((m) =>
+      Object.assign(item(m, K.Module), { range: new vscode.Range(start, at), filterText: m }))
+  }
+  const members = types.completions(world(doc), doc.offsetAt(at))
+  if (members?.length) {
+    return members.map((m) => {
+      const kind = m.kind === 'module' ? K.Module : m.detail.startsWith('fn') ? K.Function : KINDS[m.kind][1]
+      return Object.assign(item(m.name, kind, m.detail), { documentation: show(m) })
+    })
+  }
+  const owner = /([\p{L}_][\p{L}\p{N}_]*)\s*\.\s*[\p{L}\p{N}_]*$/u.exec(line)?.[1]
   const all = core.imports(text)
   if (owner) {
     const path = all.find((i) => i.modules.includes(owner))?.path
@@ -233,14 +309,15 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidSaveTextDocument((d) => d.languageId === LANGUAGE && checkAll()),
     vscode.workspace.onDidChangeTextDocument((e) => e.contentChanges.length && mode() === 'type' && checker.schedule(e.document, 300)),
     vscode.workspace.onDidCloseTextDocument((d) => checker.close(d)),
-    vscode.workspace.onDidGrantWorkspaceTrust(checkAll),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => void loadStandard().then(checkAll)),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('be')) return
       warned = false
       if (mode() === 'off') vscode.workspace.textDocuments.forEach((d) => checker.close(d))
-      checkAll()
+      void loadStandard().then(checkAll)
     }),
     vscode.commands.registerCommand('be.run', (uri?: vscode.Uri) => program('run', uri)),
+    vscode.commands.registerCommand('be.buildRun', (uri?: vscode.Uri) => program('build run', uri)),
     vscode.commands.registerCommand('be.build', (uri?: vscode.Uri) => program('build', uri)),
     vscode.commands.registerCommand('be.test', () => runTests()),
     vscode.commands.registerCommand('be.testOne', runTests),
@@ -256,6 +333,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.languages.registerHoverProvider(inFiles, {
       provideHover: async (doc, at) => {
+        const at0 = doc.getWordRangeAtPosition(at)
+        const member = at0 && types.describe(world(doc), doc.offsetAt(at0.start))
+        if (member) return new vscode.Hover(show(member), at0)
         const found = await find(doc, at)
         if (found.length) return new vscode.Hover(found.map((f) => new vscode.MarkdownString().appendCodeblock(f.declaration.detail, LANGUAGE)))
         const range = doc.getWordRangeAtPosition(at)
@@ -265,6 +345,20 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     }),
     vscode.languages.registerCompletionItemProvider(inFiles, { provideCompletionItems: complete }, '.'),
+    vscode.languages.registerSignatureHelpProvider(inFiles, {
+      provideSignatureHelp: (doc, at) => {
+        const call = types.callAt(world(doc), doc.offsetAt(at))
+        if (!call) return undefined
+        const { member, argument } = call
+        const help = new vscode.SignatureHelp()
+        const signature = new vscode.SignatureInformation(member.detail, member.doc)
+        signature.parameters = types.signature(member.detail)!.params.map((p) => new vscode.ParameterInformation(p))
+        help.signatures = [signature]
+        help.activeParameter = argument
+        return help
+      },
+    }, '(', ','),
+    vscode.workspace.registerTextDocumentContentProvider(STANDARD, { provideTextDocumentContent: (uri) => standard[standardName(uri)] }),
     vscode.languages.registerCodeLensProvider(inFiles, {
       provideCodeLenses: (doc) =>
         core.declarations(doc.getText()).filter((d) => d.kind === 'function').flatMap((d) => {
@@ -276,5 +370,5 @@ export function activate(context: vscode.ExtensionContext): void {
         }),
     }),
   )
-  checkAll()
+  void loadStandard().then(checkAll)
 }

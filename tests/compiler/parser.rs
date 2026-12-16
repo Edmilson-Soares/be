@@ -32,6 +32,11 @@ fn expr(e: &Expr) -> String {
         ExprKind::Field(a, name) => format!("(. {} {name})", expr(a)),
         ExprKind::MethodCall(a, name, args) => list(&format!("method {} {name}", expr(a)), args),
         ExprKind::New(name, args) => list(&format!("new {name}"), args),
+        ExprKind::CallValue(f, args) => list(&format!("value {}", expr(f)), args),
+        ExprKind::Lambda(f) => {
+            let params: String = f.params.iter().map(|p| format!("{}:{} ", p.name, ty_or(&p.ty))).collect();
+            format!("(fn {params}{} {})", ty_or(&f.ret), block(&f.body))
+        }
         ExprKind::List(items) => list("list", items),
         ExprKind::Map(entries) => {
             let entries: String = entries.iter().map(|(k, v)| format!(" {}: {}", expr(k), expr(v))).collect();
@@ -168,6 +173,21 @@ fn values() {
         ("x = &a y = &mut a.b z = *p + **q", "(= x (& a)) (= y (&mut (. a b))) (= z (+ (deref p) (deref (deref q))))"),
         // conversions are calls
         ("x = u8(a) + int(b)", "(= x (+ (call u8 a) (call int b)))"),
+    ]);
+}
+
+#[test]
+fn functions_as_values() {
+    trees(&[
+        ("x = fn(a: int, b): int { return a }", "(= x (fn a:int b:_ int {(return a)}))"),
+        ("x = fn() { } y = 1", "(= x (fn _ {})) (= y 1)"),
+        ("let f: (fn(int, str): bool)? = nil let g: list<fn()> = []", "(let f (fn(int,str):bool)? nil) (let g list<fn()> (list))"),
+        ("f(fn(a) { g(a) }, 1)", "(call f (fn a:_ _ {(call g a)}) 1)"),
+        ("x = f(1)(2)(3) y = l[0](1)", "(= x (value (value (call f 1) 2) 3)) (= y (value ([] l 0) 1))"),
+        ("x = f(1)(2)? + 1", "(= x (+ (try (value (call f 1) 2)) 1))"),
+        // what is in parentheses can be called and has members; on another line it is another statement
+        ("x = (fn(a) { })(1) y = (a + b).c() z = (a)[0]", "(= x (value (fn a:_ _ {}) 1)) (= y (method (+ a b) c)) (= z ([] a 0))"),
+        ("x = (a)\n(b).c()", "(= x a) (method b c)"),
     ]);
 }
 
@@ -365,7 +385,7 @@ fn errors_in_statements() {
         ("x = return", "`return` is a reserved word", "return"),
         ("x = this.a", "in a struct, use `self` instead of `this`", "this"),
         ("fg f()", "BÊ launches tasks with `be f()`", "fg"),
-        ("fn g() { }", "nested functions and closures are not supported yet", "fn"),
+        ("fn g() { }", "a function inside another one is a value: const f = fn(...) { ... }", "fn"),
         ("import a from \"b\"", "imports and exports go at the top level of a file", "import"),
         ("if a x()", "expected `{`", "x"),
         ("if (a) return", "expected `{`", "return"),
@@ -414,7 +434,7 @@ fn errors_at_the_top_level() {
         ("print(1)", "statements go inside a function: the top level only has declarations", "print(1)"),
         ("let a = 1\na += 1", "statements go inside a function: the top level only has declarations", "a += 1"),
         ("}", "expected an expression", "}"),
-        ("fn (a) { }", "nested functions and closures are not supported yet", "fn"),
+        ("fn (a) { }", "expected a name", "("),
         ("fn f { }", "expected `(`", "{"),
         ("fn f(1) { }", "expected a name", "1"),
         ("fn f(a b) { }", "expected `)`", "b"),

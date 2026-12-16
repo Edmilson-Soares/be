@@ -133,7 +133,7 @@ fn version_and_help() {
     for args in [&["--help"][..], &["-h"], &[]] {
         let o = cli(args);
         assert_eq!(code(&o), 0);
-        for word in ["USAGE", "be check", "be build", "be run", "be jit", "--emit", "--gvn"] {
+        for word in ["USAGE", "be check", "be build", "be run", "be build run", "be jit", "--emit", "--gvn"] {
             assert!(stdout(&o).contains(word), "{args:?}: {word}");
         }
     }
@@ -148,7 +148,6 @@ fn check_and_jit() {
     assert!(stdout(&o).is_empty() && stderr(&o).contains("ok: 1 function(s) checked"), "{}", stderr(&o));
     let o = be("jit", &[], &ok);
     assert_eq!((stdout(&o).as_str(), code(&o)), ("12\n", 0));
-    assert!(stderr(&o).contains("main returned 0"), "{}", stderr(&o));
     // `check` does not run the program
     let fails = dir.write("fails.bex", FAILS);
     let o = be("check", &[], &fails);
@@ -156,16 +155,68 @@ fn check_and_jit() {
     assert_result(&be("jit", &[], &fails), "before\n", Some("division by zero"), || "jit".into());
 }
 
+/// In memory: it needs no C compiler and leaves no file.
+#[test]
+fn run_is_the_jit() {
+    let dir = Scratch::new("cli_run");
+    let ok = dir.write("ok.bex", "import * as process from \"be:process\"\nfn main() { for a in process.args { print(a) } }\n");
+    let ok = ok.to_str().unwrap();
+    for (args, expected) in [(&["run", ok, "--", "a", "run"][..], "a\nrun\n"), (&[ok, "--", "b"], "b\n"), (&[ok], "")] {
+        let o = Command::new(BE).args(args).env("BE_CC", "/nonexistent/cc").env("PATH", "").output().unwrap();
+        assert_result(&o, expected, None, || format!("{args:?}"));
+        assert!(o.stderr.is_empty(), "{args:?}: {}", stderr(&o));
+    }
+    assert_eq!(std::fs::read_dir(dir.path(".")).unwrap().count(), 1);
+    // and the same arguments for the executable, which stays only with `-o`
+    let out = dir.path(&format!("app{EXE_SUFFIX}"));
+    for args in [&["build", "run", ok, "--", "a", "b"][..], &["build", "run", ok, "-o", out.to_str().unwrap(), "--", "a", "b"]] {
+        assert!(!out.exists());
+        assert_result(&cli(args), "a\nb\n", None, || format!("{args:?}"));
+    }
+    assert!(out.exists());
+}
+
+/// The short forms, as in Fogu.
+#[test]
+fn programs_run_without_a_command() {
+    let dir = Scratch::new("cli_short");
+    let args = "import * as process from \"be:process\"\nfn main() { print(add(1, 2)) for a in process.args { print(a) } }\n";
+    let app = dir.write("app.bex", &format!("#!/usr/bin/env be\nimport {{ add }} from \"./add.bex\"\nimport * as again from \"./add\"\n{args}"));
+    dir.write("add.bex", "export fn add(a: int, b: int): int { return a + b }\n");
+    let app = app.to_str().unwrap();
+    for (args, expected) in [
+        (&[app, "a", "-O2"][..], "3\na\n-O2\n"),
+        (&["run", "-O2", app, "a", "b"], "3\na\nb\n"),
+        (&["run", app, "--", "-x"], "3\n-x\n"),
+        (&["-p", "1 + 2"], "3\n"),
+        (&["-p", "std.math.sqrt(9.0)"], "3.0\n"),
+        (&["-e", "for a in std.io.process.args { print(a) }", "x", "-y"], "x\n-y\n"),
+        (&["-e", "import { sqrt } from \"be:math\" let x = sqrt(4.0) print(x)"], "2.0\n"),
+        (&["-e", "fn f(): int { return 5 } fn main() { print(f()) }"], "5\n"),
+    ] {
+        assert_result(&cli(args), expected, None, || format!("{args:?}"));
+    }
+    for (args, code_, message) in [
+        (&["check", app, "more"][..], 2, "unexpected argument `more`"),
+        (&["-e"], 2, "`-e` needs the code"),
+        (&["-p", "missing"], 1, "undefined variable 'missing'"),
+        (&["run", dir.path(".").to_str().unwrap()], 2, "is not a project"),
+    ] {
+        let o = cli(args);
+        assert!(code(&o) == code_ && stderr(&o).contains(message), "{args:?}: {}", stderr(&o));
+    }
+}
+
 #[test]
 fn build_and_run_give_native_programs() {
     let dir = Scratch::new("cli_native");
     let ok = dir.write("ok.bex", COUNT);
-    let o = be("run", &[], &ok);
+    let o = be("build run", &[], &ok);
     assert_eq!((stdout(&o).as_str(), code(&o)), ("12\n", 0), "{}", stderr(&o));
-    assert!(stderr(&o).contains("exit code: 0"), "{}", stderr(&o));
-    // the exit code and the messages of the program are those of `be run`
+    assert!(o.stderr.is_empty(), "{}", stderr(&o));
+    // the exit code and the messages of the program are those of `be build run`
     let fails = dir.write("fails.bex", FAILS);
-    assert_result(&be("run", &["-O2"], &fails), "before\n", Some("division by zero"), || "run".into());
+    assert_result(&be("build run", &["-O2"], &fails), "before\n", Some("division by zero"), || "build run".into());
     // without `-o`, the executable is next to the source and nothing else is left there
     let o = be("build", &[], &ok);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -249,7 +300,7 @@ fn errors_in_the_program_have_exit_code_1_and_a_position() {
         ("type", "fn main() {\n    const é = 1 const b: bool = é\n}\n", "type mismatch: expected bool, got int", "2:33"),
     ] {
         let f = dir.write(&format!("{name}.bex"), src);
-        for cmd in ["check", "build", "run", "jit"] {
+        for cmd in ["check", "build", "build run", "run", "jit"] {
             let o = be(cmd, &[], &f);
             let e = stderr(&o);
             assert_eq!(code(&o), 1, "{cmd} {name}: {e}");
@@ -283,6 +334,9 @@ fn invalid_options_and_combinations() {
         (&["dance", f][..], "unknown command `dance`"),
         (&["jit", f, "-o"][..], "`-o` needs a path"),
         (&["jit", f, "--emit"][..], "`--emit` needs a value"),
+        (&["run", f, "-o", "x"][..], "`be run` writes no file"),
+        (&["build", "run", "--target", "linux-x86_64", f][..], "`--target` is only for `be build`"),
+        (&["build", f, "--", "a"][..], "unknown option `--`"),
     ] {
         let o = cli(args);
         assert_eq!(code(&o), 2, "{args:?}");

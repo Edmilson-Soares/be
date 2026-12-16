@@ -1,5 +1,5 @@
 // be:json - reading and writing JSON. A value is read with the path to it: d.text("user.tags[0]").
-// What needs C is in json.c: the tokens, the paths and the text that is written.
+// What needs the system is in Rust (`base/json.rs`): the tokens, the paths and the text that is written.
 
 extern fn be_json_start(text: str)
 extern fn be_json_next(): int
@@ -238,7 +238,7 @@ fn invalid(why: str): error {
     }
 }
 
-// `token` is already read: the character that json.c gives it.
+// `token` is already read: the character that the native side gives it.
 fn value(token: int, depth: int): (Json, error) {
     unsafe {
         if token == 115 { return ofText(String(be_json_token())), nil }     // s

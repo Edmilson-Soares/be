@@ -6,6 +6,7 @@ pub mod project;
 pub mod semver;
 pub mod tests;
 pub mod native;
+pub mod prebuilt;
 mod target;
 pub mod toolchain;
 
@@ -190,20 +191,15 @@ fn build_executable_for(ir: &ir::Module, opt: u8, target: Option<&'static target
     let native = input.map_or(Ok(Vec::new()), |i| native::for_program(ir, i, &compiler, target))?;
     let obj = out.with_extension("o");
     with_llvm_for(ir, opt, compiler.triple, |m, machine| llvm::write_object(m, machine, &obj))?;
-    // the C runtime is only compiled and linked when the program uses it
-    let runtime = ir.funcs.iter().any(|f| f.external && f.name.starts_with("be_"))
-        || ir.funcs.iter().any(|f| f.external && f.name.starts_with("__be_"));
-    let mut sources = Vec::new();
-    if runtime {
-        sources.push(("be_rt.c".to_string(), crate::frontend::runtime::SOURCE));
-    }
-    for module in crate::frontend::stdlib::MODULES {
-        if ir.funcs.iter().any(|f| f.external && f.name.contains(module.prefix)) {
-            sources.push((format!("{}.c", module.prefix), module.c));
+    // the runtime is only linked when the program uses it
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    if ir.funcs.iter().any(|f| f.external && (f.name.starts_with("be_") || f.name.starts_with("__be_"))) {
+        for (name, content) in prebuilt::files(compiler.prebuilt())? {
+            files.push((out.with_extension(name), content));
         }
     }
-    let files: Vec<_> = sources.iter().map(|(extension, _)| out.with_extension(extension)).collect();
-    let written = files.iter().zip(&sources).try_for_each(|(file, (_, text))| std::fs::write(file, text).map_err(|e| format!("{}: {e}", file.display())));
+    let written = files.iter().try_for_each(|(file, content)| std::fs::write(file, content).map_err(|e| format!("{}: {e}", file.display())));
+    let files: Vec<_> = files.into_iter().map(|(file, _)| file).collect();
     let result = written.and_then(|_| compiler.link_with(&obj, &files, &native, out));
     let _ = std::fs::remove_file(&obj);
     for file in files {

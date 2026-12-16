@@ -14,7 +14,7 @@ for f in "$dir"/*.bex; do
       fi ;;
     err_*)
       # `.msg`: text on stderr; `.has`: line that stdout must have
-      for mode in jit "run -O2"; do
+      for mode in jit "build run -O2"; do
         $be $mode "$f" >"$tmp/out" 2>"$tmp/err"; got=$?
         [ $got = 1 ] || { echo "FAIL $name ($mode): exit $got"; head -5 "$tmp/err"; fail=1; }
         if [ -f "${f%.bex}.msg" ] && ! grep -qxF -- "$(cat "${f%.bex}.msg")" "$tmp/err"; then
@@ -25,7 +25,7 @@ for f in "$dir"/*.bex; do
         fi
       done ;;
     *)
-      for mode in "jit -O0" "jit -O2" "run -O0" "run -O2" "run --gvn --sccp -O2" "run --no-opt -O0"; do
+      for mode in "jit -O0" "jit -O2" "build run -O0" "build run -O2" "build run --gvn --sccp -O2" "build run --no-opt -O0"; do
         BE_MEMCHECK=1 $be $mode "$f" >"$tmp/out" 2>"$tmp/err"; got=$?
         if [ $got != 0 ] || ! cmp -s "$tmp/out" "${f%.bex}.out" || ! grep -qx "be: 0 strings live" "$tmp/err"; then
           echo "FAIL $name ($mode): exit $got"; diff "${f%.bex}.out" "$tmp/out" | head -10; head -5 "$tmp/err"; fail=1

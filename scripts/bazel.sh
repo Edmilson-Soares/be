@@ -12,4 +12,6 @@ export BAZELISK_HOME=${BAZELISK_HOME:-$here/.toolchain/bazel/home}
 cd "$here"
 cmd=$1
 shift
+# BE_STD: what to give to std.sh, such as --all
+case $cmd in build|test|run) "$here/scripts/std.sh" ${BE_STD:-} >/dev/null ;; esac
 exec "$bazel" "$cmd" --action_env=LLVM_SYS_191_PREFIX="$prefix" --disk_cache="$here/.toolchain/bazel/cache" "$@"

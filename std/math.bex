@@ -1,5 +1,5 @@
 // be:math - constants, rounding, trigonometry, logarithms, integers, bits, statistics and random numbers.
-// What needs C is in math.c, with the same names after `be_math_`.
+// The functions in Rust are in `base/math.rs`, with the same names after `be_math_`.
 
 extern fn be_math_sqrt(x: float): float
 extern fn be_math_cbrt(x: float): float

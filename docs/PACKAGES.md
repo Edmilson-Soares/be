@@ -18,7 +18,7 @@ entry = "src/main.bex"
 greet = "github:user/greet#semver:^1.2.0"
 ```
 
-`be.toml` is a subset of TOML: one `key = "value"` per line and comments. Inside a project, `be run`, `be build`, `be check` and `be jit` need no file. A project whose entry is called `lib.bex` is a library: it can be checked, not run.
+`be.toml` is a subset of TOML: one `key = "value"` per line and comments. Inside a project, `be run`, `be build`, `be build run` and `be check` need no file. A project whose entry is called `lib.bex` is a library: it can be checked, not run.
 
 ## Commands
 
@@ -94,13 +94,13 @@ fn main() {
 
 There is no `extern "rust"` nor `extern "go"`: languages have no fixed way to call their own functions, and all of them use the C convention to talk to the others. The types on each side must match (`int` is `i64`, `float` is `f64`, `str` is a `const char *`, text from C is `*u8`); nobody checks it. `docs/M2.md` has the rules, and `examples/native` a complete project with Rust and C.
 
-- It works in `be run`, `be jit`, `be build` and `be test`. `be check` compiles no library.
+- It works in `be run`, `be build`, `be build run` and `be test`. `be check` compiles no library.
 - Rust needs `cargo`, and nothing in `Cargo.toml` besides the package: the kind of library is chosen by `be`. C needs the compiler that already links the programs, and is compiled with `-O2` and the folder as the place of its headers.
-- What is compiled stays in `build/native/`, and is compiled again when a file of the folder changes.
+- What is compiled stays in `build/.native/`, and is compiled again when a file of the folder changes.
 - Zig needs `zig`, and Go needs `go`. A program has at most one Go library: each one brings a complete Go runtime, with its threads and garbage collector. On Windows, Go needs MinGW-w64.
 - While one of these functions runs, the other tasks of BÊ wait.
 - A `system` library is searched with `pkg-config`, if it knows the name, and else with `-l<name>`.
-- With `be build --target`, each library must exist for that system: C is compiled for it; Rust needs `rustup target add <target>`; Zig and Go do it by themselves.
+- With `be build --target`, each library must exist for that system: C is compiled for it; Rust needs `rustup target add <target>`; Zig and Go do it by themselves. A Go library does not run in the static programs of Linux (`-musl`): use the `-gnu` target.
 - The native code of a package from git or an archive is not built until the project allows it, because to compile Rust runs programs of its author. A package cannot use files outside it.
 
 ## `be.lock` and the store

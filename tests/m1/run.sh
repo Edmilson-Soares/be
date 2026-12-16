@@ -8,7 +8,7 @@ tmp=$(mktemp -d)
 for f in "$dir"/*.bex; do
   name=$(basename "$f" .bex)
   case $name in err_*) want=1 ;; *) want=0 ;; esac
-  for mode in "jit -O0" "jit -O2" "run -O0" "run -O2" "run --gvn --sccp -O2" "run --no-opt -O0"; do
+  for mode in "jit -O0" "jit -O2" "build run -O0" "build run -O2" "build run --gvn --sccp -O2" "build run --no-opt -O0"; do
     $be $mode "$f" >"$tmp/out" 2>"$tmp/err"; got=$?
     if [ $got != $want ] || ! cmp -s "$tmp/out" "$dir/$name.out"; then
       echo "FAIL $name ($mode): exit $got"; diff "$dir/$name.out" "$tmp/out" | head -10; head -5 "$tmp/err"; fail=1

@@ -224,8 +224,8 @@ const ADD_C: &str = "#include \"add.h\"\nlong long native_add(long long a, long 
 
 impl World {
     fn prints(&self, at: &str, text: &str) {
-        for mode in ["run", "jit"] {
-            assert_eq!(self.ok(at, &[mode]).replace('\r', ""), text, "{mode}");
+        for mode in [&["build", "run"][..], &["run"]] {
+            assert_eq!(self.ok(at, mode).replace('\r', ""), text, "{mode:?}");
         }
     }
 }
@@ -261,8 +261,8 @@ fn links_c() {
     w.fails("app", &["run"], "there is no package with this name");
     w.write("app/empty/x.c", "int unused;\n");
     manifest("add = \"./empty\"");
-    for mode in ["run", "jit"] {
-        w.fails("app", &[mode], "no library has a function");
+    for mode in [&["build", "run"][..], &["run"]] {
+        w.fails("app", mode, "no library has a function");
     }
     // checking needs no library
     w.ok("app", &["check"]);
@@ -323,7 +323,7 @@ fn links_zig_and_go() {
             continue;
         }
         w.write("app/be.toml", &format!("name = \"app\"\n[link]\nadd = \"{source}\"\n"));
-        for mode in [&["run"][..], &["jit"]] {
+        for mode in [&["build", "run"][..], &["run"]] {
             assert_eq!(be(mode), "5\n", "{program} {mode:?}");
         }
         be(&["build"]);

@@ -2,14 +2,50 @@
 
 A standard module is imported by name, `import math from "be:math"` or `import { sqrt } from "be:math"`. It is inside the compiler: nothing to install, and no network.
 
+`be:std` has all of them in one import, each with its name, and some modules contain others:
+
+```
+import std from "be:std"
+
+fn main() {
+    print(std.math.sqrt(2.0), std.io.path.join("a", "b"), std.io.process.os)
+    print(std.time.date(2026, 12, 16, 0, 0, 0)?.year)
+}
+```
+
+| | |
+|---|---|
+| `be:std` | `io` `json` `math` `net` `time` |
+| `be:io` | `fs` `path` `process` `system`, also `be:fs`, `be:path`, `be:process` and `be:system` |
+| `be:net` | `tcp` `udp`, also `be:net/tcp` and `be:net/udp` |
+| `be:process` | `stdin` `stdout` `stderr` (and `io`, with the three) |
+
+Only what a program uses goes into it: with `import std` the executable has the same size as with the import of one module.
+
 ## How a module is made
 
-- `std/<name>.bex` is a normal BÊ module: what has `export` is the API, with the same rules for types and ownership as any program.
-- `std/<name>.c` has what needs C. Its functions are `extern` in the `.bex`, with the prefix `be_<name>_`, which no other file can declare. Native executables only link the C of the modules they use; the JIT finds it inside the compiler.
-- `src/frontend/stdlib.rs` lists the modules, and `src/frontend/runtime.rs` the C functions for the JIT.
+- `std/<name>.bex` is a normal BÊ module: what has `export` is the API, with the same rules for types and ownership as any program. `import * as fs from "be:fs"` with `export { fs }` puts a module inside another.
+- What needs the system is in `crates/be-std`, in Rust. Its functions are `extern` in the `.bex`, with a prefix (`be_<name>_`) that a program cannot declare. `scripts/std.sh` compiles them for each target into `prebuilt/std.pack`, which goes inside the compiler.
+- `src/frontend/stdlib.rs` lists the modules, and `src/frontend/runtime.rs` the native functions for the JIT.
 - The tests are in `tests/std`, for JIT and native, with the check of leaks. Where Fogu has the same function, the expected output comes from it.
 
-C gives text to a module in a buffer of its own (`String(p)` copies it) and an error as a message that the module puts in `error(...)`. Still missing for the next modules: closing resources at the end of a scope (files, sockets) and waiting for the system without stopping the other tasks.
+The native side gives text to a module in a buffer of its own (`String(p)` copies it) and an error as a message that the module puts in `error(...)`. Nothing may wait there: the module asks again after a `timeout`, and so the other tasks go on. Still missing: closing resources (files, sockets) at the end of a scope.
+
+## Text and lists
+
+Methods, with the names of Fogu; no import. Positions are of characters, and in `slice` a negative one counts from the end.
+
+| | |
+|---|---|
+| `s.len()` `s.upper()` `s.lower()` `s.trim()` `s.trim_start()` `s.trim_end()` | |
+| `s.split(sep)` `s.lines()` `s.chars()` | `list<String>`; the lines have no endings |
+| `s.contains(t)` `s.starts_with(t)` `s.ends_with(t)` | `bool` |
+| `s.index_of(t)` `s.last_index_of(t)` | -1 if it is not there |
+| `s.replace(old, new)` `s.repeat(n)` `s.slice(start)` `s.slice(start, end)` | |
+| `s.pad_start(n, fill)` `s.pad_end(n, fill)` | up to `n` characters |
+| `l.push(x)` `l.pop()` `l.len()` `l.contains(x)` `l.index_of(x)` `l.join(sep)` `l.first()` `l.last()` | `first` and `last` are `nil` if the list is empty |
+
+A method, a field or an index can be taken from a value that has no variable: `f()?.name.trim()`, `"a,b".split(",")[1]`. What is inside such a value (a list, a struct) needs a variable for the whole.
 
 ## `be:math`
 
@@ -43,38 +79,68 @@ A mistake in the arguments (`factorial(-1)`, `clamp` with `lo > hi`, `mean` of a
 
 ## `be:io`
 
-Files, folders, paths, the environment and processes, in one module. Names are UTF-8 and paths are written with `/`, also on Windows, where `\` is accepted too.
+Names are UTF-8 and paths are written with `/`, also on Windows, where `\` is accepted too.
+
+### `io.fs`
 
 | | |
 |---|---|
 | `readText(path)` `readLines(path)` | `(String, error)`, `(list<String>, error)`; the lines have no endings (`\n` or `\r\n`) |
 | `writeText(path, text)` `append(path, text)` | `writeText` creates the file or replaces it |
 | `writeAtomic(path, text)` | the same as `writeText`, but the file has the old text or the new one, never a part, even if the power goes. For what a program cannot lose |
-| `fsync(path)` | when it returns, what was written to the file is on the disk. Of a folder, its names: after a new file or a `move` |
+| `fsync(path)` `sync(path)` | when it returns, what was written to the file is on the disk. Of a folder, its names: after a new file or a `move` |
 | `exists` `isFile` `isDir` | `bool`; links are followed |
 | `stat(path)` | `(Stat, error)`: `size`, `isFile`, `isDir`, `modified` (ms since 1970) |
-| `list(path)` | the names inside a folder, sorted |
+| `list(path)` `glob(pattern)` | the names inside a folder, or the paths like `src/*.bex`, sorted |
 | `mkdir(path)` | and those above it; an existing folder is not an error |
 | `remove(path)` `removeAll(path)` | `remove`: a file or an empty folder. A link is removed, not what it points to |
 | `copy(from, to)` `move(from, to)` | `copy` is for files; what `to` had is replaced |
-| `join(a, b)` `normalize(p)` `isAbsolute(p)` `dirname(p)` `basename(p)` `extname(p)` | only text: the file may not exist |
-| `absolute(p)` `real(p)` | from the working folder; `real` resolves links and gives an error if the file does not exist |
-| `cwd()` `chdir(path)` `tempDir()` | |
-| `env(name): String?` `setEnv(name, value)` | |
-| `args(): list<String>` | `be run app.bex -- a b`; without the name of the program |
-| `run(program, args)` | `(Output, error)`: `ok`, `code`, `stdout`, `stderr`. A code that is not 0 is not an error. No shell reads the arguments; on Windows `.bat` and `.cmd` are refused, because they cannot receive any argument safely |
-| `readLine(): String?` | `nil` at the end of the input |
-| `write(text)` `writeError(text)` | without the end of the line |
-| `exit(code)` `pid()` `cores()` `os()` `arch()` | `os`: `linux`, `macos`, `windows`; `arch`: `x86_64`, `aarch64` |
+| `realpath(path)` `cwd()` `tempDir()` | |
 
-- A file with a zero byte is not text, and reading it is an error. There are no binary files yet.
-- `normalize`, and so `join`, do not keep a path inside a folder: `join("data", "../x")` is `x`.
-- Reading a file, `readLine` and `run` stop all the tasks until they finish.
-- An empty list of arguments needs a type: `const none: list<String> = []`.
+A file with a zero byte is not text, and reading it is an error. There are no binary files yet. Reading a file stops all the tasks until it finishes.
+
+### `io.path`
+
+| | |
+|---|---|
+| `join(a, b)` `normalize(p)` `isAbsolute(p)` `dirname(p)` `basename(p)` `stem(p)` `extname(p)` `sep` | only text: the file may not exist |
+| `absolute(p)` `real(p)` | from the working folder; `real` resolves links and gives an error if the file does not exist |
+| `isInside(base, p)` `safeJoin(base, name)` | for names that come from outside: `safeJoin` is an error if the result is not inside `base`. `join("data", "../x")` is `x` |
+
+### `io.process`
+
+| | |
+|---|---|
+| `run(program, args)` | `(Output, error)`: `ok`, `code`, `stdout`, `stderr`, `timedOut`. A code that is not 0 is not an error. No shell reads the arguments; on Windows `.bat` and `.cmd` are refused, because they cannot receive any argument safely |
+| `exec(program, args)` | the same, but what the program writes goes to the terminal as it happens |
+| `spawn(program, args)` | `(Process, error)`, at once: `pid`, `isRunning()`, `wait()` (the code), `kill()` |
+| `shell(command)` | as `run`, with `sh -c` or `cmd /C`. Never with text from outside |
+| `new Command(program, args)` | with `cwd`, `env` (more variables), `input` (text for its input) and `timeout` (ms, then it is ended), and then `run()`, `exec()` or `spawn()` |
+| `env(name): String?` `setEnv(name, value)` `unsetEnv(name)` `environment()` | `environment` is a `map<str, String>` |
+| `args` `pid` `os` `arch` | constants. `os`: `linux`, `macos`, `windows`; `arch`: `x86_64`, `aarch64`; `args`: `be run app.bex -- a b`, without the name of the program |
+| `cwd()` `chdir(path)` `execPath()` `exit(code)` | |
+| `stdin.readLine()` `stdin.read()` `stdin.readAll()` | a line, or what arrived; `nil` at the end |
+| `stdout.write(text)` `stdout.writeLine(text)` | and the same in `stderr` |
+| `stdin.isTerminal()` | and in `stdout` and `stderr`: to know if there is someone to ask, or if colours make sense |
+
+```
+let build = new process.Command("make", ["all"])
+build.cwd = "project"
+build.env["MODE"] = "release"
+build.timeout = 60000
+const out = build.run()?
+if !out.ok { process.stderr.writeLine(out.stderr) }
+```
+
+While a program runs, or the input has nothing, the other tasks go on (on Windows the input still stops them). An empty list of arguments needs a type where there is none: `const none: list<String> = []`.
+
+### `io.system`
+
+`args`, `info` (`os`, `arch`, `cores`, `pid`, `family()`, `env(name)`), `time()` in seconds, `readLine()`, `write(text)`, `writeError(text)`, `exit(code)`.
 
 ### Differences from Fogu
 
-Fogu has `fogu:fs`, `fogu:path`, `fogu:process` and `fogu:system`. `join` has two arguments, `basename("..")` is `..` instead of nothing, and there are no streams, `glob`, `writeAtomic`, `spawn` or options for `run` yet.
+`join` has two arguments, and `basename("..")` is `..` instead of nothing. The options of `run` and `spawn` are fields of `Command`, because there are no optional arguments. There are no streams of files yet. `process.on` and `process.emit` do not exist yet.
 
 ## `be:json`
 
@@ -118,9 +184,9 @@ Fogu gives maps and lists (`data.name`), which need values of any type. Keys kee
 ## `be:net`
 
 ```
-import { tcpListen, tcpConnect, Stream } from "be:net"
+import { tcp } from "be:net"
 
-fn handle(conn: Stream) {
+fn handle(conn: tcp.Stream) {
     while true {
         const line, err = conn.readLine()
         if err { break }
@@ -132,7 +198,7 @@ fn handle(conn: Stream) {
 }
 
 fn main() {
-    const server = tcpListen("127.0.0.1:8080")?
+    const server = tcp.server("127.0.0.1:8080")?
     while true {
         const conn = server.accept()?
         be handle(conn)
@@ -146,21 +212,21 @@ Addresses are `"host:port"`, with brackets for IPv6 (`"[::1]:8080"`). To listen,
 
 | | |
 |---|---|
-| `tcpListen(address)` | `(Listener, error)` |
-| `listener.accept()` | `(Stream, error)`, the next connection |
-| `tcpConnect(address)` `tcpConnectWithin(address, ms)` | `(Stream, error)`; the limit is for each address of the host |
+| `tcp.server(address)` | `(Server, error)` |
+| `server.accept()` | `(Stream, error)`, the next connection |
+| `tcp.connect(address)` `tcp.connectWithin(address, ms)` | `(Stream, error)`; the limit is for each address of the host |
 | `s.read()` | `(String?, error)`: what arrived, as soon as there is some; `nil` at the end |
 | `s.readLine()` | `(String?, error)`, without `\n` or `\r\n`; at most 16 MB |
 | `s.readBytes(n)` `s.readAll()` | `(String, error)`: exactly `n` bytes, or until the end |
 | `s.write(text)` | returns when the system has accepted all of it |
 | `s.finish()` | nothing more will be written; reading goes on |
 | `s.addr()` `s.peer()` `s.isOpen()` | the own address and the one of the other side |
-| `udpBind(address)` | `(Udp, error)` |
-| `u.sendTo(address, text)` `u.receive()` | `receive` gives a `Packet` with `text` and `sender` |
+| `udp.server(address)` `udp.connect(address)` | `(Socket, error)`; a connected one only talks to that address |
+| `u.send(text)` `u.sendTo(address, text)` `u.receive()` | `send` is for a connected one; `receive` gives a `Packet` with `text` and `sender` |
 | `resolve(host)` | `(list<String>, error)`: the IP addresses |
 | `x.setTimeout(ms)` | for each wait of the next operations, which then fail with `timed out`; 0 is no limit |
 | `x.close()` | a task that waits on it receives an error |
-| `x.share()` | the same connection or listener, for another task: one reads and the other writes |
+| `x.share()` | the same connection or server, for another task: one reads and the other writes |
 
 - Nothing closes by itself: a connection stays open until `close()`, or until the program ends. To use it after that is an error, and never reaches another connection.
 - The data is text: a zero byte is an error. `read` never divides a UTF-8 character.
@@ -238,4 +304,4 @@ The first expectation that fails ends the test, with the file and line of the ca
 
 ### Differences from Fogu
 
-`test("name", fn)` and `expect(x).toBe(y)` need functions as values and interfaces, which BÊ does not have yet.
+Tests are functions called `test_*`, not `test("name", fn)`. `expect(x).toBe(y)` needs generics, which BÊ does not have yet.

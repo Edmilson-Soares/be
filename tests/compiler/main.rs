@@ -81,7 +81,7 @@ impl Drop for Scratch {
 
 /// `be <cmd> <flags> <file>`.
 pub fn be(cmd: &str, flags: &[&str], file: &Path) -> Output {
-    Command::new(BE).arg(cmd).args(flags).arg(file).output().unwrap()
+    Command::new(BE).args(cmd.split(' ')).args(flags).arg(file).output().unwrap()
 }
 
 pub fn stdout(o: &Output) -> String {
@@ -139,22 +139,30 @@ impl Native {
         let names: Vec<String> = (0..self.objects.len()).map(|n| format!("be_p{n}_main")).collect();
         let declarations: String = names.iter().map(|n| format!("int {n}(void);\n")).collect();
         let main = format!(
-            "#include <stdlib.h>\n{declarations}int main(int argc, char **argv) {{\n\
+            "#include <stdlib.h>\n{declarations}int main(void) {{\n\
              \x20   static int (*const programs[])(void) = {{ {} }};\n\
-             \x20   return argc == 2 ? programs[atoi(argv[1])]() : 2;\n}}\n",
+             \x20   const char *n = getenv(\"BE_TEST_PROGRAM\");\n\
+             \x20   return n ? programs[atoi(n)]() : 2;\n}}\n",
             names.join(", ")
         );
         let path = be::driver::executable_name(self.dir.path("programs"));
-        let mut inputs = vec![self.dir.write("programs_main.c", &main), self.dir.write("be_rt.c", be::frontend::runtime::SOURCE)];
+        let mut inputs = vec![self.dir.write("programs_main.c", &main)];
         inputs.extend_from_slice(&self.objects[1..]);
-        be::driver::toolchain::find().unwrap().link(&self.objects[0], &inputs, &path).unwrap();
+        let compiler = be::driver::toolchain::find().unwrap();
+        for (name, content) in be::driver::prebuilt::files(compiler.prebuilt()).unwrap() {
+            let library = self.dir.path(name);
+            std::fs::write(&library, content).unwrap();
+            inputs.push(library);
+        }
+        compiler.link(&self.objects[0], &inputs, &path).unwrap();
         Executable { path, _dir: self.dir }
     }
 }
 
 impl Executable {
     pub fn run(&self, n: usize) -> Output {
-        Command::new(&self.path).arg(n.to_string()).output().unwrap()
+        // not an argument: the program would see it
+        Command::new(&self.path).env("BE_TEST_PROGRAM", n.to_string()).output().unwrap()
     }
 }
 

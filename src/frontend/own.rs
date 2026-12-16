@@ -751,6 +751,13 @@ impl Func<'_> {
                 self.part_address(o, e.ty, span)?;
             }
             TKind::TempRef(v) => self.expr(v, Mode::Borrow)?,
+            TKind::Bind(local, v, body) => {
+                self.expr(v, Mode::Consume)?;
+                self.state.moved.remove(local);
+                self.expr(body, mode)?;
+                self.borrowed.remove(local);
+                self.borrowed_mut.remove(local);
+            }
             TKind::Nil => {}
             TKind::Some(a) => self.expr(a, mode)?,
             TKind::MakeChan(a) | TKind::Recv(a) | TKind::Close(a) => self.expr(a, Mode::Borrow)?,
@@ -824,6 +831,19 @@ impl Func<'_> {
             TKind::Offset(p, n) => {
                 self.through(p)?;
                 self.expr(n, Mode::Borrow)?;
+            }
+            TKind::Closure(_, kept) => {
+                for v in kept {
+                    let owned = v.ty.is_owned();
+                    self.expr(v, if owned { Mode::Consume } else { Mode::Borrow })?;
+                }
+            }
+            TKind::CallValue(f, args) => {
+                let Type::Fn(t) = f.ty else { unreachable!("checked: a function") };
+                self.expr(f, Mode::Borrow)?;
+                for (a, p) in args.iter_mut().zip(&t.params) {
+                    self.expr(a, if p.is_owned() { Mode::Consume } else { Mode::Borrow })?;
+                }
             }
             TKind::Extern(_, args) => {
                 for a in args {
@@ -909,7 +929,7 @@ pub fn contains(e: &TExpr, hit: &dyn Fn(&TKind) -> bool) -> bool {
     match &e.kind {
         TKind::Neg(a) | TKind::Not(a) | TKind::Convert(a) | TKind::Len(a) | TKind::Deref(a) => contains(a, hit),
         TKind::Field(a, _) | TKind::FieldAddr(a, _) | TKind::Pop(a) | TKind::TempRef(a) => contains(a, hit),
-        TKind::Index(a, b) | TKind::IndexAddr(a, b) | TKind::Push(a, b) | TKind::Contains(a, b) => contains(a, hit) || contains(b, hit),
+        TKind::Index(a, b) | TKind::IndexAddr(a, b) | TKind::Push(a, b) | TKind::Contains(a, b) | TKind::Bind(_, a, b) => contains(a, hit) || contains(b, hit),
         TKind::ListNew(v) => v.iter().any(|a| contains(a, hit)),
         TKind::MapNew(v) => v.iter().any(|(k, a)| contains(k, hit) || contains(a, hit)),
         TKind::MapGet(a, b, c) => contains(a, hit) || contains(b, hit) || contains(c, hit),
@@ -918,7 +938,8 @@ pub fn contains(e: &TExpr, hit: &dyn Fn(&TKind) -> bool) -> bool {
         TKind::New(v, c) => v.iter().chain(c.iter().flat_map(|c| &c.1)).any(|a| contains(a, hit)),
         TKind::Binary(_, a, b) | TKind::Offset(a, b) => contains(a, hit) || contains(b, hit),
         TKind::Ternary(a, b, c) => contains(a, hit) || contains(b, hit) || contains(c, hit),
-        TKind::Call(_, args) | TKind::Extern(_, args) => args.iter().any(|a| contains(a, hit)),
+        TKind::CallValue(f, args) => contains(f, hit) || args.iter().any(|a| contains(a, hit)),
+        TKind::Call(_, args) | TKind::Extern(_, args) | TKind::Closure(_, args) => args.iter().any(|a| contains(a, hit)),
         TKind::Load(_) | TKind::Move(_) | TKind::AddrOf(_) => false,
         TKind::MakeError(a) | TKind::IsSome(a) | TKind::ErrorMessage(a) | TKind::Try(a, _) => contains(a, hit),
         TKind::Some(a) | TKind::Unwrap(a) | TKind::CloneOpt(a) => contains(a, hit),

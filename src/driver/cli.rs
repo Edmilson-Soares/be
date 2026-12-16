@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// The tag of a release is `v` and this; also in Cargo.toml and Cargo.lock.
-const VERSION: &str = "0.5.0-beta.2";
+const VERSION: &str = "0.5.0-beta.3";
 
 const USAGE: &str = "\
 be - experimental compiler (Rust + Inkwell + LLVM)
@@ -20,15 +20,22 @@ USAGE:
     be install [--frozen]                   install the packages of be.toml (--frozen: be.lock must not change)
     be update [name]...                     move to the latest versions that be.toml allows
     be list                                 the packages of the project
-    be check <file.bex>                     type-check only
+    be <file.bex> [args]                    run it at once, in memory (JIT): no file is written and no C
+                                            compiler is needed
+    be run [options] <file.bex> [args]      the same, with options (also: be jit). What begins with `-`
+                                            goes to the program only after `--`
+    be .                                    run the project of this folder (also: be <folder>)
+    be -e '<code>' [args]                   run the code; it can use all of `std`
+    be -p '<expression>' [args]             print its value
     be build <file.bex> [-o out] [options]  compile to a native executable
-    be run   <file.bex> [options] [-- args] build, run, exit with the program's exit code
-    be jit   <file.bex> [options] [-- args] run main() through the LLVM JIT
+    be build run [options] <file.bex> [-o out] [args]
+                                            compile to a native executable and run it
+    be check <file.bex>                     type-check only
     be test [path]... [-t text] [--timeout 30s]
                                             run the functions test_* of the files *.test.bex
     be --version                            print the version
 
-Inside a project (a folder with be.toml) the file can be omitted: `be run`, `be build`, `be check`.
+Inside a project (a folder with be.toml) the file can be omitted: `be run`, `be build`, `be build run`, `be check`.
 A program starts in `fn main()`.
 
 PACKAGES (be add):
@@ -58,8 +65,10 @@ PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg
     -o <path>                  output file (text outputs go to stdout without it)
 
 TARGETS (be build --target):
-    x86_64-unknown-linux-gnu   or linux-x86_64
-    aarch64-unknown-linux-gnu  or linux-arm64
+    x86_64-unknown-linux-musl  or linux-x86_64       static: it runs on any Linux
+    aarch64-unknown-linux-musl or linux-arm64
+    x86_64-unknown-linux-gnu   or linux-x86_64-gnu   with the C library of the system
+    aarch64-unknown-linux-gnu  or linux-arm64-gnu
     x86_64-apple-darwin        or macos-x86_64
     aarch64-apple-darwin       or macos-arm64
     x86_64-pc-windows-gnu      or windows-x86_64
@@ -70,7 +79,11 @@ For another system it is the cross compiler of GCC (such as x86_64-w64-mingw32-g
 
 struct Opts {
     cmd: String,
+    /// `be build run`: the executable also runs.
+    run: bool,
     input: PathBuf,
+    /// `be -e`: the text, instead of that of the file.
+    code: Option<String>,
     output: Option<PathBuf>,
     target: Option<&'static target::Target>,
     opt: u8,
@@ -80,6 +93,7 @@ struct Opts {
     /// A library has no `main`: it can only be checked.
     library: bool,
     json: bool,
+    types: bool,
     stdin: bool,
     /// For `be test`: the function that takes the place of `main`.
     test: Option<String>,
@@ -93,11 +107,17 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     if !["check", "build", "run", "jit"].contains(&cmd.as_str()) {
         return Err(format!("unknown command `{cmd}`"));
     }
+    // the first name after `build`: a file of the program ends in .bex
+    let run = cmd == "build" && it.as_slice().first().is_some_and(|a| a == "run");
+    if run {
+        it.next();
+    }
+    let runs = run || cmd == "run" || cmd == "jit";
     let (mut input, mut output, mut opt, mut emit) = (None, None, 0u8, "exe".to_string());
     let (mut be_opt, mut ssa, mut gvn, mut sccp, mut stats) = (false, false, false, false, false);
     let (mut no_opt, mut no_ssa) = (false, false);
     let mut target = None;
-    let (mut library, mut json, mut stdin, mut test, mut program_args) = (false, false, false, None, Vec::new());
+    let (mut library, mut json, mut types, mut stdin, mut test, mut program_args) = (false, false, false, false, None, Vec::new());
     while let Some(a) = it.next() {
         match a.as_str() {
             "-O0" => opt = 0,
@@ -112,24 +132,39 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--no-opt" => no_opt = true,
             "--stats" => stats = true,
             "--test" if cmd == "jit" => test = Some(it.next().ok_or("`--test` needs a name")?.clone()),
-            "--json" | "--stdin" | "--lib" if cmd != "check" => return Err(format!("`{a}` is only for `be check`")),
+            "--json" | "--types" | "--stdin" | "--lib" if cmd != "check" => return Err(format!("`{a}` is only for `be check`")),
             "--json" => json = true,
+            "--types" => types = true,
             "--stdin" => stdin = true,
             "--lib" => library = true,
-            "--" if cmd == "run" || cmd == "jit" => program_args = it.by_ref().cloned().collect(),
-            "--target" if cmd != "build" => return Err("`--target` is only for `be build`".into()),
+            "--" if runs => program_args = it.by_ref().cloned().collect(),
+            "--target" if cmd != "build" || run => return Err("`--target` is only for `be build`".into()),
             "--target" => target = Some(target::parse(it.next().ok_or("`--target` needs a value")?)?),
             "-o" => output = Some(PathBuf::from(it.next().ok_or("`-o` needs a path")?)),
             "--emit" => emit = it.next().ok_or("`--emit` needs a value")?.clone(),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
-            s => input = Some(PathBuf::from(s)),
+            s if input.is_none() => input = Some(PathBuf::from(s)),
+            s if runs => {
+                program_args.push(s.to_string());
+                program_args.extend(it.by_ref().cloned());
+            }
+            s => return Err(format!("unexpected argument `{s}`")),
         }
     }
+    if (cmd == "run" || cmd == "jit") && emit == "exe" && output.is_some() {
+        return Err(format!("`be {cmd}` writes no file: for an executable, `be build run -o <path>`"));
+    }
     let input = match input {
-        Some(path) => path,
-        None => {
+        Some(path) if !path.is_dir() => path,
+        folder => {
             let here = std::env::current_dir().map_err(|e| e.to_string())?;
-            let project = project::find(&here)?.ok_or("missing input file, and this is not a project (no be.toml)")?;
+            let project = match folder {
+                Some(folder) => {
+                    let folder = canonicalize(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+                    project::read(&folder)?.ok_or_else(|| format!("'{}' is not a project (no be.toml)", folder.display()))?
+                }
+                None => project::find(&here)?.ok_or("missing input file, and this is not a project (no be.toml)")?,
+            };
             library |= project.is_library();
             if library && cmd != "check" {
                 return Err(format!("'{}' is a library: it has nothing to run (use `be check`)", project.name));
@@ -152,16 +187,43 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         gvn,
         sccp,
     };
-    Ok(Opts { cmd, input, output, target, opt, emit, passes, stats, library, json, stdin, test, args: program_args })
+    Ok(Opts { cmd, run, input, code: None, output, target, opt, emit, passes, stats, library, json, types, stdin, test, args: program_args })
 }
 
-pub fn run(args: Vec<String>) -> ExitCode {
+pub fn run(mut args: Vec<String>) -> ExitCode {
+    let mut code = None;
+    if let Some(first) = args.first().cloned() {
+        let shown = first == "-p";
+        if shown || first == "-e" {
+            if args.len() < 2 {
+                eprintln!("be: `{first}` needs the code");
+                return ExitCode::from(2);
+            }
+            code = Some(program_of(&args.remove(1), shown));
+            args[0] = "<code>".into();
+        }
+        // `be app.bex a -b` is `be run app.bex -- a -b`
+        let folder = first == "." || (first.contains(['/', '\\']) && std::path::Path::new(&first).is_dir());
+        if code.is_some() || folder || first.ends_with(".bex") {
+            args.insert(0, "run".into());
+            if args.get(2).is_some_and(|a| a != "--") {
+                args.insert(2, "--".into());
+            }
+        }
+    }
     if args.first().is_some_and(|a| a == "-V" || a == "--version") {
         println!("be {VERSION}");
         return ExitCode::SUCCESS;
     }
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    // for editors: the text of the standard modules, with their comments
+    if args[0] == "modules" {
+        use crate::frontend::{modules::quoted, stdlib::MODULES};
+        let all: Vec<String> = MODULES.iter().map(|m| format!("{}:{}", quoted(m.name), quoted(m.source))).collect();
+        println!("{{{}}}", all.join(","));
         return ExitCode::SUCCESS;
     }
     if args[0] == "test" {
@@ -197,7 +259,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         };
     }
     let opts = match parse_args(&args) {
-        Ok(o) => o,
+        Ok(o) => Opts { code, ..o },
         Err(e) => {
             eprintln!("be: {e}\n\n{USAGE}");
             return ExitCode::from(2);
@@ -225,7 +287,11 @@ fn emit_text(opts: &Opts, text: String) -> Result<u8, String> {
 
 fn execute(opts: &Opts) -> Result<u8, String> {
     let file = opts.input.display().to_string();
-    let src = if opts.stdin { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(&opts.input) };
+    let src = match &opts.code {
+        Some(code) => Ok(code.clone()),
+        None if opts.stdin => std::io::read_to_string(std::io::stdin()),
+        None => std::fs::read_to_string(&opts.input),
+    };
     let src = src.map_err(|e| format!("{file}: {e}"))?;
     let name = file.clone();
 
@@ -247,9 +313,12 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         None => Start::Main,
     };
     if opts.json {
-        let report = crate::frontend::diagnose(&src, &file, start);
+        let (report, types) = crate::frontend::diagnose(&src, &file, start);
         if let Some(report) = &report {
             println!("{}", report.json());
+        }
+        if opts.types {
+            println!("{types}");
         }
         return Ok(report.is_some() as u8);
     }
@@ -318,38 +387,69 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             eprintln!("wrote {}", out.display());
             Ok(0)
         }
-        ("jit", _) => {
+        ("run" | "jit", "exe") => {
             // `be test` already built them
             let libraries = native::load(&module, &opts.input, opts.test.is_some())?;
             let run = || with_llvm(&module, opts.opt, |m, _| llvm::jit_main_with(m, opts.opt, libraries.as_ref()));
             let code = crate::frontend::runtime::with_program_args(&opts.args, run)?;
-            if opts.test.is_none() {
-                eprintln!("[be] jit: main returned {code}");
-            }
             Ok((code & 0xff) as u8)
         }
-        ("build", "exe") => {
+        ("build", "exe") if !opts.run => {
             let out = executable_name_for(opts.output.clone().unwrap_or_else(|| opts.input.with_extension("")), opts.target);
             build_executable_for(&module, opts.opt, opts.target, Some(&opts.input), &out)?;
             eprintln!("wrote {}", out.display());
             Ok(0)
         }
-        ("run", "exe") => {
+        ("build", "exe") => {
+            // in a project, or with `-o`, the executable stays; that of a single file is only for now
+            if let Some(out) = &opts.output {
+                let exe = executable_name_for(out.clone(), None);
+                build_executable_for(&module, opts.opt, None, Some(&opts.input), &exe)?;
+                // a name without a folder would be looked for in the PATH
+                let exe = std::path::absolute(&exe).map_err(|e| e.to_string())?;
+                return exit_code(Command::new(&exe).args(&opts.args).status());
+            }
             let dir = std::env::temp_dir().join(format!("be-run-{}", std::process::id()));
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let exe = dir.join(if cfg!(windows) { "a.exe" } else { "a.out" });
             let built = build_executable_for(&module, opts.opt, None, Some(&opts.input), &exe);
-            let status = built.and_then(|_| Command::new(&exe).args(&opts.args).status().map_err(|e| e.to_string()));
+            let code = built.and_then(|_| exit_code(Command::new(&exe).args(&opts.args).status()));
             let _ = std::fs::remove_dir_all(&dir);
-            let status = status?;
-            match (status.code(), crash(&status)) {
-                (Some(c), None) => {
-                    eprintln!("[be] exit code: {c}");
-                    Ok(c as u8)
-                }
-                (_, why) => Err(format!("program terminated by the system: {}", why.unwrap_or_default())),
-            }
+            code
         }
         (cmd, emit) => Err(format!("unsupported combination: `{cmd}` with `--emit {emit}`")),
     }
+}
+
+/// That of a program that ended, or why the system ended it.
+fn exit_code(status: std::io::Result<std::process::ExitStatus>) -> Result<u8, String> {
+    let status = status.map_err(|e| e.to_string())?;
+    match (status.code(), crash(&status)) {
+        (Some(c), None) => Ok(c as u8),
+        (_, why) => Err(format!("program terminated by the system: {}", why.unwrap_or_default())),
+    }
+}
+
+/// The code of `be -e` as a program: its imports, then a `main` with the rest. `-p` prints it.
+fn program_of(code: &str, print: bool) -> String {
+    use crate::frontend::lexer::{self, Tok};
+    let word = |t: &Tok, w: &str| matches!(t, Tok::Ident(s) if s == w);
+    let tokens = lexer::lex(code).unwrap_or_default();
+    // a whole program
+    if tokens.windows(2).any(|t| word(&t[0].tok, "fn") && word(&t[1].tok, "main")) {
+        return code.to_string();
+    }
+    // an import ends in the text after `from`
+    let mut rest = 0;
+    let mut at = 0;
+    while tokens.get(at).is_some_and(|t| word(&t.tok, "import")) {
+        let Some(n) = tokens[at..].iter().position(|t| matches!(t.tok, Tok::Str(_))) else { break };
+        at += n + 1;
+        rest = tokens[at - 1].span.end;
+    }
+    let (imports, body) = code.split_at(rest);
+    // `std` does not need one, and an unused module costs nothing
+    let std = if tokens[..at].iter().any(|t| word(&t.tok, "std")) { "" } else { "import * as std from \"be:std\"\n" };
+    let body = if print { format!("print({body})") } else { body.to_string() };
+    format!("{std}{imports}\nfn main() {{\n{body}\n}}\n")
 }

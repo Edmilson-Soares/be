@@ -38,18 +38,28 @@ pub fn compile_file(src: &str, file: &str, start: Start) -> Result<(ir::Module, 
 
 fn pipeline(src: &str, file: &str, start: Start) -> Result<(ir::Module, usize), String> {
     let mut sources = modules::Sources::default();
-    let (typed, functions) = analyse(src, file, start, &mut sources).map_err(|d| sources.render(&d))?;
+    let (typed, functions) = analyse(src, file, start, &mut sources, &mut Seen::default()).map_err(|d| sources.render(&d))?;
     let module = lower::lower(&typed);
     crate::driver::check_ir(&module, "lowering")?;
     Ok((module, functions))
 }
 
-/// The first error of the program, for editors.
-pub fn diagnose(src: &str, file: &str, start: Start) -> Option<modules::Report> {
+/// The first error of the program, and the types of its names, in JSON: for editors.
+pub fn diagnose(src: &str, file: &str, start: Start) -> (Option<modules::Report>, String) {
     on_large_stack(|| {
         let mut sources = modules::Sources::default();
-        analyse(src, file, start, &mut sources).err().map(|d| sources.report(&d))
+        let mut seen = Seen::default();
+        let result = analyse(src, file, start, &mut sources, &mut seen);
+        (result.err().map(|d| sources.report(&d)), sources.types(&seen.types.take(), &seen.modules))
     })
+}
+
+/// What an editor wants to know of a program, even of one with an error further on.
+#[derive(Default)]
+pub struct Seen {
+    /// Each variable where it is used, with its type.
+    pub types: std::cell::RefCell<Vec<(String, crate::diag::Span, String)>>,
+    modules: Vec<String>,
 }
 
 /// The functions at the top level of a file that compiles.
@@ -61,11 +71,12 @@ pub fn function_names(src: &str) -> Vec<String> {
 }
 
 /// Everything that can refuse a program; also returns the number of functions.
-fn analyse(src: &str, file: &str, start: Start, sources: &mut modules::Sources) -> Result<(check::TProgram, usize), crate::diag::Diagnostic> {
+fn analyse(src: &str, file: &str, start: Start, sources: &mut modules::Sources, seen: &mut Seen) -> Result<(check::TProgram, usize), crate::diag::Diagnostic> {
     let dir = std::path::Path::new(file).parent().unwrap_or(std::path::Path::new(""));
     let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
     let program = modules::load(src, file, start, &|name| crate::driver::packages::locate(dir, name), sources)?;
-    let mut typed = check::check(&program)?;
+    seen.modules = program.modules.clone();
+    let mut typed = check::check(&program, seen)?;
     own::check(&mut typed)?;
     Ok((typed, program.functions.len()))
 }

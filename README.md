@@ -20,10 +20,10 @@ The language is in development. What exists today is described by milestone:
 |---|---|
 | `docs/M1.md` | numbers, text, control flow, functions |
 | `docs/M2.md` | ownership, references, pointers, calling C |
-| `docs/M3.md` | structs, lists, maps, errors, optionals |
+| `docs/M3.md` | structs, lists, maps, errors, optionals, functions as values |
 | `docs/M4.md` | tasks, channels, `select` |
 | `docs/M5.md` | `main` and modules |
-| `docs/STDLIB.md` | the standard modules: `be:math`, `be:io`, `be:json`, `be:net`, `be:time`, `be:test` |
+| `docs/STDLIB.md` | the standard modules: `be:std`, `be:math`, `be:io`, `be:process`, `be:json`, `be:net`, `be:time`, `be:test` |
 | `docs/PACKAGES.md` | projects, `be add`, libraries from git, and code in C, Rust, Zig or Go (`[link]`) |
 
 Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
@@ -50,21 +50,35 @@ The rest of this page is for building the compiler from its source.
 ## Usage
 Builds and tests are done with Bazel (`scripts/bazel.sh` points to LLVM 19 and the cache); Cargo still works.
 
+    export BE_STD=--host                                     # the runtime in Rust only for this machine; without it, for the installed targets
     scripts/bazel.sh build //:be
     scripts/bazel.sh test //...                              # everything
     scripts/bazel.sh test //... --nocache_test_results       # validate a milestone: really runs
 
     cargo build
     cargo test
-    cargo run -- run examples/hello.bex                      # compiles to a native executable and runs it
-    cargo run -- jit examples/hello.bex                      # runs it without writing an executable
+    cargo run -- run examples/hello.bex                      # runs it at once, in memory (JIT)
+    cargo run -- build run examples/hello.bex                # compiles to a native executable and runs it
     cargo run -- check examples/hello.bex                    # only checks it
     cargo run -- build examples/fib.bex -o fib -O2
     cargo run -- build examples/fib.bex --emit be-ir         # tokens|ast|be-ir|llvm-ir|asm|obj
     cargo run -- build examples/fib.bex --emit llvm-ir -O2   # compare -O0 with -O2
     cargo run -- build examples/fib.bex --stats --emit be-ir # metrics and time per phase
 
-`be build --target <system>` compiles for another system or processor: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`, `x86_64-apple-darwin` or `aarch64-apple-darwin`. In a project the executable goes to `build/<target>/`. LLVM is ready for all of them; the C compiler that links is another one:
+| | |
+|---|---|
+| `be app.bex`, or `be run app.bex` with options | LLVM compiles it in memory and runs it there: it starts in a moment, writes no file and needs no C compiler (only `[link]` does). For development and scripts |
+| `be build app.bex` | a native executable, which runs without `be`. To distribute |
+| `be build run app.bex` | the same, and runs it. In a project, or with `-o`, the executable stays |
+
+The three have the same optimisation options (`-O0` to `-O3`, `-O0` without one). What comes after the file goes to the program (after `be run app.bex`, what begins with `-` needs a `--` before it), and the exit code of the program is that of `be`. `be jit` is the old name of `be run`.
+
+    be app.bex a b                  # a file that begins with `#!/usr/bin/env be` also runs by itself
+    be .                            # the project of this folder; also another folder: be ./tools
+    be -e 'print("hi")'             # code, which can use all of `std`
+    be -p 'std.math.sqrt(2.0)'      # the value of an expression
+
+`be build --target <system>` compiles for another system or processor: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static: they run on any Linux, with nothing installed), the same two with `-gnu` (with the C library of the system), `x86_64-pc-windows-gnu`, `x86_64-apple-darwin` or `aarch64-apple-darwin`. In a project the executable goes to `build/<target>/`. LLVM is ready for all of them; the C compiler that links is another one:
 
 - between two Macs, the one of Apple already does it;
 - for Linux and Windows, the cross compiler of GCC (`x86_64-linux-gnu-gcc`, `aarch64-linux-gnu-gcc`, `x86_64-w64-mingw32-gcc`);

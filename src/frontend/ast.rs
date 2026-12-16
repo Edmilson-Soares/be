@@ -86,6 +86,10 @@ pub enum ExprKind {
     /// `chan<T>(n)` or `chan(n)`.
     MakeChan(Option<(String, Span)>, Option<Box<Expr>>),
     Duration(u64),
+    /// `table["f"](x)`: the function comes from an expression.
+    CallValue(Box<Expr>, Vec<Expr>),
+    /// `fn(x: int): int { ... }`, a function as a value.
+    Lambda(Box<Function>),
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +204,12 @@ pub struct Program {
     pub exports: Vec<Export>,
     /// The text that belongs to the standard modules, in the linked program.
     pub standard: Vec<Span>,
+    /// The number of the module `be:prelude`, if the program may need it.
+    pub prelude: Option<usize>,
+    /// The file of each module: `x$m2` is from the third one.
+    pub modules: Vec<String>,
+    /// Names used in the functions without a name: a top-level variable with one of them is a global.
+    pub inner_names: std::collections::HashSet<String>,
 }
 
 /// `import d from "p"`, `import * as n from "p"`, `import { a, b as c } from "p"`.

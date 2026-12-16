@@ -8,11 +8,16 @@ true true
 true true
 new text [a, b.txt, safe.txt]
 true true true
+3 olá.txt
+1 0
+true false true
+error: ../b: is outside the folder
 false
 src/main.fg a/c ../.. . /x/y
 a/c a a ../../b
 a/b . / / a
 c.txt b a []
+a.tar .profile b
 .gz [] [] []
 nothing
 é []

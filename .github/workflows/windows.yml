@@ -3,8 +3,6 @@ name: windows
 
 on:
   workflow_call:
-  push:
-    branches: [windows]
 
 permissions:
   contents: read
@@ -18,9 +16,13 @@ jobs:
         shell: bash
     env:
       CARGO_BUILD_TARGET: x86_64-pc-windows-msvc # explicit, or llvm-sys looks for static system libraries
-      CC: clang-cl # the runtime uses functions that Microsoft's compiler does not have
+      BE_STD: --ready # build.yml makes it
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: std-pack
+          path: prebuilt
 
       - name: LLVM 19 from the cache
         id: llvm

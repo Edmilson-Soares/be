@@ -25,10 +25,13 @@ fn a_new_project_runs_and_builds() {
 
     // the project is found from any of its folders
     for here in [root.clone(), root.join("src")] {
-        for args in [&["run"][..], &["jit", "-O2"]] {
+        for args in [&["build", "run"][..], &["run"], &["jit", "-O2"]] {
             let o = at(&here, args);
             assert_eq!((stdout(&o).as_str(), code(&o)), ("Hello from hello!\n", 0), "{args:?}: {}", stderr(&o));
         }
+    }
+    for (here, folder) in [(root.clone(), "."), (dir.path(""), "./hello")] {
+        assert_eq!(stdout(&at(&here, &[folder])), "Hello from hello!\n", "{folder}");
     }
     assert_eq!(code(&at(&root, &["check"])), 0);
     assert_eq!(code(&at(&root.join("src"), &["build"])), 0);
@@ -126,7 +129,9 @@ fn check_as_json() {
 fn targets() {
     let dir = Scratch::new("targets");
     std::fs::write(dir.path("a.bex"), "fn main() { print(\"hi\") }\n").unwrap();
-    let cases: [(&str, &[u8]); 5] = [
+    let cases: [(&str, &[u8]); 7] = [
+        ("x86_64-unknown-linux-musl", b"\x7fELF"),
+        ("aarch64-unknown-linux-musl", b"\x7fELF"),
         ("x86_64-unknown-linux-gnu", b"\x7fELF"),
         ("aarch64-unknown-linux-gnu", b"\x7fELF"),
         ("x86_64-apple-darwin", b"\xcf\xfa\xed\xfe\x07"),

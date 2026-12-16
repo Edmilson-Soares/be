@@ -27,6 +27,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          pattern: "{be-*,vscode}"
 
       - name: The tag is the version of the compiler
         run: |

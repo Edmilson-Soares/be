@@ -50,7 +50,7 @@ Without the `import`, the name does not exist. Names use `be:` (like `fogu:`), n
 | `be:protobuff` | Protocol Buffers (proto3): encoding, decoding and BÊ code generation from `.proto` |
 | `be:grpc` | server and client: unary and streaming in both directions, deadlines, cancellation, statuses |
 | `be:cli` | the same style and API as `fogu:cli`: prompts (`input`, `password`, `confirm`, `select`, `multiSelect`), colors and styles, terminal, spinners and bars, tables, arguments (needs lists, structs and errors, M3; and modules, M5) |
-| `be:event` | `EventEmitter`: `on`, `once`, `off`, `emit`; connected to streams, channels, HTTP and the other modules (needs closures and generics) |
+| `be:event` | `EventEmitter`: `on`, `once`, `off`, `emit`; connected to streams, channels, HTTP and the other modules (needs generics) |
 | `be:sqlx` | SQL databases like `fogu:sql`: SQLite, PostgreSQL and MySQL/MariaDB by URL (see below) |
 | `be:math` | **done** (`docs/STDLIB.md`) |
 | `be:time`, `be:json` | like the equivalent `fogu:*` |
@@ -117,12 +117,61 @@ Ownership: a channel **moves** the value; an `emit` **lends it** to the listener
 
 ## Tools
 
-`be run | build | check | fmt | test`, and a VS Code extension (`editors/vscode`). `fmt` does not exist yet.
+`be run | build | build run | check | fmt | test`, and a VS Code extension (`editors/vscode`). `fmt` does not exist yet.
+
+### Running and compiling
+
+| Task | State |
+|---|---|
+| one `be` with the compiler and the runtime: `be run` in memory, with the JIT; `be build`; `be build run` | **done** in 0.5.0-beta.3 |
+| LLVM through [Inkwell](https://github.com/TheDan64/inkwell), the only interface of `src/codegen` | **done** |
+| `llvm-sys` directly | only for what Inkwell does not give, in a function of its own that says why, and from the one that Inkwell exports (`inkwell::llvm_sys`), so that there is a single version. Today it is one call: `LLVMAddSymbol`, for the JIT on Windows |
+| keep the object code of `be run` between runs, by the hash of the sources, the options and the version | next: measure first, with a program of several modules |
+| compile each function when it is called for the first time (ORC, lazy) | after that, if the start of large programs needs it; here `llvm-sys` may be necessary |
+| the short forms of the CLI of Fogu: `be app.bex args`, `be .`, `be -e`, `be -p`, `#!/usr/bin/env be` | **done** in 0.5.0-beta.3 |
+| the others: `--watch` (run again when a file changes), scripts in `be.toml` (`be dev`), `.env`, `be doc`, a REPL | in this order, after `be:http`: a server is what most needs `--watch` |
 
 ## Architecture of what is missing
 
 - **IR:** add `f64`, pointers, indirect calls and checked arithmetic. SSA, GVN, SCCP and the verifiers come to cover them.
 - **Runtime:** library linked into each executable, with a documented internal ABI (in M1 it is C; it moves to Rust in M2): `memory`, `string`, `error`, `task`, `channel`, `sync`, `io`, `net`, `platform/{linux,macos}`.
+
+## Programs and compiler without dependencies
+
+Request: as in Go, the executable of `be` and the programs that it makes need nothing installed.
+
+| | State |
+|---|---|
+| Linux programs | **done** with `--target linux-x86_64` and `linux-arm64`: static, with musl |
+| macOS programs | only `libSystem`, which is part of the system (Go does the same) |
+| Windows programs | only DLLs of the system |
+| `be build` without a C compiler | `be` brings the runtime and the modules already compiled for each target, the C library (musl, MinGW-w64) and a linker (`lld`, part of LLVM). Any system then builds for all |
+| `be` on Linux | today it needs glibc 2.35; static, as its programs. `be run` with `[link]` loads a library, which a static program cannot do: there it builds and runs an executable |
+
+A C compiler will only be needed for the C files of `[link]`.
+
+## Several cores
+
+Request: tasks on several cores (M:N), in the style of Fogu and efficient for BÊ. Not started: it comes after 0.5.0-beta.3.
+
+Fogu has one interpreter, scheduler and reactor for each thread (`sync.Worker`), a task never leaves the thread where it started, and values cross as copies. BÊ keeps the first two and does not need the copies: a task already receives only copies or values that it owns, so it can start on any core with the same `be f(x)`.
+
+- **One scheduler for each core**, with its own tasks, timers and wait for the network. A task that has not started yet may go to a core without work; after it starts it stays there, so the state of the native modules (`TEXT`, `ITEMS`) belongs to a thread and needs no locks.
+- **Shared:** channels and functions as values, with atomic counts, and a lock in each channel.
+- **Global `let`:** the compiler knows which functions reach one. Their tasks stay on the main thread, as today; the others may go anywhere. No program has a data race, and none has to change.
+- **One core:** a program without `be` pays nothing: the other threads start with the first task that may leave.
+
+To measure before the design is closed:
+
+| Question | Proof |
+|---|---|
+| a core without work while another has too much | tasks of very different lengths: total time against the ideal, and the slowest 1% |
+| a task that computes and never waits | lateness of a 10 ms timer on the same core (Fogu: as long as the computation) |
+| native calls that block: files, names, the input on Windows | a pool of threads against a call on the core |
+| cost of atomic counts and locks | `bench/` and channels with one core: at most 5% slower than today |
+| cancelling, signals and the end of `main` with tasks on other cores | programs in `tests/`, with the check of leaks and ThreadSanitizer |
+
+`be:http` does not show any of this in its API: the same program uses one core or all of them.
 
 ## Platforms that Fogu has and BÊ does not
 

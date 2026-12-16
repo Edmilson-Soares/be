@@ -1,0 +1,1 @@
+exports_files(["Cargo.toml"])  # only Cargo builds it, in scripts/std.sh
