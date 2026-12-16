@@ -33,9 +33,16 @@ if (-not [Environment]::Is64BitOperatingSystem) { throw "there is no BE for 32-b
 $version = if ($env:BE_VERSION) { $env:BE_VERSION.TrimStart("v") } else { "" }
 if (-not $version) {
     # the newest one, also if it is a beta
-    $releases = @(Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=1" -UseBasicParsing | ForEach-Object { $_ })
-    if ($releases.Count -eq 0) { throw "there is no release yet" }
-    $version = $releases[0].tag_name.TrimStart("v")
+    try {
+        $releases = @(Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=1" -UseBasicParsing | ForEach-Object { $_ })
+        if ($releases.Count -gt 0) { $version = $releases[0].tag_name.TrimStart("v") }
+    } catch {
+        # the API answers a limited number of times to each network; the feed has no limit
+        $feed = (Invoke-WebRequest "https://github.com/$repo/releases.atom" -UseBasicParsing).Content
+        if ($feed -is [byte[]]) { $feed = [Text.Encoding]::UTF8.GetString($feed) }
+        if ($feed -match '/releases/tag/v([^"]+)"') { $version = $Matches[1] }
+    }
+    if (-not $version) { throw "there is no release yet" }
 }
 if ($version -notmatch '^[0-9A-Za-z.-]+$') { throw "invalid version: $version" }
 

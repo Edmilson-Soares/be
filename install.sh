@@ -79,8 +79,14 @@ if [ "$system" = macos ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null ||
 
 if [ "$VERSION" = latest ]; then
   # the newest one, also if it is a beta
-  get "https://api.github.com/repos/$REPO/releases?per_page=1" "$tmp/releases" || die "cannot ask GitHub for the latest version: choose one with BE_VERSION"
-  VERSION=$(tr ',' '\n' < "$tmp/releases" | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -n 1)
+  if get "https://api.github.com/repos/$REPO/releases?per_page=1" "$tmp/releases" 2>/dev/null; then
+    VERSION=$(tr ',' '\n' < "$tmp/releases" | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -n 1)
+  # the API answers a limited number of times to each network; the feed has no limit
+  elif get "https://github.com/$REPO/releases.atom" "$tmp/releases"; then
+    VERSION=$(sed -n 's|.*/releases/tag/v\([^"]*\)".*|\1|p' "$tmp/releases" | head -n 1)
+  else
+    die "cannot ask GitHub for the latest version: choose one with BE_VERSION"
+  fi
   [ -n "$VERSION" ] || die "there is no release yet"
 fi
 VERSION=${VERSION#v}
