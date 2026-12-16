@@ -49,6 +49,11 @@ symbols!(
     be_json_fail, be_json_integer, be_json_next, be_json_number, be_json_out, be_json_out_line,
     be_json_out_raw, be_json_out_start, be_json_out_text, be_json_path, be_json_problem, be_json_start,
     be_json_step_index, be_json_step_is_index, be_json_step_name, be_json_stop, be_json_token,
+    // be:net
+    be_net_accept, be_net_address, be_net_bind, be_net_close, be_net_connect, be_net_finish, be_net_is_open,
+    be_net_listen, be_net_next_line, be_net_problem, be_net_read, be_net_read_all, be_net_read_bytes,
+    be_net_read_line, be_net_receive, be_net_resolve, be_net_send, be_net_sender, be_net_set_timeout,
+    be_net_text, be_net_write,
     // be:time
     be_time_days, be_time_format, be_time_local_offset, be_time_monotonic, be_time_now, be_time_parse, be_time_parse_format, be_time_parsed_ms, be_time_parsed_offset, be_time_part, be_time_week,
 );

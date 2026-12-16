@@ -781,6 +781,38 @@ static void expire_timers(int64_t now) {
         if (!t->op->fired && t->deadline <= now) wake(t->op, t->index);
 }
 
+/* Waiting for the system. be:net says how to ask it (`be_set_poller`): the programs that do not use
+ * the network link nothing of it. */
+typedef struct { int64_t handle; int writing, ready; } BePoll;
+typedef struct IoWait {
+    int64_t handle;
+    int writing;
+    Op *op;
+    struct IoWait *next;
+} IoWait;
+static IoWait *io_waits;
+static void (*poller)(BePoll *items, int64_t count, int64_t timeout_ns);
+
+void be_set_poller(void (*p)(BePoll *, int64_t, int64_t)) { poller = p; }
+
+/* wakes the tasks whose handle is ready; `timeout_ns` < 0 waits for one */
+static void poll_system(int64_t timeout_ns) {
+    static BePoll *items;
+    static int64_t capacity;
+    int64_t count = 0, i = 0;
+    for (IoWait *w = io_waits; w; w = w->next) count++;
+    if (count > capacity) {
+        capacity = count * 2;
+        items = realloc(items, (size_t)capacity * sizeof *items);
+        if (!items) die("out of memory");
+    }
+    for (IoWait *w = io_waits; w; w = w->next) items[i++] = (BePoll){w->handle, w->writing, 0};
+    poller(items, count, timeout_ns);
+    i = 0;
+    for (IoWait *w = io_waits; w; w = w->next, i++)
+        if (items[i].ready && !w->op->fired) wake(w->op, 1);
+}
+
 static void destroy_task(Task *t) {
     if (t->prior_task) t->prior_task->later_task = t->later_task;
     else all_tasks = t->later_task;
@@ -806,20 +838,27 @@ static long discard_tasks(void) {
     }
     ready_head = ready_tail = NULL;
     timers = NULL;
+    io_waits = NULL;
     return count;
 }
 
 /* Switches to another task; the current one is already registered somewhere (or has ended). */
 static void schedule(void) {
+    static unsigned turns;
+    /* tasks that are always ready do not stop the others from seeing the system */
+    if (io_waits && ready_head && ++turns % 16 == 0) poll_system(0);
     for (;;) {
         if (timers) expire_timers(now_ns());
         if (ready_head) break;
         int64_t next = -1;
         for (Timer *t = timers; t; t = t->next)
             if (!t->op->fired && (next < 0 || t->deadline < next)) next = t->deadline;
-        if (next < 0) die("deadlock: all tasks are blocked waiting on channels");
-        int64_t wait = next - now_ns();
-        if (wait > 0) {
+        if (next < 0 && !io_waits) die("deadlock: all tasks are blocked waiting on channels");
+        int64_t wait = next < 0 ? -1 : next - now_ns();
+        if (io_waits) {
+            fflush(stdout);
+            poll_system(next >= 0 && wait < 0 ? 0 : wait);
+        } else if (wait > 0) {
             fflush(stdout);
             sleep_ns(wait);
         }
@@ -991,6 +1030,54 @@ void be_chan_close(int64_t h) {
         w->op->closed = 1;
         wake(w->op, w->index);
     }
+}
+
+/* The current task waits until the handle is ready: 1; 0 after `ms` (< 0: no limit); -1 if it was closed. */
+int64_t be_wait_system(int64_t handle, int64_t writing, int64_t ms) {
+    Op op = {current, 0, 0, 0, 0};
+    IoWait w = {handle, (int)writing, &op, NULL};
+    Timer t = {0, &op, 0, NULL};
+    IoWait **end = &io_waits;
+    while (*end) end = &(*end)->next;
+    *end = &w;
+    if (ms >= 0) {
+        t.deadline = now_ns() + ms * 1000000;
+        t.next = timers;
+        timers = &t;
+    }
+    schedule();
+    for (IoWait **i = &io_waits; *i; i = &(*i)->next)
+        if (*i == &w) {
+            *i = w.next;
+            break;
+        }
+    for (Timer **i = &timers; ms >= 0 && *i; i = &(*i)->next)
+        if (*i == &t) {
+            *i = t.next;
+            break;
+        }
+    return op.chosen;
+}
+/* those who wait for the handle: it is going to be closed */
+void be_wake_system(int64_t handle) {
+    for (IoWait *w = io_waits; w; w = w->next)
+        if (w->handle == handle && !w->op->fired) wake(w->op, -1);
+}
+/* the other tasks have a turn */
+void be_yield(void) {
+    make_ready(current);
+    schedule();
+}
+void be_sleep_ms(int64_t ms) {
+    Op op = {current, 0, 0, 0, 0};
+    Timer t = {now_ns() + ms * 1000000, &op, 0, timers};
+    timers = &t;
+    schedule();
+    for (Timer **i = &timers; *i; i = &(*i)->next)
+        if (*i == &t) {
+            *i = t.next;
+            break;
+        }
 }
 
 int64_t be_chan_len(int64_t h) { return chan_of(h)->count; }

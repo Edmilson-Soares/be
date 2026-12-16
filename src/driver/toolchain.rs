@@ -62,6 +62,11 @@ impl Toolchain {
             if !msvc {
                 command.arg("-lm");
             }
+            if self.triple.is_some() && !msvc {
+                command.arg("-lws2_32"); // be:net; with clang, std/net.c says it
+            } else if cfg!(target_os = "linux") {
+                command.arg("-pthread"); // be:net, before glibc 2.34
+            }
         }
         // the same main stack as on the other systems
         match self.triple {
