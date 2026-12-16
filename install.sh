@@ -83,7 +83,11 @@ if [ "$VERSION" = latest ]; then
     VERSION=$(tr ',' '\n' < "$tmp/releases" | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -n 1)
   # the API answers a limited number of times to each network; the feed has no limit
   elif get "https://github.com/$REPO/releases.atom" "$tmp/releases"; then
-    VERSION=$(sed -n 's|.*/releases/tag/v\([^"]*\)".*|\1|p' "$tmp/releases" | head -n 1)
+    # it also has the tags whose files are not there yet: the newest one with files
+    VERSION=
+    for v in $(sed -n 's|.*/releases/tag/v\([0-9A-Za-z.-]*\)".*|\1|p' "$tmp/releases" | head -n 5); do
+      if get "https://github.com/$REPO/releases/download/v$v/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then VERSION=$v; break; fi
+    done
   else
     die "cannot ask GitHub for the latest version: choose one with BE_VERSION"
   fi
