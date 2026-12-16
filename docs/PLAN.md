@@ -50,7 +50,7 @@ Without the `import`, the name does not exist. Names use `be:` (like `fogu:`), n
 | `be:protobuff` | Protocol Buffers (proto3): encoding, decoding and BÊ code generation from `.proto` |
 | `be:grpc` | server and client: unary and streaming in both directions, deadlines, cancellation, statuses |
 | `be:cli` | the same style and API as `fogu:cli`: prompts (`input`, `password`, `confirm`, `select`, `multiSelect`), colors and styles, terminal, spinners and bars, tables, arguments (needs lists, structs and errors, M3; and modules, M5) |
-| `be:event` | `EventEmitter`: `on`, `once`, `off`, `emit`; connected to streams, channels, HTTP and the other modules (needs closures and generics) |
+| `be:event` | `EventEmitter`: `on`, `once`, `off`, `emit`; connected to streams, channels, HTTP and the other modules (needs generics) |
 | `be:sqlx` | SQL databases like `fogu:sql`: SQLite, PostgreSQL and MySQL/MariaDB by URL (see below) |
 | `be:math` | **done** (`docs/STDLIB.md`) |
 | `be:time`, `be:json` | like the equivalent `fogu:*` |

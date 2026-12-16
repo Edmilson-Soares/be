@@ -76,6 +76,8 @@ pub enum Type {
     Error,
     /// `chan<T>`: shared between tasks, with reference counting.
     Chan(&'static Type),
+    /// `fn(A): B`: a function and what it keeps, shared with reference counting.
+    Fn(&'static FnType),
     /// `T?`: a `T` or `nil`.
     Optional(&'static Type),
     /// `(T, error)`: only exists as the result of a function.
@@ -90,7 +92,17 @@ pub enum Type {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FnType {
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
 impl Type {
+    /// Shared with reference counting: each read is one more reference.
+    pub fn is_shared(self) -> bool {
+        matches!(self, Type::Chan(_) | Type::Fn(_))
+    }
     pub fn name(self) -> String {
         let m = |mutable: bool| if mutable { "mut " } else { "" };
         match self {
@@ -105,10 +117,15 @@ impl Type {
             Type::Fallible(t) => return format!("({}, error)", t.name()),
             Type::Optional(t) => return format!("{}?", t.name()),
             Type::Chan(t) => return format!("chan<{}>", t.name()),
+            Type::Fn(f) => {
+                let params: Vec<String> = f.params.iter().map(|t| t.name()).collect();
+                let ret = if f.ret == Type::Unit { String::new() } else { format!(": {}", f.ret.name()) };
+                return format!("fn({}){ret}", params.join(", "));
+            }
             _ => {}
         }
         match self {
-            Type::Ref(..) | Type::Ptr(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Fallible(_) | Type::Optional(_) | Type::Chan(_) => unreachable!(),
+            Type::Ref(..) | Type::Ptr(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Fallible(_) | Type::Optional(_) | Type::Chan(_) | Type::Fn(_) => unreachable!(),
             Type::Error => "error",
             Type::Struct(_, n) => n,
             Type::Int => "int",
@@ -126,7 +143,7 @@ impl Type {
     }
     /// Has an owner, which frees it.
     pub fn is_owned(self) -> bool {
-        matches!(self, Type::String | Type::Error | Type::Optional(_) | Type::Chan(_)) || self.is_compound()
+        matches!(self, Type::String | Type::Error | Type::Optional(_) | Type::Chan(_) | Type::Fn(_)) || self.is_compound()
     }
     /// Structs, lists and arrays.
     pub fn is_compound(self) -> bool {
@@ -183,11 +200,47 @@ fn named_type(n: &str, structs: &[&'static str]) -> Option<Type> {
         let t = named_type(t, structs).filter(|t| !matches!(t, Type::Ref(..) | Type::Error))?;
         Some(intern(if t == Type::Str { Type::String } else { t }))
     };
+    if let Some(inner) = n.strip_prefix("fn(") {
+        let mut depth = 1;
+        let mut params = Vec::new();
+        let mut from = 0;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '(' | '<' | '[' => depth += 1,
+                ')' | '>' | ']' => depth -= 1,
+                _ => {}
+            }
+            if (depth == 1 && c == ',') || depth == 0 {
+                if i > from {
+                    params.push(named_type(&inner[from..i], structs)?);
+                }
+                from = i + 1;
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        let optional = &inner[from..] == "?";
+        let rest = if optional { "" } else { &inner[from..] };
+        let ret = match rest.strip_prefix(':') {
+            Some(t) => return_type(&(t.to_string(), Span::default()), structs).ok()?,
+            None if rest.is_empty() => Type::Unit,
+            None => return None,
+        };
+        if matches!(ret, Type::Ref(..)) {
+            return None;
+        }
+        let ty = Type::Fn(Box::leak(Box::new(FnType { params, ret })));
+        return Some(if optional { Type::Optional(intern(ty)) } else { ty });
+    }
+    if let Some(inner) = n.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        return named_type(inner, structs);
+    }
     if let Some(inner) = n.strip_prefix("map<").and_then(|r| r.strip_suffix('>')) {
         // the comma that separates the key from the value is the outer one
         let mut depth = 0;
         let at = inner.char_indices().find(|&(_, c)| {
-            depth += i32::from(c == '<' || c == '[') - i32::from(c == '>' || c == ']');
+            depth += i32::from("<[(".contains(c)) - i32::from(">])".contains(c));
             c == ',' && depth == 0
         })?;
         let key = element(&inner[..at.0])?;
@@ -332,6 +385,10 @@ pub enum TKind {
     /// `nil` of type `error`.
     Nil,
     /// New channel with this buffer.
+    /// A function as a value, with what it keeps from where it was made.
+    Closure(usize, Vec<TExpr>),
+    /// A call of a value that is a function.
+    CallValue(Box<TExpr>, Vec<TExpr>),
     MakeChan(Box<TExpr>),
     /// `<-ch`: the value, or `nil` if the channel is closed.
     Recv(Box<TExpr>),
@@ -419,6 +476,7 @@ pub struct TExtern {
 }
 
 pub struct TProgram {
+    pub closures: Vec<Closure>,
     pub functions: Vec<TFunction>,
     pub main: TFunction,
     pub globals: Vec<Type>,
@@ -450,6 +508,8 @@ struct Frame {
     /// Scope depth at the entry of each loop.
     loops: Vec<usize>,
     in_function: bool,
+    /// A function that is a value: how many of its first locals are copies that it keeps.
+    kept: usize,
     unsafe_depth: usize,
     boxed: HashSet<usize>,
     declared_ret: Option<Type>,
@@ -462,12 +522,35 @@ struct Frame {
     narrowed: HashSet<usize>,
 }
 
+/// A function that is also a value: its first parameters are what it keeps.
+#[derive(Debug, Clone)]
+pub struct Closure {
+    pub function: usize,
+    pub kept: Vec<Type>,
+    /// The type of the value: the other parameters.
+    pub ty: Type,
+}
+
+/// A function without a name; the first parameters are what it uses from around it.
+#[derive(Clone)]
+struct Lambda {
+    function: Function,
+    kept: usize,
+    /// What its place wants, if it does not say what it returns.
+    ret: Option<Type>,
+}
+
+/// The index of a function without a name is this and its position: the others are in the program.
+const LAMBDA: usize = 1 << 40;
+
 struct Checker<'a> {
     prog: &'a Program,
     seen: &'a super::Seen,
     hints: HashMap<(usize, Vec<Type>), Type>,
     instances: HashMap<(usize, Vec<Type>), usize>,
     functions: Vec<TFunction>,
+    lambdas: HashMap<usize, Lambda>,
+    closures: std::collections::BTreeMap<usize, Closure>,
     globals: Vec<Type>,
     global_names: HashMap<String, Var>,
     /// Names used inside functions: the top-level variables with these names are globals.
@@ -550,6 +633,7 @@ pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
     for f in &prog.functions {
         names_in(&f.body, f.params.iter().map(|p| p.name.clone()).collect(), &mut shared);
     }
+    shared.extend(prog.inner_names.iter().cloned());
     let mut hints = HashMap::new();
     let mut promoted = Vec::new();
     for _ in 0..16 {
@@ -560,6 +644,8 @@ pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
             hints: hints.clone(),
             instances: HashMap::new(),
             functions: Vec::new(),
+            lambdas: HashMap::new(),
+            closures: Default::default(),
             globals: Vec::new(),
             global_names: HashMap::new(),
             shared: shared.clone(),
@@ -581,11 +667,11 @@ pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
         let next: HashMap<_, _> = c.instances.iter().map(|(k, &i)| (k.clone(), c.functions[i].ret)).collect();
         if next == hints && c.promoted.len() == promoted.len() {
             if let Some((k, _)) = next.iter().find(|(_, t)| matches!(t, Type::Unknown | Type::Fallible(Type::Unknown))) {
-                let f = &prog.functions[k.0];
+                let f = c.lambdas.get(&k.0).map_or_else(|| &prog.functions[k.0], |l| &l.function);
                 return fail(format!("cannot infer the return type of '{}': annotate it", f.name), f.span);
             }
             let structs = c.structs.iter().map(|s| s.fields.iter().map(|f| f.1).collect()).collect();
-            return Ok(TProgram { functions: c.functions, main, globals: c.globals, externs: c.externs, structs });
+            return Ok(TProgram { closures: c.closures.into_values().collect(), functions: c.functions, main, globals: c.globals, externs: c.externs, structs });
         }
         hints = next;
         promoted = c.promoted;
@@ -700,6 +786,7 @@ fn writes_self(stmts: &[Stmt], mutating: &HashSet<&str>) -> bool {
                 v.iter().any(|a| (m.contains(name.as_str()) && rooted_at_self(a)) || expr(a, m))
             }
             ExprKind::Template(v) | ExprKind::New(_, v) | ExprKind::List(v) => v.iter().any(|a| expr(a, m)),
+            ExprKind::CallValue(f, v) => expr(f, m) || v.iter().any(|a| expr(a, m)),
             ExprKind::Index(a, b) => expr(a, m) || expr(b, m),
             ExprKind::Map(v) => v.iter().any(|(k, a)| expr(k, m) || expr(a, m)),
             _ => false,
@@ -733,7 +820,7 @@ fn writes_self(stmts: &[Stmt], mutating: &HashSet<&str>) -> bool {
 
 /// Names that a function uses without declaring them (`bound` are those declared so far):
 /// only these refer to top-level variables, which become globals.
-fn names_in(stmts: &[Stmt], mut bound: HashSet<String>, out: &mut HashSet<String>) {
+pub fn names_in(stmts: &[Stmt], mut bound: HashSet<String>, out: &mut HashSet<String>) {
     fn expr(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
         match &e.kind {
             ExprKind::Var(n) => {
@@ -741,7 +828,17 @@ fn names_in(stmts: &[Stmt], mut bound: HashSet<String>, out: &mut HashSet<String
                     out.insert(n.clone());
                 }
             }
-            ExprKind::Template(v) | ExprKind::Call(_, v) | ExprKind::New(_, v) | ExprKind::List(v) => {
+            ExprKind::Call(n, v) => {
+                // the variable may be a function
+                if !bound.contains(n) {
+                    out.insert(n.clone());
+                }
+                v.iter().for_each(|e| expr(e, bound, out))
+            }
+            ExprKind::Lambda(f) => {
+                names_in(&f.body, bound.iter().cloned().chain(f.params.iter().map(|p| p.name.clone())).collect(), out)
+            }
+            ExprKind::Template(v) | ExprKind::New(_, v) | ExprKind::List(v) => {
                 v.iter().for_each(|e| expr(e, bound, out))
             }
             ExprKind::Map(v) => v.iter().for_each(|(k, a)| {
@@ -753,7 +850,7 @@ fn names_in(stmts: &[Stmt], mut bound: HashSet<String>, out: &mut HashSet<String
                 expr(b, bound, out);
             }
             ExprKind::Field(a, _) => expr(a, bound, out),
-            ExprKind::MethodCall(o, _, v) => {
+            ExprKind::MethodCall(o, _, v) | ExprKind::CallValue(o, v) => {
                 expr(o, bound, out);
                 v.iter().for_each(|e| expr(e, bound, out));
             }
@@ -1167,13 +1264,15 @@ impl<'a> Checker<'a> {
         if self.depth > 100 || self.functions.len() > 2000 {
             return fail("too many function instances: annotate the parameter types", span);
         }
-        let f = &self.prog.functions[idx];
+        let lambda = self.lambdas.get(&idx).cloned();
+        let f = lambda.as_ref().map_or_else(|| &self.prog.functions[idx], |l| &l.function);
+        let kept = lambda.as_ref().map_or(0, |l| l.kept);
         let declared = match &f.ret {
             Some(t) => Some(return_type(t, &self.names)?),
-            None => None,
+            None => lambda.as_ref().and_then(|l| l.ret),
         };
         if let Some(Type::Ref(..)) = declared {
-            return fail("references cannot be returned", f.ret.as_ref().unwrap().1);
+            return fail("references cannot be returned", f.ret.as_ref().map_or(f.span, |r| r.1));
         }
         let fallible = matches!(declared, Some(Type::Fallible(_))) || (declared.is_none() && has_return_pair(&f.body));
         let unknown = if fallible { Type::Fallible(intern(Type::Unknown)) } else { Type::Unknown };
@@ -1192,6 +1291,7 @@ impl<'a> Checker<'a> {
         let mut fr = Frame {
             scopes: vec![HashMap::new()],
             in_function: true,
+            kept,
             declared_ret: match declared {
                 Some(Type::Fallible(t)) => Some(*t),
                 t => t,
@@ -1199,11 +1299,12 @@ impl<'a> Checker<'a> {
             fallible,
             ..Frame::default()
         };
-        for (p, ty) in f.params.iter().zip(&key.1) {
+        for (k, (p, ty)) in f.params.iter().zip(&key.1).enumerate() {
             let place = Place::Local(fr.locals.len());
             fr.locals.push((p.name.clone(), *ty));
             self.note(&p.name, p.span, *ty);
-            fr.scopes[0].insert(p.name.clone(), Var { place, ty: *ty, mutable: true, decl: None });
+            // what it keeps is a copy: to change it would do nothing outside
+            fr.scopes[0].insert(p.name.clone(), Var { place, ty: *ty, mutable: k >= kept, decl: None });
         }
         let mut body = self.stmts(&mut fr, &f.body)?;
         body.push(TStmt::Drop { places: scoped(&fr, 0), end: true });
@@ -1306,6 +1407,116 @@ impl<'a> Checker<'a> {
         Ok(place)
     }
 
+    /// The variable with this name, if there is one.
+    fn variable(&self, fr: &Frame, name: &str) -> Option<Var> {
+        let local = fr.scopes.iter().rev().find_map(|s| s.get(name)).copied();
+        local.or_else(|| fr.in_function.then(|| self.global_names.get(name).copied()).flatten())
+    }
+
+    /// The function of the program with this name, if no variable has it.
+    fn named_function(&self, fr: &Frame, name: &str) -> Option<usize> {
+        if self.variable(fr, name).is_some() {
+            return None;
+        }
+        self.prog.functions.iter().position(|f| f.name == name)
+    }
+
+    /// The types of the parameters of a function that is a value: its own, or those of the place.
+    fn value_params(&self, params: &[Param], want: Option<&FnType>, span: Span) -> R<Vec<Type>> {
+        if let Some(w) = want {
+            if w.params.len() != params.len() {
+                return fail(format!("this function takes {} argument(s), but its place wants {}", params.len(), w.params.len()), span);
+            }
+        }
+        params.iter().enumerate().map(|(i, p)| match (&p.ty, want) {
+            (Some(t), _) => annotation(t, &self.names),
+            (None, Some(w)) => Ok(w.params[i]),
+            (None, None) => fail(format!("what is the type of '{}'? write it: fn({}: int)", p.name, p.name), p.span),
+        }).collect()
+    }
+
+    fn closure(&mut self, idx: usize, kept: Vec<TExpr>, types: Vec<Type>, params: Vec<Type>, want: Option<&FnType>, span: Span) -> R<TExpr> {
+        let (id, ret) = self.instantiate(idx, types, span)?;
+        let ty = Type::Fn(Box::leak(Box::new(FnType { params, ret })));
+        if let Some(w) = want {
+            let known = |t: Type| !matches!(t, Type::Unknown | Type::Fallible(Type::Unknown));
+            let Type::Fn(own) = ty else { unreachable!() };
+            if own.params != w.params || (own.ret != w.ret && known(own.ret) && known(w.ret)) {
+                let want = Type::Fn(Box::leak(Box::new(w.clone())));
+                return fail(format!("type mismatch: expected {}, got {}", want.name(), ty.name()), span);
+            }
+        }
+        self.closures.insert(id, Closure { function: id, kept: kept.iter().map(|v| v.ty).collect(), ty });
+        Ok(TExpr { kind: TKind::Closure(id, kept), ty, span })
+    }
+
+    /// A function of the program as a value.
+    fn function_value(&mut self, idx: usize, want: Option<&FnType>, span: Span) -> R<TExpr> {
+        let params = self.value_params(&self.prog.functions[idx].params, want, span)?;
+        self.closure(idx, Vec::new(), params.clone(), params, want, span)
+    }
+
+    /// `fn(x) { ... }`: it keeps what it uses from around it, text as a copy, and becomes the owner of
+    /// the structs, lists and maps.
+    fn lambda(&mut self, fr: &mut Frame, f: &Function, want: Option<&FnType>, span: Span) -> R<TExpr> {
+        let params = self.value_params(&f.params, want, span)?;
+        let mut used = HashSet::new();
+        names_in(&f.body, f.params.iter().map(|p| p.name.clone()).collect(), &mut used);
+        let mut used: Vec<String> = used.into_iter().collect();
+        used.sort();
+        let (mut names, mut kept, mut types) = (Vec::new(), Vec::new(), Vec::new());
+        for name in used {
+            let local = fr.scopes.iter().rev().find_map(|s| s.get(&name)).is_some_and(|v| matches!(v.place, Place::Local(_)));
+            if !local {
+                continue;
+            }
+            let v = self.value(fr, &Expr { kind: ExprKind::Var(name.clone()), span })?;
+            let refused = |what: &str| fail(format!("a function cannot keep '{name}', {what}"), span);
+            let (v, ty) = match v.ty {
+                Type::Str => (owned(v), Type::Str),
+                Type::String => (if is_place(&v) { owned(v) } else { v }, Type::Str),
+                Type::Ref(..) | Type::Ptr(..) => return refused("which is a reference: give it what it needs as a copy"),
+                Type::Error => return refused("an error: keep its message"),
+                _ if matches!(v.kind, TKind::Deref(_)) => return refused("which belongs to something else"),
+                Type::Optional(t) => {
+                    let ty = v.ty;
+                    let copy = is_place(&v) && *t == Type::String;
+                    (if copy { TExpr { kind: TKind::CloneOpt(Box::new(v)), ty, span } } else { v }, Type::Ref(false, intern(ty)))
+                }
+                ty if ty.is_compound() => (v, Type::Ref(false, intern(ty))),
+                ty => (v, ty),
+            };
+            names.push(Param { name, ty: None, span });
+            kept.push(v);
+            types.push(ty);
+        }
+        let mut function = f.clone();
+        let count = names.len();
+        function.params.splice(0..0, names);
+        types.extend(&params);
+        let ret = want.map(|w| w.ret).filter(|t| !matches!(t, Type::Unknown | Type::Unit | Type::Fallible(Type::Unknown)));
+        let idx = LAMBDA + span.start;
+        self.lambdas.insert(idx, Lambda { function, kept: count, ret });
+        self.closure(idx, kept, types, params, want, span)
+    }
+
+    /// `f(args)`, where `f` is a variable or a field with a function.
+    fn call_value(&mut self, fr: &mut Frame, name: &str, f: TExpr, args: &[Expr], span: Span) -> R<TExpr> {
+        let f = self.follow(f);
+        let Type::Fn(t) = f.ty else {
+            let why = if matches!(f.ty, Type::Optional(_)) { "may be nil: check it with 'if x != nil' first" } else { "is not a function" };
+            return fail(if name == "this value" { format!("this value {why}") } else { format!("'{name}' {why}") }, span);
+        };
+        if t.params.len() != args.len() {
+            return fail(format!("'{name}' takes {} argument(s), got {}", t.params.len(), args.len()), span);
+        }
+        let (ty, at) = (f.ty, f.span);
+        // it may be replaced while it runs
+        let f = if is_place(&f) { TExpr { kind: TKind::CloneOpt(Box::new(f)), ty, span: at } } else { f };
+        let values = args.iter().zip(&t.params).map(|(a, p)| self.value_as(fr, a, *p)).collect::<R<Vec<_>>>()?;
+        Ok(TExpr { kind: TKind::CallValue(Box::new(f), values), ty: t.ret, span })
+    }
+
     /// For the editors.
     fn note(&self, name: &str, span: Span, ty: Type) {
         self.seen.types.borrow_mut().push((name.to_string(), span, ty.name()));
@@ -1331,7 +1542,7 @@ impl<'a> Checker<'a> {
             }
         }
         if self.prog.functions.iter().any(|f| f.name == name) || is_builtin(name) {
-            return fail(format!("functions as values are not supported yet ('{name}')"), span);
+            return fail(format!("'{name}' is a function of the language: it cannot be a value"), span);
         }
         fail(format!("undefined variable '{name}'"), span)
     }
@@ -1488,7 +1699,13 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if !var.mutable {
-                    return fail(format!("cannot assign to the constant '{name}'"), s.span);
+                    return match var.place {
+                        Place::Local(l) if l < fr.kept => {
+                            let message = format!("cannot assign to '{name}': the function keeps a copy of it");
+                            Err(Diagnostic::new(message, s.span).with_note("what functions change is declared at the top level of the file"))
+                        }
+                        _ => fail(format!("cannot assign to the constant '{name}'"), s.span),
+                    };
                 }
                 if var.ty.is_compound() && matches!(var.place, Place::Global(_)) {
                     return fail("a struct or list that functions use cannot be replaced", s.span);
@@ -1607,7 +1824,7 @@ impl<'a> Checker<'a> {
                     let args = args.iter().map(|a| self.value(fr, a)).collect::<R<Vec<_>>>()?;
                     fn printable(t: Type) -> bool {
                         match t {
-                            Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::Chan(_) => false,
+                            Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::Chan(_) | Type::Fn(_) => false,
                             Type::Map(_, v) => printable(*v),
                             Type::Optional(t) => printable(*t),
                             t => t.element().map_or(true, printable),
@@ -1615,7 +1832,8 @@ impl<'a> Checker<'a> {
                     }
                     let opaque = |a: &&TExpr| !printable(a.ty);
                     if let Some(a) = args.iter().find(opaque) {
-                        return fail(format!("cannot print a {}: print its fields or '*r'", a.ty.name()), a.span);
+                        let instead = if matches!(a.ty, Type::Fn(_)) { "call it" } else { "print its fields or '*r'" };
+                        return fail(format!("cannot print a {}: {instead}", a.ty.name()), a.span);
                     }
                     out.push(TStmt::Print(args));
                 }
@@ -1788,6 +2006,19 @@ impl<'a> Checker<'a> {
     /// Expression whose type is required by the context: literals adopt it.
     fn value_as(&mut self, fr: &mut Frame, e: &Expr, want: Type) -> R<TExpr> {
         use BinOp::*;
+        if let Type::Fn(f) = want.inner() {
+            let made = match &e.kind {
+                ExprKind::Lambda(l) => Some(self.lambda(fr, l, Some(f), e.span)?),
+                ExprKind::Var(n) => match self.named_function(fr, n) {
+                    Some(idx) => Some(self.function_value(idx, Some(f), e.span)?),
+                    None => None,
+                },
+                _ => None,
+            };
+            if let Some(made) = made {
+                return coerce(made, want, e.span);
+            }
+        }
         if let Type::Optional(inner) = want {
             match &e.kind {
                 ExprKind::Nil => return Ok(TExpr { kind: TKind::Nil, ty: want, span: e.span }),
@@ -1963,6 +2194,18 @@ impl<'a> Checker<'a> {
         let ExprKind::Call(name, args) = &e.kind else {
             return fail("'be' launches a function call: be f(...)", e.span);
         };
+        if self.variable(fr, name).is_some_and(|v| matches!(v.ty.inner_ref(), Type::Fn(_))) {
+            let call = self.call(fr, name, args, e.span)?;
+            let TKind::CallValue(f, _) = &call.kind else { unreachable!("a value") };
+            let Type::Fn(f) = f.ty else { unreachable!("checked: a function") };
+            if let Some(t) = f.params.iter().find(|t| matches!(t, Type::Ref(..) | Type::Str | Type::Ptr(..))) {
+                return fail(format!("a task cannot take {}: it would borrow from its creator", t.name()), e.span);
+            }
+            if matches!(f.ret, Type::Fallible(_)) {
+                return fail(format!("the error of '{name}' would be lost: handle it in the task and send the result on a channel"), e.span);
+            }
+            return Ok(call);
+        }
         let Some(idx) = self.prog.functions.iter().position(|f| f.name == *name) else {
             return fail(format!("'be' needs a function of the program, not '{name}'"), e.span);
         };
@@ -2082,14 +2325,13 @@ impl<'a> Checker<'a> {
 
     fn value(&mut self, fr: &mut Frame, e: &Expr) -> R<TExpr> {
         let t = self.expr(fr, e)?;
-        // a channel is shared: each read is one more reference
-        if matches!(t.ty, Type::Chan(_)) && is_place(&t) {
+        if t.ty.is_shared() && is_place(&t) {
             let (ty, span) = (t.ty, t.span);
             return Ok(TExpr { kind: TKind::CloneOpt(Box::new(t)), ty, span });
         }
         // a copyable `T?` is read as a copy; the text of a global too
         if let Type::Optional(inner) = t.ty {
-            if is_place(&t) && (!inner.is_owned() || (*inner == Type::String && global_root(&t))) {
+            if is_place(&t) && (!inner.is_owned() || matches!(inner, Type::Fn(_)) || (*inner == Type::String && global_root(&t))) {
                 let (ty, span) = (t.ty, t.span);
                 return Ok(TExpr { kind: TKind::CloneOpt(Box::new(t)), ty, span });
             }
@@ -2140,7 +2382,7 @@ impl<'a> Checker<'a> {
                 _ => TExpr { kind: TKind::Not(Box::new(some)), ty: Bool, span },
             });
         }
-        if matches!(a.ty, Type::Chan(_)) || matches!(b.ty, Type::Chan(_)) {
+        if a.ty.is_shared() || b.ty.is_shared() {
             return mismatch();
         }
         if matches!(a.ty, Type::Ref(..)) || matches!(b.ty, Type::Ref(..)) {
@@ -2237,8 +2479,8 @@ impl<'a> Checker<'a> {
             // the part ends with the whole: what is left is a copy
             v = match v.ty {
                 t if t.is_text() => owned(v),
-                Type::Chan(_) => TExpr { ty: v.ty, kind: TKind::CloneOpt(Box::new(v)), span },
-                Type::Optional(t) if !t.is_owned() || *t == Type::String => {
+                t if t.is_shared() => TExpr { ty: v.ty, kind: TKind::CloneOpt(Box::new(v)), span },
+                Type::Optional(t) if !t.is_owned() || *t == Type::String || matches!(t, Type::Fn(_)) => {
                     TExpr { ty: v.ty, kind: TKind::CloneOpt(Box::new(v)), span }
                 }
                 t if t.is_compound() || t.is_owned() => {
@@ -2563,7 +2805,7 @@ impl<'a> Checker<'a> {
                 } else {
                     TExpr { ty: Type::Str, ..at }
                 }
-            } else if elem.is_boxed_optional() || matches!(elem, Type::Chan(_)) {
+            } else if elem.is_boxed_optional() || elem.is_shared() {
                 TExpr { kind: TKind::CloneOpt(Box::new(at)), ty: elem, span }
             } else if elem.is_owned() {
                 self.address_of(fr, at, false)?
@@ -2654,7 +2896,7 @@ impl<'a> Checker<'a> {
             ExprKind::Field(o, _) | ExprKind::Index(o, _) => self.writable(fr, o),
             ExprKind::Deref(_) => Ok(()),
             // a temporary: `server()?.setTimeout(5)`
-            ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::New(..) | ExprKind::Try(_) => Ok(()),
+            ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::CallValue(..) | ExprKind::New(..) | ExprKind::Try(_) => Ok(()),
             _ => fail("this value cannot be changed", e.span),
         }
     }
@@ -2751,6 +2993,11 @@ impl<'a> Checker<'a> {
         let (obj, id) = self.as_struct(obj, object.span)?;
         let st = &self.structs[id as usize];
         let Some(&(f, mutable)) = st.methods.get(name) else {
+            // a field with a function: `server.handler(request)`
+            if let Some(i) = st.fields.iter().position(|f| f.0 == name && matches!(f.1.inner(), Type::Fn(_))) {
+                let field = TExpr { ty: st.fields[i].1, kind: TKind::Field(Box::new(obj), i), span };
+                return self.call_value(fr, name, field, args, span);
+            }
             return fail(format!("'{}' has no method '{name}'", st.name), span);
         };
         let this = if through_ref {
@@ -2855,6 +3102,14 @@ impl<'a> Checker<'a> {
                 p.ty = Type::Ref(mutable, intern(to));
                 Ok(p)
             }
+            // a temporary: `f(&new Place())`
+            ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::CallValue(..) | ExprKind::New(..) | ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Try(_) => {
+                let v = self.value(fr, inner)?;
+                if !v.ty.is_compound() || is_place(&v) || mutable {
+                    return fail("'&' needs a variable", span);
+                }
+                self.address_of(fr, v, false)
+            }
             _ => fail("'&' needs a variable", span),
         }
     }
@@ -2864,6 +3119,7 @@ impl<'a> Checker<'a> {
         let t = |kind, ty| Ok(TExpr { kind, ty, span });
         match &e.kind {
             ExprKind::Ref(mutable, inner) => self.reference(fr, *mutable, inner, e.span),
+            ExprKind::Lambda(f) => self.lambda(fr, f, None, span),
             ExprKind::New(name, args) => self.new_struct(fr, name, args, e.span),
             ExprKind::List(items) => {
                 if items.is_empty() {
@@ -2910,6 +3166,12 @@ impl<'a> Checker<'a> {
                 let v = self.index_of(fr, object, index, span, &mut binds)?;
                 self.release(v, binds)
             }
+            ExprKind::CallValue(f, args) => {
+                let mut binds = Vec::new();
+                let f = self.object(fr, f, &mut binds)?;
+                let call = self.call_value(fr, "this value", f, args, span)?;
+                self.release(call, binds)
+            }
             ExprKind::MethodCall(object, name, args) => self.method_call(fr, object, name, args, e.span),
             ExprKind::Field(object, field) => {
                 let mut binds = Vec::new();
@@ -2930,6 +3192,9 @@ impl<'a> Checker<'a> {
             ExprKind::Str(s) => t(TKind::Str(s.clone()), Type::Str),
             ExprKind::Bool(b) => t(TKind::Bool(*b), Type::Bool),
             ExprKind::Var(n) => {
+                if let Some(idx) = self.named_function(fr, n) {
+                    return self.function_value(idx, None, span);
+                }
                 let v = self.lookup(fr, n, e.span)?;
                 if v.ty == Type::Error && matches!(v.place, Place::Global(_)) {
                     return fail("an error cannot be a variable that functions use", e.span);
@@ -3135,7 +3400,7 @@ impl<'a> Checker<'a> {
                 }
                 return fail(format!("'{name}' does not take {}", from.name()), span);
             }
-            if (matches!(from, Type::Ref(..) | Type::Ptr(..)) || from.is_compound()) && name != "typeof" {
+            if (matches!(from, Type::Ref(..) | Type::Ptr(..) | Type::Fn(_)) || from.is_compound()) && name != "typeof" {
                 if name == "len" && (from.element().is_some() || matches!(from, Type::Map(..))) {
                     let (list, _, _) = self.as_indexable(a, arg.span)?;
                     return Ok(TExpr { kind: TKind::Len(Box::new(list)), ty: Type::Int, span });
@@ -3178,6 +3443,10 @@ impl<'a> Checker<'a> {
                 }
                 _ => fail(format!("unknown builtin '{name}'"), span),
             };
+        }
+        if self.variable(fr, name).is_some_and(|v| matches!(v.ty.inner_ref().inner(), Type::Fn(_))) {
+            let f = self.expr(fr, &Expr { kind: ExprKind::Var(name.to_string()), span })?;
+            return self.call_value(fr, name, f, args, span);
         }
         if let Some(i) = self.externs.iter().position(|f| f.name == name) {
             if fr.unsafe_depth == 0 {

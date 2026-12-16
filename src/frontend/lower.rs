@@ -30,7 +30,7 @@ fn code(t: Type) -> &'static str {
         Type::Bool => "b",
         Type::Str | Type::String | Type::Error => "s",
         Type::Fallible(t) => code(*t),
-        Type::Chan(_) => "i64",
+        Type::Chan(_) | Type::Fn(_) => "i64",
         Type::Optional(inner) if inner.is_owned() => code(*inner),
         Type::Optional(_) => "i64",
         Type::Ref(..) | Type::Ptr(..) => "p",
@@ -59,7 +59,7 @@ fn ir_ty(t: Type) -> Ty {
     match t {
         // all integers and `char` take 64 bits in the IR; the range is checked
         // addresses travel as integers
-        Type::Int | Type::Sized(_) | Type::Char | Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Chan(_) => Ty::I64,
+        Type::Int | Type::Sized(_) | Type::Char | Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Chan(_) | Type::Fn(_) => Ty::I64,
         Type::Float | Type::F32 => Ty::F64,
         Type::Bool => Ty::Bool,
         Type::Str | Type::String | Type::Error => Ty::Str,
@@ -83,6 +83,11 @@ struct Module_ {
     map_drops: HashMap<Type, usize>,
     map_prints: HashMap<Type, usize>,
     chan_drops: HashMap<Type, usize>,
+    /// The functions that are values, and for each type the function that calls them.
+    closures: Vec<Closure>,
+    calls: HashMap<Type, usize>,
+    closure_drop: Option<usize>,
+    closure_copy: Option<usize>,
     /// Task entry function, per launched function.
     tasks: HashMap<usize, String>,
 }
@@ -130,6 +135,10 @@ pub fn lower(p: &TProgram) -> Module {
         map_drops: HashMap::new(),
         map_prints: HashMap::new(),
         chan_drops: HashMap::new(),
+        closures: p.closures.clone(),
+        calls: HashMap::new(),
+        closure_drop: None,
+        closure_copy: None,
         tasks: HashMap::new(),
     };
     let signatures: Vec<Vec<Type>> = p.functions.iter().map(|f| f.params.clone()).collect();
@@ -489,7 +498,15 @@ impl FnLower<'_> {
                 self.declare(*error, err);
             }
             TStmt::Spawn(call) => {
-                let TKind::Call(target, exprs) = &call.kind else { unreachable!("checked: a call") };
+                let values;
+                let (exprs, entry) = match &call.kind {
+                    TKind::Call(target, exprs) => (exprs, self.task_function(*target)),
+                    TKind::CallValue(f, args) => {
+                        values = std::iter::once((**f).clone()).chain(args.iter().cloned()).collect::<Vec<_>>();
+                        (&values, self.closure_task(f.ty))
+                    }
+                    _ => unreachable!("checked: a call"),
+                };
                 let mark = self.held.len();
                 let args: Vec<Value> = exprs.iter().map(|a| self.operand(a)).collect();
                 self.held.truncate(mark);
@@ -499,7 +516,6 @@ impl FnLower<'_> {
                     let addr = self.field_addr(pack.clone(), k);
                     self.poke(a.ty, addr, v);
                 }
-                let entry = self.task_function(*target);
                 let address = self.rt(&format!("__be_fnaddr.{entry}"), &[], Ty::I64, vec![]);
                 self.rt("be_spawn", &[Ty::I64, Ty::I64], Ty::Unit, vec![address, pack]);
             }
@@ -597,6 +613,10 @@ impl FnLower<'_> {
                 let (callee, name) = self.chan_function(*element);
                 self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
             }
+            Type::Fn(_) => {
+                let callee = self.closure_drop();
+                self.emit(Inst::Call { dst: None, callee, name: "$drop$fn".into(), args: vec![v] });
+            }
             Type::Map(..) => {
                 let (callee, name) = self.map_function(t, false);
                 self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
@@ -691,12 +711,16 @@ impl FnLower<'_> {
 
     /// A new function, with no return value and one integer parameter.
     fn generate(&mut self, name: &str, body: impl FnOnce(&mut FnLower)) -> usize {
+        self.generate_with(name, vec![Ty::I64], Ty::Unit, body)
+    }
+
+    fn generate_with(&mut self, name: &str, params: Vec<Ty>, ret: Ty, body: impl FnOnce(&mut FnLower)) -> usize {
         let id = self.m.funcs.len();
         let shell = Func {
             name: name.to_string(),
             external: false,
-            params: vec![Ty::I64],
-            ret: Ty::Unit,
+            params,
+            ret,
             slots: Vec::new(),
             slot_names: Vec::new(),
             ntemps: 0,
@@ -726,6 +750,161 @@ impl FnLower<'_> {
         let done = l.f;
         self.m.funcs[id] = done;
         id
+    }
+
+    // A function as a value is an object with the number of its closure, the number of references and
+    // what it keeps. A call chooses by that number between the functions of the same type: each one is
+    // called directly, and the optimiser sees it.
+
+    /// Runs `body` if the object is not `nil`.
+    fn if_some(&mut self, body: impl FnOnce(&mut FnLower)) {
+        let some = self.cmp(CmpKind::Ne, Ty::I64, Value::Param(0), Value::ConstInt(0, Ty::I64));
+        let (start, end) = (self.new_block(), self.new_block());
+        self.terminate(Term::CondBr { cond: some, then_bb: start, else_bb: end });
+        self.cur = start;
+        body(self);
+        self.terminate(Term::Br(end));
+        self.cur = end;
+    }
+
+    /// Changes the number of references, and gives the new one.
+    fn references(&mut self, by: i64) -> Value {
+        let at = self.field_addr(Value::Param(0), 1);
+        let before = self.peek(Type::Int, at.clone());
+        let dst = self.temp();
+        self.emit(Inst::Bin { dst, op: BinKind::Add, ty: Ty::I64, lhs: before, rhs: Value::ConstInt(by, Ty::I64) });
+        self.poke(Type::Int, at, Value::Temp(dst));
+        Value::Temp(dst)
+    }
+
+    fn closure_copy(&mut self) -> usize {
+        if let Some(id) = self.m.closure_copy {
+            return id;
+        }
+        self.m.closure_copy = Some(self.m.funcs.len());
+        self.generate("$copy$fn", |l| {
+            l.if_some(|l| {
+                l.references(1);
+            })
+        })
+    }
+
+    fn closure_drop(&mut self) -> usize {
+        if let Some(id) = self.m.closure_drop {
+            return id;
+        }
+        self.m.closure_drop = Some(self.m.funcs.len());
+        self.generate("$drop$fn", |l| {
+            l.if_some(|l| {
+                let left = l.references(-1);
+                let last = l.cmp(CmpKind::Eq, Ty::I64, left, Value::ConstInt(0, Ty::I64));
+                let (start, done) = (l.new_block(), l.new_block());
+                l.terminate(Term::CondBr { cond: last, then_bb: start, else_bb: done });
+                l.cur = start;
+                let at = l.field_addr(Value::Param(0), 0);
+                let number = l.peek(Type::Int, at);
+                for c in l.m.closures.clone().into_iter().filter(|c| c.kept.iter().any(|t| t.is_owned())) {
+                    let next = l.when(number.clone(), c.function);
+                    for (k, t) in c.kept.iter().enumerate().filter(|(_, t)| t.is_owned()) {
+                        let addr = l.field_addr(Value::Param(0), 2 + k);
+                        let v = l.peek(*t, addr);
+                        l.free(*t, v);
+                    }
+                    l.terminate(Term::Br(next));
+                    l.cur = next;
+                }
+                l.rt("be_struct_drop", &[Ty::I64], Ty::Unit, vec![Value::Param(0)]);
+                l.terminate(Term::Br(done));
+                l.cur = done;
+            })
+        })
+    }
+
+    /// Goes on only for the closure of `function`; gives the block for the others.
+    fn when(&mut self, number: Value, function: usize) -> BlockId {
+        let same = self.cmp(CmpKind::Eq, Ty::I64, number, Value::ConstInt(function as i64, Ty::I64));
+        let (then_bb, else_bb) = (self.new_block(), self.new_block());
+        self.terminate(Term::CondBr { cond: same, then_bb, else_bb });
+        self.cur = then_bb;
+        else_bb
+    }
+
+    /// Calls a value of type `ty`: the object and the arguments.
+    fn closure_call(&mut self, ty: Type) -> (usize, String) {
+        if let Some(&id) = self.m.calls.get(&ty) {
+            return (id, self.m.funcs[id].name.clone());
+        }
+        let Type::Fn(signature) = ty else { unreachable!("checked: a function") };
+        let id = self.m.funcs.len();
+        self.m.calls.insert(ty, id);
+        let name = format!("$call$fn${id}");
+        let params = std::iter::once(Ty::I64).chain(signature.params.iter().map(|t| ir_ty(*t))).collect();
+        let ret = ir_ty(signature.ret);
+        self.generate_with(&name, params, ret, |l| {
+            l.if_some(|l| {
+                let at = l.field_addr(Value::Param(0), 0);
+                let number = l.peek(Type::Int, at);
+                for c in l.m.closures.clone().into_iter().filter(|c| c.ty == ty) {
+                    let next = l.when(number.clone(), c.function);
+                    let wants = l.signatures[c.function].clone();
+                    let mut args = Vec::new();
+                    for (k, (t, want)) in c.kept.iter().zip(wants).enumerate() {
+                        let addr = l.field_addr(Value::Param(0), 2 + k);
+                        args.push(if matches!(want, Type::Ref(..)) { addr } else { l.peek(*t, addr) });
+                        if t.is_shared() {
+                            let v = args[k].clone();
+                            l.share(*t, v);
+                        }
+                    }
+                    args.extend((0..signature.params.len()).map(|k| Value::Param(k + 1)));
+                    let dst = (ret != Ty::Unit).then(|| l.temp());
+                    let name = l.names[c.function].clone();
+                    l.emit(Inst::Call { dst, callee: c.function, name, args });
+                    l.terminate(Term::Ret(dst.map(Value::Temp)));
+                    l.cur = next;
+                }
+            });
+            let message = l.m.string("this function was never given a value");
+            l.rt("be_die_error", &[Ty::Str], Ty::Unit, vec![message]);
+            l.terminate(Term::Unreachable);
+        });
+        (id, name)
+    }
+
+    /// One more reference to a channel or a function.
+    fn share(&mut self, t: Type, v: Value) {
+        if matches!(t, Type::Chan(_)) {
+            self.rt("be_chan_retain", &[Ty::I64], Ty::I64, vec![v]);
+        } else {
+            let callee = self.closure_copy();
+            self.emit(Inst::Call { dst: None, callee, name: "$copy$fn".into(), args: vec![v] });
+        }
+    }
+
+    /// The task that calls a value: the pack has the function and its arguments.
+    fn closure_task(&mut self, ty: Type) -> String {
+        let (callee, call) = self.closure_call(ty);
+        let name = format!("$spawn{call}");
+        if self.m.funcs.iter().any(|f| f.name == name) {
+            return name;
+        }
+        let Type::Fn(signature) = ty else { unreachable!("checked: a function") };
+        self.generate(&name, |l| {
+            let mut args = Vec::new();
+            for (k, t) in std::iter::once(&ty).chain(&signature.params).enumerate() {
+                let addr = l.field_addr(Value::Param(0), k);
+                args.push(l.peek(*t, addr));
+            }
+            l.rt("be_struct_drop", &[Ty::I64], Ty::Unit, vec![Value::Param(0)]);
+            let dst = (ir_ty(signature.ret) != Ty::Unit).then(|| l.temp());
+            let object = args[0].clone();
+            l.emit(Inst::Call { dst, callee, name: call, args });
+            if let Some(t) = dst.filter(|_| signature.ret.is_owned()) {
+                l.free(signature.ret, Value::Temp(t));
+            }
+            l.free(ty, object);
+        });
+        name
     }
 
     /// Drops a reference to a channel; the last one frees what was left in the buffer.
@@ -1305,8 +1484,9 @@ impl FnLower<'_> {
             }
             TKind::CloneOpt(a) => {
                 let v = self.expr(a);
-                if matches!(e.ty, Type::Chan(_)) {
-                    self.rt("be_chan_retain", &[Ty::I64], Ty::I64, vec![v])
+                if e.ty.is_shared() || matches!(e.ty.inner(), Type::Fn(_)) {
+                    self.share(e.ty.inner(), v.clone());
+                    v
                 } else if e.ty.is_boxed_optional() {
                     self.rt("be_opt_copy", &[Ty::I64], Ty::I64, vec![v])
                 } else {
@@ -1666,6 +1846,38 @@ impl FnLower<'_> {
                 };
                 self.release(a, v);
                 n
+            }
+            TKind::Closure(id, kept) => {
+                let n = Value::ConstInt(kept.len() as i64 + 2, Ty::I64);
+                let values: Vec<Value> = kept.iter().map(|v| self.expr(v)).collect();
+                let object = self.rt("be_struct_new", &[Ty::I64], Ty::I64, vec![n]);
+                for (k, v) in [*id as i64, 1].into_iter().enumerate() {
+                    let addr = self.field_addr(object.clone(), k);
+                    self.poke(Type::Int, addr, Value::ConstInt(v, Ty::I64));
+                }
+                for (k, (e, v)) in kept.iter().zip(values).enumerate() {
+                    let addr = self.field_addr(object.clone(), k + 2);
+                    self.poke(e.ty, addr, v);
+                }
+                object
+            }
+            TKind::CallValue(f, exprs) => {
+                let Type::Fn(signature) = f.ty else { unreachable!("checked: a function") };
+                let mark = self.held.len();
+                let object = self.operand(f);
+                let args: Vec<Value> = exprs.iter().map(|a| self.operand(a)).collect();
+                self.held.truncate(mark);
+                let (callee, name) = self.closure_call(f.ty);
+                let dst = (ir_ty(e.ty) != Ty::Unit).then(|| self.temp());
+                let all = std::iter::once(object.clone()).chain(args.iter().cloned()).collect();
+                self.emit(Inst::Call { dst, callee, name, args: all });
+                for ((a, v), p) in exprs.iter().zip(args).zip(&signature.params) {
+                    if !p.is_owned() {
+                        self.release(a, v);
+                    }
+                }
+                self.free(f.ty, object);
+                dst.map_or(Value::Unit, Value::Temp)
             }
             TKind::Call(id, exprs) => {
                 let mark = self.held.len();

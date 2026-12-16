@@ -20,16 +20,19 @@ pub struct Parser {
     tries: HashMap<usize, bool>,
     /// The `?.` that were a `?` and a `.`.
     split: HashSet<usize>,
+    /// For `Program::inner_names`.
+    inner_names: HashSet<String>,
 }
 
 const MAX_DEPTH: usize = 200;
 
 pub fn parse(toks: Vec<Token>) -> R<Program> {
-    let mut p = Parser { toks, pos: 0, depth: 0, tries: HashMap::new(), split: HashSet::new() };
-    let mut prog = Program { structs: Vec::new(), externs: Vec::new(), functions: Vec::new(), main: Vec::new(), imports: Vec::new(), exports: Vec::new(), standard: Vec::new(), prelude: None, modules: Vec::new() };
+    let mut p = Parser { toks, pos: 0, depth: 0, tries: HashMap::new(), split: HashSet::new(), inner_names: HashSet::new() };
+    let mut prog = Program { structs: Vec::new(), externs: Vec::new(), functions: Vec::new(), main: Vec::new(), imports: Vec::new(), exports: Vec::new(), standard: Vec::new(), prelude: None, modules: Vec::new(), inner_names: HashSet::new() };
     loop {
         p.semicolons();
         if p.peek() == &Tok::Eof {
+            prog.inner_names = p.inner_names;
             return Ok(prog);
         }
         if p.is_word("import") {
@@ -40,7 +43,7 @@ pub fn parse(toks: Vec<Token>) -> R<Program> {
             prog.structs.push(p.struct_decl()?);
         } else if p.is_word("extern") {
             prog.externs.push(p.extern_fn()?);
-        } else if p.is_word("fn") && matches!(p.peek_at(1), Tok::Ident(_)) {
+        } else if p.is_word("fn") {
             prog.functions.push(p.function()?);
         } else {
             let s = p.statement()?;
@@ -275,6 +278,31 @@ impl Parser {
             self.bump();
             self.expect("]")?;
             return Ok((format!("[{inner};{n}]"), start.to(self.prev_span())));
+        }
+        // `(fn(int): int)?`: without the parentheses, what may be nil is the result
+        if self.eat("(") {
+            self.enter()?;
+            let (inner, _) = self.type_name()?;
+            self.expect(")")?;
+            self.depth -= 1;
+            return Ok((format!("({inner})"), start.to(self.prev_span())));
+        }
+        // `fn(int, &T): (String, error)`
+        if self.is_word("fn") {
+            self.bump();
+            self.expect("(")?;
+            self.enter()?;
+            let mut params = Vec::new();
+            while !self.is(")") {
+                params.push(self.type_name()?.0);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+            let ret = if self.eat(":") { format!(":{}", self.return_type()?.0) } else { String::new() };
+            self.depth -= 1;
+            return Ok((format!("fn({}){ret}", params.join(",")), start.to(self.prev_span())));
         }
         if self.eat_word("chan") {
             if !self.eat("<") {
@@ -621,7 +649,7 @@ impl Parser {
         } else if self.is_word("import") || self.is_word("export") {
             return self.error("imports and exports go at the top level of a file");
         } else if self.is_word("fn") {
-            return self.error("nested functions and closures are not supported yet");
+            return self.error("a function inside another one is a value: const f = fn(...) { ... }");
         } else {
             let e = self.expr()?;
             if self.is("<-") && !self.nl() {
@@ -846,11 +874,12 @@ impl Parser {
                     out.push(match part {
                         Part::Lit(s) => Expr { kind: ExprKind::Str(s), span },
                         Part::Code(toks) => {
-                            let mut p = Parser { toks, pos: 0, depth: self.depth, tries: HashMap::new(), split: HashSet::new() };
+                            let mut p = Parser { toks, pos: 0, depth: self.depth, tries: HashMap::new(), split: HashSet::new(), inner_names: HashSet::new() };
                             let e = p.expr()?;
                             if p.peek() != &Tok::Eof {
                                 return p.error("`${...}` takes exactly one expression");
                             }
+                            self.inner_names.extend(p.inner_names);
                             e
                         }
                     });
@@ -870,6 +899,11 @@ impl Parser {
                 }
                 let args = if self.is("(") && !self.nl() { self.arguments()? } else { Vec::new() };
                 ExprKind::New(name, args)
+            }
+            Tok::Ident(s) if s == "fn" && matches!(self.peek_at(1), Tok::Punct("(")) => {
+                let f = self.function_after_keyword("fn".into(), self.span())?;
+                super::check::names_in(&f.body, f.params.iter().map(|p| p.name.clone()).collect(), &mut self.inner_names);
+                ExprKind::Lambda(Box::new(f))
             }
             Tok::Ident(s) if s == "nil" => {
                 self.bump();
@@ -891,7 +925,7 @@ impl Parser {
                 self.bump();
                 let e = self.expr()?;
                 self.expect(")")?;
-                return Ok(e);
+                e.kind
             }
             Tok::Punct("[") => {
                 self.bump();
@@ -939,7 +973,7 @@ impl Parser {
         let mut r = Expr { kind, span: span.to(self.prev_span()) };
         let mut chain = 0;
         loop {
-            let call = matches!(r.kind, ExprKind::Call(..) | ExprKind::MethodCall(..));
+            let call = matches!(r.kind, ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::CallValue(..));
             if call && !self.nl() && self.is_try() {
                 if self.is("?.") || self.split.contains(&self.pos) {
                     self.toks[self.pos].tok = Tok::Punct(".");
@@ -948,6 +982,16 @@ impl Parser {
                     self.bump();
                 }
                 r = Expr { kind: ExprKind::Try(Box::new(r)), span: span.to(self.prev_span()) };
+                continue;
+            }
+            let group = matches!(self.toks[self.pos - 1].tok, Tok::Punct(")"));
+            if self.is("(") && !self.nl() && (call || group || matches!(r.kind, ExprKind::Index(..))) {
+                chain += 1;
+                if chain > MAX_DEPTH {
+                    return self.error("expression is too long");
+                }
+                let args = self.arguments()?;
+                r = Expr { kind: ExprKind::CallValue(Box::new(r), args), span: span.to(self.prev_span()) };
                 continue;
             }
             if !(self.is(".") || (self.is("[") && !self.nl())) {

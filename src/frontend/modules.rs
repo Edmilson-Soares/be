@@ -460,6 +460,7 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
         standard: sources.0.iter().filter(|s| stdlib::find(&s.path).is_some()).map(|s| Span::new(s.base, s.base + s.src.len())).collect(),
         prelude,
         modules: modules.iter().map(|m| m.path.clone()).collect(),
+        inner_names: HashSet::new(),
     };
     let mut externs: HashMap<String, String> = HashMap::new();
     let mut mains: Vec<Vec<Stmt>> = Vec::new();
@@ -508,9 +509,11 @@ fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>, sources:
             sources,
             scopes: Vec::new(),
             uses: RefCell::default(),
+            inner_names: RefCell::default(),
         };
         let mut p = modules[m].program.clone();
         let uses = r.program(&mut p)?;
+        all.inner_names.extend(r.inner_names.take());
         // of the standard modules, only what is used goes into the program; the checker looks for the
         // functions of the prelude by itself
         if modules[m].standard && prelude != Some(m) {
@@ -674,6 +677,7 @@ struct Resolver<'a> {
     scopes: Vec<HashSet<String>>,
     /// The symbols that the declaration being resolved refers to.
     uses: RefCell<HashSet<String>>,
+    inner_names: RefCell<HashSet<String>>,
 }
 
 impl Resolver<'_> {
@@ -1008,6 +1012,12 @@ impl Resolver<'_> {
             _ => {}
         }
         match &mut e.kind {
+            ExprKind::Lambda(f) => {
+                // it sees the variables around it
+                self.function(f, false)?;
+                let names = f.params.iter().map(|p| p.name.clone()).collect();
+                check::names_in(&f.body, names, &mut self.inner_names.borrow_mut());
+            }
             ExprKind::Var(name) => self.name(name, span)?,
             ExprKind::Call(name, args) => {
                 self.name(name, span)?;
@@ -1050,7 +1060,7 @@ impl Resolver<'_> {
                 self.expr(b)?;
                 self.expr(c)?;
             }
-            ExprKind::MethodCall(object, _, args) => {
+            ExprKind::MethodCall(object, _, args) | ExprKind::CallValue(object, args) => {
                 self.expr(object)?;
                 for a in args {
                     self.expr(a)?;

@@ -14,7 +14,7 @@ for f in "$dir"/*.bex; do
     *) modes="jit:-O0 jit:-O2 run:-O0 run:-O2 run:--gvn:--sccp:-O2 run:--no-opt:-O0" ;;
   esac
   for mode in $modes; do
-    BE_MEMCHECK=1 $be $(echo "$mode" | tr : ' ') "$f" >"$tmp/out" 2>"$tmp/err"; got=$?
+    BE_MEMCHECK=1 $be $(echo "$mode" | tr : ' ') "$f" </dev/null >"$tmp/out" 2>"$tmp/err"; got=$?
     case $name in
       cerr_*|err_*) [ $got = 1 ] && grep -qF -- "$(cat "$dir/$name.msg")" "$tmp/err" ;;
       *) [ $got = 0 ] && cmp -s "$tmp/out" "$dir/$name.out" && grep -qx "be: 0 strings live" "$tmp/err" ;;

@@ -1,6 +1,7 @@
 {
   "main": { "prefix": "main", "body": ["fn main() {", "\t$0", "}"], "description": "Where the program starts" },
   "function": { "prefix": "fn", "body": ["fn ${1:name}(${2:n: int}): ${3:int} {", "\t$0", "}"], "description": "Function" },
+  "function value": { "prefix": "fnv", "body": ["fn(${1:x: int}) { $0 }"], "description": "Function as a value" },
   "function with error": { "prefix": "fne", "body": ["fn ${1:name}(${2:n: int}): (${3:int}, error) {", "\tif ${4:n < 0} { return nil, error(\"${5:message}\") }", "\treturn ${0:n}, nil", "}"], "description": "Function that returns a value and an error" },
   "struct": { "prefix": "struct", "body": ["struct ${1:Name} {", "\t${2:value}: ${3:int}", "\tnew(${2:value}: ${3:int}) { self.${2:value} = ${2:value} }", "}"], "description": "Struct with a constructor" },
   "for in": { "prefix": "for", "body": ["for ${1:item} in ${2:list} {", "\t$0", "}"], "description": "Loop over a list" },

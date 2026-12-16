@@ -140,7 +140,7 @@ While a program runs, or the input has nothing, the other tasks go on (on Window
 
 ### Differences from Fogu
 
-`join` has two arguments, and `basename("..")` is `..` instead of nothing. The options of `run` and `spawn` are fields of `Command`, because there are no optional arguments. There are no streams of files yet. `process.on` and `process.emit` wait for functions as values.
+`join` has two arguments, and `basename("..")` is `..` instead of nothing. The options of `run` and `spawn` are fields of `Command`, because there are no optional arguments. There are no streams of files yet. `process.on` and `process.emit` do not exist yet.
 
 ## `be:json`
 
@@ -304,4 +304,4 @@ The first expectation that fails ends the test, with the file and line of the ca
 
 ### Differences from Fogu
 
-`test("name", fn)` and `expect(x).toBe(y)` need functions as values and interfaces, which BÊ does not have yet.
+Tests are functions called `test_*`, not `test("name", fn)`. `expect(x).toBe(y)` needs generics, which BÊ does not have yet.
