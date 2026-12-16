@@ -4,6 +4,8 @@
 //! Each entry has three lengths (name, content, compressed content; 64 bits, little endian), the name
 //! and the compressed content.
 
+mod archive;
+
 use std::{env, fs, process::exit};
 
 fn main() {
@@ -19,14 +21,15 @@ fn run() -> Result<(), String> {
     let mut pack = Vec::new();
     for arg in args {
         let (name, path) = arg.split_once('=').ok_or(format!("`{arg}` has no `=`"))?;
-        let content = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut content = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let quiet = archive::keep_exports(&mut content).map_err(|e| format!("{path}: {e}"))?;
         let compressed = compress(&content)?;
         for length in [name.len(), content.len(), compressed.len()] {
             pack.extend((length as u64).to_le_bytes());
         }
         pack.extend(name.as_bytes());
         pack.extend(&compressed);
-        println!("{name}: {} KiB, {} KiB compressed", content.len() / 1024, compressed.len() / 1024);
+        println!("{name}: {} KiB, {} KiB compressed, {quiet} other symbol(s)", content.len() / 1024, compressed.len() / 1024);
     }
     // without changes, the compiler is not built again
     if fs::read(&out).is_ok_and(|old| old == pack) {

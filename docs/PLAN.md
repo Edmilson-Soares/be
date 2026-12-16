@@ -138,6 +138,29 @@ Request: as in Go, the executable of `be` and the programs that it makes need no
 
 A C compiler will only be needed for the C files of `[link]`.
 
+## Several cores
+
+Request: tasks on several cores (M:N), in the style of Fogu and efficient for BÊ. Not started: it comes after 0.5.0-beta.3.
+
+Fogu has one interpreter, scheduler and reactor for each thread (`sync.Worker`), a task never leaves the thread where it started, and values cross as copies. BÊ keeps the first two and does not need the copies: a task already receives only copies or values that it owns, so it can start on any core with the same `be f(x)`.
+
+- **One scheduler for each core**, with its own tasks, timers and wait for the network. A task that has not started yet may go to a core without work; after it starts it stays there, so the state of the native modules (`TEXT`, `ITEMS`) belongs to a thread and needs no locks.
+- **Shared:** channels and functions as values, with atomic counts, and a lock in each channel.
+- **Global `let`:** the compiler knows which functions reach one. Their tasks stay on the main thread, as today; the others may go anywhere. No program has a data race, and none has to change.
+- **One core:** a program without `be` pays nothing: the other threads start with the first task that may leave.
+
+To measure before the design is closed:
+
+| Question | Proof |
+|---|---|
+| a core without work while another has too much | tasks of very different lengths: total time against the ideal, and the slowest 1% |
+| a task that computes and never waits | lateness of a 10 ms timer on the same core (Fogu: as long as the computation) |
+| native calls that block: files, names, the input on Windows | a pool of threads against a call on the core |
+| cost of atomic counts and locks | `bench/` and channels with one core: at most 5% slower than today |
+| cancelling, signals and the end of `main` with tasks on other cores | programs in `tests/`, with the check of leaks and ThreadSanitizer |
+
+`be:http` does not show any of this in its API: the same program uses one core or all of them.
+
 ## Platforms that Fogu has and BÊ does not
 
 | Platform | What is missing |
