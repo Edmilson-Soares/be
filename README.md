@@ -67,6 +67,14 @@ Pushing a tag with the version that `be --version` prints builds, tests and publ
 | `linux-x86_64`, `linux-arm64` | built on Ubuntu 24.04: needs glibc 2.39 or newer |
 | `macos-x86_64`, `macos-arm64` | |
 
+Download the file of your platform from [Releases](https://github.com/Edmilson-Soares/be/releases):
+
+    tar -xzf be-<version>-<platform>.tar.gz
+    mkdir -p ~/.be/bin && mv be-<version>-<platform>/be ~/.be/bin/
+    export PATH="$HOME/.be/bin:$PATH"
+
+The executables are not signed by Apple: macOS blocks one that was downloaded with a browser until `xattr -d com.apple.quarantine ~/.be/bin/be`.
+
 LLVM is inside the executable. Windows and 32-bit ARM need a port first (`docs/PLAN.md`).
 
 ## Projects and packages

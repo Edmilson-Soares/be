@@ -5,8 +5,8 @@ use crate::frontend::modules::{Start, TEST_FILE};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// No release yet: the milestones are in docs/.
-const VERSION: &str = "0.5.0-dev";
+/// The tag of a release is `v` and this; also in Cargo.toml and Cargo.lock.
+const VERSION: &str = "0.5.0-beta.1";
 
 const USAGE: &str = "\
 be - experimental compiler (Rust + Inkwell + LLVM)
