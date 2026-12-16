@@ -1,10 +1,10 @@
 extern fn abs(x: i32): i32
-extern fn labs(x: i64): i64
+extern fn llabs(x: i64): i64
 extern fn sqrt(x: float): float
 extern fn sqrtf(x: float32): float32
 extern fn toupper(c: i32): i32
 extern fn strlen(s: str): u64
-extern fn strtol(s: str, end: *mut u8, base: i32): i64
+extern fn strtoll(s: str, end: *mut u8, base: i32): i64
 extern fn malloc(n: u64): *mut u8
 extern fn free(p: *mut u8)
 extern fn memset(p: *mut u8, v: i32, n: u64): *mut u8
@@ -15,9 +15,9 @@ fn first(p: *u8): u8 { unsafe { return *p } }
 fn main() {
     let n = 0
     unsafe {
-        print(abs(-5), labs(-7), sqrt(16.0), sqrtf(2.0), char(toupper(97)))
+        print(abs(-5), llabs(-7), sqrt(16.0), sqrtf(2.0), char(toupper(97)))
         let s = String("six!!!")
-        print(strlen(s), strlen("abc" + "de"), strtol("-42", nil, 10))
+        print(strlen(s), strlen("abc" + "de"), strtoll("-42", nil, 10))
         let buf = malloc(8)
         memset(buf, 0, 8)
         for i in 0..3 { *(buf + i) = u8(65 + i) }

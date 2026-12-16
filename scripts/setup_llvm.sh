@@ -45,8 +45,12 @@ case "$NAME" in *windows*)
   # run it in Git Bash, with Visual Studio's C++ tools and clang-cl installed
   curl -fL --retry 3 -o "$DEST/$NAME.tar.xz" \
     "https://github.com/llvm/llvm-project/releases/download/llvmorg-$VERSION/$NAME.tar.xz"
-  (cd "$DEST" && "$SYSTEMROOT/System32/tar.exe" -xf "$NAME.tar.xz" -C llvm.part --strip-components 1 \
-    "$NAME/bin/llvm-config.exe" "$NAME/bin/llvm-lib.exe" "$NAME/include/llvm" "$NAME/include/llvm-c" "$NAME/lib/LLVM*")
+  # 7-Zip: the tar of Windows takes more than 10 minutes with this file
+  (cd "$DEST" && 7z x -so "$NAME.tar.xz" | 7z x -si -ttar -ollvm.unpacked -bso0 \
+    "$NAME/bin/llvm-config.exe" "$NAME/bin/llvm-lib.exe" "$NAME/include/llvm" "$NAME/include/llvm-c" "$NAME/lib/LLVM*.lib")
+  rmdir "$DEST/llvm.part"
+  mv "$DEST/llvm.unpacked/$NAME" "$DEST/llvm.part"
+  rmdir "$DEST/llvm.unpacked"
   # llvm-config asks for libxml2, which only the manifest tools use: an empty library is enough
   echo "" > "$DEST/empty.c"
   (cd "$DEST" && clang-cl -nologo -c empty.c -Foempty.obj && llvm.part/bin/llvm-lib.exe -nologo -out:llvm.part/lib/libxml2s.lib empty.obj)
