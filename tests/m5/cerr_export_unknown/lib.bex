@@ -1,0 +1,4 @@
+export const k = 1
+export let n = 2
+fn hidden() { return 1 }
+export fn f() { return hidden() }

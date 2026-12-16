@@ -1,0 +1,220 @@
+//! AST of the language.
+
+use crate::diag::Span;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    /// `a ?? b`.
+    Coalesce,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        use BinOp::*;
+        match self {
+            Add => "+",
+            Sub => "-",
+            Mul => "*",
+            Div => "/",
+            Rem => "%",
+            Pow => "**",
+            Eq => "==",
+            Ne => "!=",
+            Lt => "<",
+            Le => "<=",
+            Gt => ">",
+            Ge => ">=",
+            And => "&&",
+            Or => "||",
+            Coalesce => "??",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Int(u64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Var(String),
+    /// Pieces of a template string: text or expression.
+    Template(Vec<Expr>),
+    Neg(Box<Expr>),
+    Not(Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+    /// `&x` and `&mut x`.
+    Ref(bool, Box<Expr>),
+    /// `*p`.
+    Deref(Box<Expr>),
+    Nil,
+    Field(Box<Expr>, String),
+    MethodCall(Box<Expr>, String, Vec<Expr>),
+    /// `new Name(args)`.
+    New(String, Vec<Expr>),
+    /// `[a, b]`.
+    List(Vec<Expr>),
+    /// `{key: value}`.
+    Map(Vec<(Expr, Expr)>),
+    Index(Box<Expr>, Box<Expr>),
+    /// `f()?`: propagates the error.
+    Try(Box<Expr>),
+    /// `<-ch`.
+    Recv(Box<Expr>),
+    /// `chan<T>(n)` or `chan(n)`.
+    MakeChan(Option<(String, Span)>, Option<Box<Expr>>),
+    Duration(u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Let { name: String, mutable: bool, ty: Option<(String, Span)>, init: Expr },
+    /// `op` is `None` for `=`, and the operator for `+=`, `-=`, ...
+    Assign { name: String, op: Option<BinOp>, value: Expr },
+    Expr(Expr),
+    If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
+    While { cond: Expr, body: Vec<Stmt> },
+    Loop { body: Vec<Stmt> },
+    /// `for v in start..end`; `v` may be `_`.
+    For { var: String, start: Expr, end: Expr, body: Vec<Stmt> },
+    Block(Vec<Stmt>),
+    Unsafe(Vec<Stmt>),
+    /// `*p = v`; `target` is the pointer.
+    AssignThrough { target: Expr, op: Option<BinOp>, value: Expr },
+    /// `obj.field = v`.
+    AssignField { object: Expr, field: String, op: Option<BinOp>, value: Expr },
+    /// `obj[i] = v`.
+    AssignIndex { object: Expr, index: Expr, op: Option<BinOp>, value: Expr },
+    /// `for x in list` and `for i, x in list`.
+    ForIn { index: Option<String>, var: String, list: Expr, body: Vec<Stmt> },
+    Break,
+    Continue,
+    Return(Option<Expr>),
+    /// `return value, error`.
+    ReturnPair(Expr, Expr),
+    /// `const v, err = f()`.
+    LetPair { value: String, error: String, mutable: bool, init: Expr },
+    /// `be f()`: launches a task.
+    Spawn(Expr),
+    /// `ch <- v`.
+    Send { channel: Expr, value: Expr },
+    Select { cases: Vec<SelectCase>, default: Option<Vec<Stmt>> },
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectOp {
+    /// `case v = <-ch:` or `case <-ch:`.
+    Receive { var: Option<String>, channel: Expr },
+    /// `case ch <- v:`.
+    Send { channel: Expr, value: Expr },
+    /// `case <-timeout(d):`.
+    Timeout(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectCase {
+    pub op: SelectOp,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: Option<(String, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<(String, Span)>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: Option<(String, Span)>,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Struct {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    /// The `new` method.
+    pub ctor: Option<Function>,
+    pub methods: Vec<Function>,
+    pub span: Span,
+}
+
+/// `extern fn`: a C function.
+#[derive(Debug, Clone)]
+pub struct Extern {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<(String, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub structs: Vec<Struct>,
+    pub externs: Vec<Extern>,
+    pub functions: Vec<Function>,
+    /// Top-level `let` and `const`; in the linked program, followed by the body of `main`.
+    pub main: Vec<Stmt>,
+    pub imports: Vec<Import>,
+    pub exports: Vec<Export>,
+}
+
+/// `import d from "p"`, `import * as n from "p"`, `import { a, b as c } from "p"`.
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub path: String,
+    pub span: Span,
+    pub default: Option<(String, Span)>,
+    pub namespace: Option<(String, Span)>,
+    /// (name in the module, local name, position)
+    pub names: Vec<(String, String, Span)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Export {
+    /// `export fn f`, `export { a as b }`, `export default f`.
+    Local { name: String, exported: String, span: Span },
+    /// `export { a as b } from "p"`; with `names` as `None`, `export * from "p"`.
+    From { path: String, names: Option<Vec<(String, String)>>, span: Span },
+}

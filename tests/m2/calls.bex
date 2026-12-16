@@ -1,0 +1,41 @@
+fn show(s) { print("show", s, typeof(s)) }
+fn take(s: String): int { return len(s) }
+fn pass(s: String): String { s += "?" return s }
+fn build(n) {
+    let out = ""
+    for i in 0..n {
+        let piece = `<${i}>`
+        if i == 1 { continue }
+        if i == 3 { break }
+        out += piece
+    }
+    return out
+}
+fn pick(flag, s: String): String {
+    if flag { return s }
+    return "none"
+}
+fn label(n: int): str {
+    if n > 0 { return "pos" }
+    return "neg"
+}
+
+fn main() {
+    let a = build(6)
+    show(a)
+    show(a)
+    show("lit")
+    show(a + "x")
+    print(take(a + "y"), take("abc"))
+    let b = pass(a)
+    print(b, pick(true, b + "1"), pick(false, "zz"), label(1), label(-1))
+    let c = String(b)
+    print(take(c), build(2), build(2) == "<0>", build(2) + build(3))
+    let i = 0
+    while i < 3 {
+        let t = String("x")
+        let u = t
+        i += 1
+        print(u)
+    }
+}

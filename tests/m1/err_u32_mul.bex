@@ -1,0 +1,4 @@
+fn main() {
+    let a: u32 = 4294967295
+    print(a * a)
+}

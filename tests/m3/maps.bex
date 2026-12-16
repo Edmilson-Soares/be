@@ -1,0 +1,11 @@
+fn main() {
+    let m = {a: 1, "b": 2}
+    m["c"] = 3
+    print(m, m["a"], m.has("z"), m.keys(), m.values(), len(m), m.len())
+    print(m.get("zz", 7), m.get("a", 7))
+    for k, v in m { print(k, v) }
+    for k in m { print(k) }
+    m["a"] += 10
+    let e: map<str, int> = {}
+    print(m, e, {[1]: "one", [2]: "two"}, {x: {y: [1]}})
+}

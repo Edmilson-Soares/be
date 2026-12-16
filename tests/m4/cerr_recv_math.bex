@@ -1,0 +1,6 @@
+fn main() {
+    const c = chan<int>(1)
+    c <- 1
+    const v = <-c
+    print(v + 1)
+}

@@ -1,0 +1,47 @@
+struct Host {
+    name = ""
+    port = 22
+    new(name: String, port: int) {
+        self.name = name
+        self.port = port
+    }
+    fn addr() { return `${self.name}:${self.port}` }
+}
+struct Counter {
+    value: int = 0
+    hits: int = 0
+    fn add(n) { self.value += n; self.bump() }
+    fn bump() { self.hits += 1 }
+    fn get() { return self.value }
+}
+struct Money {
+    cents = 0
+    new(cents: int) { self.cents = cents }
+    fn equals(other: &Money) { return self.cents == other.cents }
+}
+struct Logger {
+    prefix = "[log]"
+    fn log(msg) { print(self.prefix, msg) }
+}
+
+fn main() {
+    const h = new Host("web1", 2222)
+    print(h.addr(), h.name, h.port, len(h.name))
+    let c = new Counter()
+    c.add(5)
+    c.add(7)
+    print(c.get(), c.value, c.hits)
+    const a = new Money(5)
+    const b = new Money(5)
+    const d = new Money(6)
+    print(a.equals(&b), a.equals(&d))
+    let s = new Logger()
+    s.log("ready")
+    s.prefix = "[svc]"
+    s.log("ready" + "!")
+    for i in 0..3 {
+        let t = new Host("h" + str(i), i)
+        if i == 1 { continue }
+        print(t.addr())
+    }
+}

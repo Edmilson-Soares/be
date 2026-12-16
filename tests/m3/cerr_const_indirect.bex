@@ -1,0 +1,8 @@
+struct C { value = 0
+ fn reset() { self.set(0) }
+ fn set(n: int) { self.value = n } }
+
+fn main() {
+    const c = new C()
+    c.reset()
+}

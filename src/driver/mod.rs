@@ -1,0 +1,196 @@
+//! Orchestration of the complete pipeline.
+
+pub mod cli;
+pub mod project;
+
+use crate::codegen::llvm::{self, LlvmBackend};
+use crate::ir;
+use inkwell::context::Context;
+use inkwell::module::Module;
+use inkwell::targets::TargetMachine;
+use std::path::Path;
+use std::process::Command;
+
+/// Verifies the BÊ IR; an error here is a defect in the compiler, not in the program.
+pub fn check_ir(ir: &ir::Module, stage: &str) -> Result<(), String> {
+    ir::verify::verify(ir)
+        .map_err(|e| format!("internal compiler error: invalid BÊ IR after {stage}:\n{e}\n"))
+}
+
+/// Verifies the promoted IR (after `mem2reg`), with the strict SSA guarantees.
+pub fn check_promoted(ir: &ir::Module, stage: &str) -> Result<(), String> {
+    ir::verify::verify_promoted(ir)
+        .map_err(|e| format!("internal compiler error: invalid promoted BÊ IR after {stage}:\n{e}\n"))
+}
+
+/// What ran among BÊ IR's own passes.
+#[derive(Debug, Default, Clone)]
+pub struct PassReport {
+    pub opt_slots: Option<ir::opt::Stats>,
+    pub ssa: Option<ir::ssa::SsaStats>,
+    pub opt_ssa: Option<ir::opt::Stats>,
+    pub sccp: Option<ir::sccp::SccpStats>,
+    pub opt_sccp: Option<ir::opt::Stats>,
+    pub after_sccp: Option<ir::metrics::Metrics>,
+    pub gvn: Option<ir::gvn::GvnStats>,
+    pub opt_gvn: Option<ir::opt::Stats>,
+    pub after_gvn: Option<ir::metrics::Metrics>,
+    pub after_opt: Option<ir::metrics::Metrics>,
+    pub after_ssa: Option<ir::metrics::Metrics>,
+}
+
+/// Which of our own passes run. The normal configuration is optimiser + SSA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Passes {
+    /// BÊ IR optimiser (folding, propagation, DCE, block merging).
+    pub opt: bool,
+    /// Pruned `mem2reg` + phi cleanup.
+    pub ssa: bool,
+    /// Global value numbering (requires `ssa`).
+    pub gvn: bool,
+    /// SCCP (requires `ssa`).
+    pub sccp: bool,
+}
+
+impl Default for Passes {
+    fn default() -> Self {
+        Passes { opt: true, ssa: true, gvn: false, sccp: false }
+    }
+}
+
+impl Passes {
+    /// None of our own passes: the IR goes from lowering to LLVM.
+    pub const NONE: Passes = Passes { opt: false, ssa: false, gvn: false, sccp: false };
+}
+
+/// BÊ IR pipeline: optimiser (slots) -> mem2reg -> optimiser (SSA) -> SCCP -> optimiser
+/// (SSA) -> GVN -> optimiser (SSA). The IR is verified after each phase.
+pub fn run_be_passes(m: &mut ir::Module, be_opt: bool, ssa: bool) -> Result<PassReport, String> {
+    run_passes(m, &Passes { opt: be_opt, ssa, gvn: false, sccp: false })
+}
+
+/// Like `run_be_passes`, with optional GVN (requires `ssa`).
+pub fn run_be_passes_gvn(m: &mut ir::Module, be_opt: bool, ssa: bool, gvn: bool) -> Result<PassReport, String> {
+    run_passes(m, &Passes { opt: be_opt, ssa, gvn, sccp: false })
+}
+
+pub fn run_passes(m: &mut ir::Module, p: &Passes) -> Result<PassReport, String> {
+    if (p.gvn || p.sccp) && !p.ssa {
+        return Err("`--gvn` and `--sccp` require SSA (do not combine them with `--no-ssa`/`--no-opt`)".into());
+    }
+    let mut r = PassReport::default();
+    if p.opt {
+        r.opt_slots = Some(ir::opt::optimize(m));
+        check_ir(m, "be-opt")?;
+        r.after_opt = Some(ir::metrics::Metrics::of(m));
+    }
+    if p.ssa {
+        r.ssa = Some(ir::ssa::mem2reg(m).map_err(|e| format!("internal compiler error: {e}\n"))?);
+        check_promoted(m, "mem2reg")?;
+        r.after_ssa = Some(ir::metrics::Metrics::of(m));
+        if p.opt {
+            r.opt_ssa = Some(ir::opt::optimize(m));
+            check_promoted(m, "be-opt (ssa)")?;
+        }
+    }
+    if p.sccp {
+        r.sccp = Some(ir::sccp::sccp(m));
+        check_promoted(m, "sccp")?;
+        if p.opt {
+            r.opt_sccp = Some(ir::opt::optimize(m));
+            check_promoted(m, "be-opt (after sccp)")?;
+        }
+        r.after_sccp = Some(ir::metrics::Metrics::of(m));
+    }
+    if p.gvn {
+        r.gvn = Some(ir::gvn::gvn(m, ir::gvn::Scope::Global));
+        check_promoted(m, "gvn")?;
+        if p.opt {
+            r.opt_gvn = Some(ir::opt::optimize(m));
+            check_promoted(m, "be-opt (after gvn)")?;
+        }
+        r.after_gvn = Some(ir::metrics::Metrics::of(m));
+    }
+    Ok(r)
+}
+
+/// Generates, verifies and optimises the LLVM module and hands it to the callback.
+pub fn with_llvm<R>(
+    ir: &ir::Module,
+    opt: u8,
+    f: impl FnOnce(&Module<'_>, &TargetMachine) -> Result<R, String>,
+) -> Result<R, String> {
+    let ctx = Context::create();
+    let backend = LlvmBackend::new(&ctx, "be");
+    backend.lower_module(ir)?;
+    let machine = llvm::target_machine(opt)?;
+    llvm::prepare_module(&backend.module, &machine, opt)?;
+    f(&backend.module, &machine)
+}
+
+pub fn llvm_ir_text(ir: &ir::Module, opt: u8) -> Result<String, String> {
+    with_llvm(ir, opt, |m, _| Ok(m.print_to_string().to_string()))
+}
+
+/// Compiles and runs `main` through the JIT; returns the return value.
+pub fn jit_run(src: &str, opt: u8) -> Result<i32, String> {
+    jit_run_with(src, opt, false)
+}
+
+/// Like `jit_run`, optionally going through the BÊ IR optimiser first.
+pub fn jit_run_with(src: &str, opt: u8, be_opt: bool) -> Result<i32, String> {
+    jit_run_cfg(src, opt, be_opt, false)
+}
+
+/// Like `jit_run_with`, with the option of converting the IR to SSA (`mem2reg`) before LLVM.
+pub fn jit_run_cfg(src: &str, opt: u8, be_opt: bool, ssa: bool) -> Result<i32, String> {
+    jit_run_full(src, opt, be_opt, ssa, false)
+}
+
+/// Complete pipeline, including optional GVN.
+pub fn jit_run_full(src: &str, opt: u8, be_opt: bool, ssa: bool, gvn: bool) -> Result<i32, String> {
+    jit_run_passes(src, opt, &Passes { opt: be_opt, ssa, gvn, sccp: false })
+}
+
+/// Arbitrary pipeline of our own passes, then JIT.
+pub fn jit_run_passes(src: &str, opt: u8, p: &Passes) -> Result<i32, String> {
+    let (mut module, _) = crate::frontend::compile(src, "<jit>")?;
+    run_passes(&mut module, p)?;
+    with_llvm(&module, opt, |m, _| llvm::jit_main(m, opt))
+}
+
+/// Compiles to a native executable at `out`.
+pub fn build_executable(ir: &ir::Module, opt: u8, out: &Path) -> Result<(), String> {
+    let obj = out.with_extension("o");
+    with_llvm(ir, opt, |m, machine| llvm::write_object(m, machine, &obj))?;
+    // the C runtime is only compiled and linked when the program uses it
+    let runtime = ir.funcs.iter().any(|f| f.external && f.name.starts_with("be_"))
+        || ir.funcs.iter().any(|f| f.external && f.name.starts_with("__be_"));
+    let rt = out.with_extension("be_rt.c");
+    if runtime {
+        std::fs::write(&rt, crate::frontend::runtime::SOURCE).map_err(|e| format!("{}: {e}", rt.display()))?;
+    }
+    let result = link(&obj, runtime.then_some(rt.as_path()), out);
+    let _ = std::fs::remove_file(&obj);
+    let _ = std::fs::remove_file(&rt);
+    result
+}
+
+fn link(obj: &Path, runtime: Option<&Path>, out: &Path) -> Result<(), String> {
+    let mut last = String::new();
+    for linker in ["cc", "clang", "gcc"] {
+        let mut cmd = Command::new(linker);
+        cmd.arg(obj);
+        if let Some(rt) = runtime {
+            cmd.arg("-O2").arg(rt).arg("-lm");
+        }
+        match cmd.arg("-o").arg(out).output() {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => {
+                return Err(format!("linker `{linker}` failed:\n{}", String::from_utf8_lossy(&o.stderr)))
+            }
+            Err(e) => last = format!("could not run `{linker}`: {e}"),
+        }
+    }
+    Err(format!("no linker available ({last})"))
+}

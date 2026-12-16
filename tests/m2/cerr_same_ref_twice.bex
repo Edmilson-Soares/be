@@ -1,0 +1,7 @@
+fn f(x: &mut int, y: &mut int) { }
+
+fn main() {
+    let a = 1
+    let r = &mut a
+    f(r, r)
+}

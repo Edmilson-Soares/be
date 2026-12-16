@@ -1,0 +1,6 @@
+fn main() {
+    let e = error("a")
+    const m = e.message
+    e = nil
+    print(m)
+}

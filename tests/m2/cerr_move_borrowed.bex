@@ -1,0 +1,6 @@
+fn main() {
+    let a = String("x")
+    let v: str = a
+    let b = a
+    print(v)
+}

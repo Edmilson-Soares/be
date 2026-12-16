@@ -1,0 +1,6 @@
+fn main() {
+    let l = [1]
+    let r = &l[0]
+    l.push(2)
+    print(*r)
+}

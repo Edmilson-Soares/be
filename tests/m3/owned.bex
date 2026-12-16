@@ -1,0 +1,43 @@
+struct Name { first = "Ana"; last = "Silva" }
+struct Person {
+    name = new Name()
+    age = 30
+    tags: String
+    fn full(): String { return self.name.first + " " + self.name.last }
+    fn rename(to: String) { self.name.first = to }
+}
+fn birthday(p: &mut Person) { p.age += 1 }
+fn show(p) { print(p.full(), p.age) }
+fn consume(p: Person): int { return p.age }
+fn make(n: int): Person {
+    let p = new Person()
+    p.age = n
+    return p
+}
+
+fn main() {
+    let p = make(5)
+    birthday(&mut p)
+    show(p)
+    p.rename("Rui")
+    let other = p
+    show(other)
+    p = make(9)
+    show(p)
+    print(consume(p), consume(make(1)))
+    let age = &mut other.age
+    *age += 100
+    print(other.age, typeof(other))
+    let v: str = other.name.first
+    print(v)
+    other.name = new Name()
+    print(other.full())
+    other.tags = "a" + "b"
+    other.tags += "c"
+    print(other.tags)
+    for i in 0..3 {
+        let q = make(i)
+        if i == 1 { let moved = q; print("moved", moved.age) }
+        if i == 2 { break }
+    }
+}

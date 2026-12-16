@@ -1,0 +1,6 @@
+export fn load(name: str): int {
+    print("init " + name)
+    return 1
+}
+const ready = load("base")
+export fn name() { return "base" }

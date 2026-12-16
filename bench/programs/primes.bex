@@ -1,0 +1,22 @@
+// Count of primes below N by trial division (calls, early returns, rem with guards).
+fn is_prime(n: int): bool {
+    if n < 2 { return false }
+    let d = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    return true
+}
+
+fn run(limit: int): int {
+    let count = 0
+    for i in 0..limit {
+        if is_prime(i) { count += 1 }
+    }
+    return count
+}
+
+fn main() {
+    print(run(@N@))
+}

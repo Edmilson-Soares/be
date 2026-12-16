@@ -1,0 +1,6 @@
+fn f(x: &int) { return x }
+
+fn main() {
+    let a = 1
+    let r = f(&a)
+}

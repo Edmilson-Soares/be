@@ -1,0 +1,7 @@
+let l = ["a" + "b"]
+fn f() { print(l) }
+
+fn main() {
+    let v: str = l[0]
+    print(v)
+}

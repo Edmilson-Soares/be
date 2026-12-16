@@ -1,0 +1,5 @@
+fn main() {
+    let a = 1
+    let r = &mut a
+    let q = r
+}

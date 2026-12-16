@@ -1,0 +1,5 @@
+fn main() {
+    let a: u8 = 1
+    let b: u16 = 2
+    print(a + b)
+}

@@ -1,0 +1,58 @@
+fn find(l: list<int>, x: int) {
+    for i, v in l { if v == x { return i } }
+    return nil
+}
+fn twice(x: int?) { if x == nil { return 0 } return x * 2 }
+fn show(v) { if v { print("got", v) } else { print("nothing") } }
+
+fn main() {
+    const a = find([10, 20, 30], 20)
+    const b = find([10], 99)
+    print(a, b, a == nil, b == nil, typeof(a))
+    print(a ?? -1, b ?? -1, b ?? a ?? 7)
+    if a != nil { print(a + 1) }
+    if a { print("has", a * 2) }
+    if b == nil { print("none") } else { print(b + 1) }
+    let n: int? = nil
+    if n == nil { n = 5 }
+    print(n + 1)
+    n += 1
+    print(n)
+    n = nil
+    let popped = [1, nil, 3]
+    print(n, popped.pop(), n ?? 0)
+    let c: int? = 4
+    let d = c
+    c = nil
+    print(c, d)
+    let zero: int? = 0
+    if zero { print("zero is not nil") }
+    let s: String? = nil
+    print(s, s ?? "default")
+    s = "hi" + "!"
+    print(s, s ?? "x", len(s))
+    if s != nil && len(s) > 2 { print("long", s) }
+    print(s == nil || len(s) == 0)
+    let f: float? = 1.5
+    let ok: bool? = false
+    let ch: char? = "z"
+    print(f ?? 0.0, ok, ok ?? true, ch)
+    const l: list<int?> = [1, nil, 3]
+    print(l, len(l), l[1] ?? 9, l[0])
+    for x in l { if x { print("item", x) } }
+    let names: list<String?> = ["a" + "b", nil]
+    for x in names { if x != nil { print(x) } }
+    let m: map<str, int?> = {a: 1, b: nil}
+    m["c"] = 3
+    print(m, m["b"] == nil)
+    print(twice(21), twice(nil), twice(n))
+    show(d)
+    let maybe: String? = "hi" + "!"
+    show(maybe)
+    show(n)
+    let count: int? = 3
+    while count != nil && count > 0 {
+        count -= 1
+    }
+    print(count)
+}

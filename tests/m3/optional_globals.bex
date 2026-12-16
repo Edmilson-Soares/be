@@ -1,0 +1,13 @@
+struct C { label: String? = nil }
+let name: String? = "a" + "b"
+let count: int? = 1
+let box = new C()
+fn set() { name = nil count = nil box.label = "new" + "" return 1 }
+
+fn main() {
+    box.label = "old" + ""
+    print(name, count, box.label, set(), name, count, box.label)
+    name = "z" + ""
+    const seen = name ?? "-"
+    print(seen, set(), name ?? "-")
+}

@@ -1,0 +1,5 @@
+import * as m from "./lib"
+
+fn main() {
+    m.n = 3
+}

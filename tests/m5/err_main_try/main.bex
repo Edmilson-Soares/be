@@ -1,0 +1,10 @@
+fn half(n: int): (int, error) {
+    if n % 2 != 0 { return 0, error("odd number") }
+    return n / 2, nil
+}
+
+fn main() {
+    print(half(4)?)
+    print(half(3)?)
+    print("unreachable")
+}

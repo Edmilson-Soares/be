@@ -1,0 +1,4 @@
+fn main() {
+    let a: bool? = nil
+    if a { print(1) }
+}

@@ -1,0 +1,16 @@
+let seen: list<String> = []
+fn note(text: str) { seen.push(text + "!") }
+
+fn main() {
+    const local = "a" + "b"
+    note(local)
+    for i in 0..5 {
+        const inner = "n" + str(i)
+        if i == 2 {
+            print(inner, local, seen)
+            return
+        }
+        note(inner)
+    }
+    print("unreachable")
+}

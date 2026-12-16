@@ -1,0 +1,4 @@
+fn main() {
+    const a = 1
+    let r = &mut a
+}

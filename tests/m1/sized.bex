@@ -1,0 +1,27 @@
+fn add8(x: i8, y: i8): i8 { return x + y }
+fn twice(x) { return x + x }
+
+fn main() {
+    let a: u8 = 25
+    let p: u64 = 120000
+    let total: i64 = 100
+    print(a, p, total + 50, typeof(a), typeof(p), typeof(total))
+    let b: i8 = -128
+    let c: i8 = 127
+    let d: i16 = 32767
+    let e: i32 = -2147483648
+    let f: u32 = 4294967295
+    let g: u64 = 18446744073709551615
+    print(b, c, d, e, f, g)
+    print(u8(300), u8(-1), i8(200), i16(32768), u16(65536), i32(2147483648), u32(-1))
+    print(u64(-1), int(g), u8(3.99), i8(-3.99), int(u8(200)) + 100)
+    print(a + 10, a * 10, a - 25, a / 3, a % 7, a > 20, a == 25, a ** 1)
+    print(g / 2, g % 10, g > 1, g - 1, u64("18446744073709551615"), str(g))
+    let h: u64 = 2
+    print(h ** 63, float(g))
+    print(add8(100, 27), add8(-100, -28), twice(u8(100)), twice(100) + 100)
+    let s: u32 = 0
+    let limit: u32 = 5
+    for i in 0..limit { s += i print(typeof(i), i) }
+    print(s, uint8(255), int32(7), byte(65))
+}

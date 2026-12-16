@@ -1,0 +1,17 @@
+struct Inner { n = 0; items: list<int> = [] }
+struct Outer { inner = new Inner() }
+
+fn main() {
+    let p = new Outer()
+    let r = &mut p
+    r.inner.items.push(1)
+    r.inner.n = 5
+    r.inner.items[0] += 1
+    print(r.inner.n, r.inner.items, len(r.inner.items))
+    p.inner.n += 1
+    print(p.inner.n)
+    let l = [[1], [2]]
+    let m = &mut l
+    m[0].push(3)
+    print(m[0], m[1][0])
+}

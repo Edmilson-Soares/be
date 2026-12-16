@@ -1,0 +1,17 @@
+// Signed division and remainder: the quotient is truncated towards zero
+// and the remainder takes the sign of the dividend.
+// expect-exit: 0
+// expect-out: 3 2
+// expect-out: -3 -2
+// expect-out: -3 2
+// expect-out: 3 -2
+fn show(a: int, b: int) {
+    print(a / b, a % b)
+}
+
+fn main() {
+    show(17, 5)
+    show(-17, 5)
+    show(17, -5)
+    show(-17, -5)
+}

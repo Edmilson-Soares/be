@@ -1,0 +1,3 @@
+import { name, load } from "../base"
+const ready = load("right")
+export fn right() { return "right of " + name() }

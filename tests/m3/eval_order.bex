@@ -1,0 +1,16 @@
+// From left to right: the object, the index or key, and then the value.
+fn f(n: int) { print("f", n) return n }
+fn k(s: str): String { print("k", s) return s + "" }
+
+fn main() {
+    let l = [0, 0, 0]
+    l[f(0)] = f(10)
+    l[f(1)] += f(20)
+    print(l)
+    let g: list<list<int>> = [[1], [2]]
+    g[f(0)] = [f(5), f(6)]
+    print(g)
+    let m: map<String, int> = {[k("a")]: f(1), [k("b")]: f(2)}
+    m[k("c")] = f(3)
+    print(m)
+}

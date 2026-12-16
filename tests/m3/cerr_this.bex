@@ -1,0 +1,4 @@
+struct C { n = 0
+ fn f() { this.n = 1 } }
+
+fn main() {}

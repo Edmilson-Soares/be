@@ -1,0 +1,12 @@
+struct P { name = "x" }
+let g = new P()
+let names = ["a" + "b"]
+let count: list<int> = []
+fn change() { g.name = g.name + "!"; names[0] = names[0] + "?"; names.push("c"); count.push(1) return 1 }
+
+fn main() {
+    let v = String(g.name)
+    print(g.name, change(), g.name, v)
+    print(names[0], change(), names, len(count), count)
+    for n in names { print(n); change() break }
+}

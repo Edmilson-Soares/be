@@ -1,0 +1,34 @@
+// State machine with a constant configuration and branches that depend on it.
+fn step(state: int, input: int): int {
+    const mode = 2
+    const wrap = 65521
+    let next = state
+    if mode == 1 {
+        next = state * 31 + input
+    } else if mode == 2 {
+        next = (state * 17 + input * 5) % wrap
+    } else {
+        next = state - input
+    }
+    if next > wrap - 100 { next -= wrap - 100 }
+    return next
+}
+
+fn run(n: int): int {
+    let s = 1
+    let flag = 0
+    for i in 0..n {
+        s = step(s, i % 13)
+        if flag == 1 { s += 1000 }
+        if s % 2 == 0 && flag == 0 {
+            flag = 0
+        } else {
+            flag = 0
+        }
+    }
+    return s
+}
+
+fn main() {
+    print(run(@N@))
+}

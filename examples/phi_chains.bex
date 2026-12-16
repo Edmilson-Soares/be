@@ -1,0 +1,25 @@
+// Variables assigned in both branches of an `if` (phis in the IR) that end up
+// constant: whatever `p` and `q` are, `b`, `c` and `d` are 4, 4 and 8.
+// expect-exit: 0
+// expect-out: true true true
+fn is_constant(p: bool, q: bool): bool {
+    const a = 4
+    let b = a
+    if p {
+        b = a
+    } else {
+        b = 4
+    }
+    let c = b
+    if q {
+        c = b + 0
+    } else {
+        c = 4
+    }
+    const d = c * 2
+    return d == 8
+}
+
+fn main() {
+    print(is_constant(true, false), is_constant(false, true), is_constant(true, true))
+}

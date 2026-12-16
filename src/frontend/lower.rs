@@ -1,0 +1,1830 @@
+//! Typed AST -> BÊ IR.
+//!
+//! The IR gains no new instructions. Checked arithmetic, `float`s and
+//! globals are calls to `__be_*` functions, which the backend generates inline; since they
+//! are calls, the BÊ IR passes never remove or fold them.
+
+use super::ast::BinOp;
+use super::check::*;
+
+use crate::ir::*;
+use crate::types::Ty;
+use std::collections::{HashMap, HashSet};
+
+/// A key read from a variable is only borrowed, and a function called by the value could free it.
+fn copies_key(k: &TExpr, value: &TExpr) -> bool {
+    use TKind::*;
+    k.ty.is_text()
+        && is_place(k)
+        && super::own::contains(value, &|k| matches!(k, Call(..) | Extern(..) | New(..) | Recv(_) | Try(..) | Pop(_) | Remove(..)))
+}
+
+/// Type code in the names of the memory and FFI helpers.
+fn code(t: Type) -> &'static str {
+    match t {
+        Type::Int => "i64",
+        Type::Sized(k) => k.name(),
+        Type::Float => "f64",
+        Type::F32 => "f32",
+        Type::Char => "u32",
+        Type::Bool => "b",
+        Type::Str | Type::String | Type::Error => "s",
+        Type::Fallible(t) => code(*t),
+        Type::Chan(_) => "i64",
+        Type::Optional(inner) if inner.is_owned() => code(*inner),
+        Type::Optional(_) => "i64",
+        Type::Ref(..) | Type::Ptr(..) => "p",
+        Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) => "i64",
+        Type::Unit | Type::Unknown => "v",
+    }
+}
+
+fn size_of(t: Type) -> i64 {
+    match code(t) {
+        "b" | "i8" | "u8" => 1,
+        "i16" | "u16" => 2,
+        "i32" | "u32" | "f32" => 4,
+        _ => 8,
+    }
+}
+
+fn target(t: Type) -> Type {
+    match t {
+        Type::Ref(_, to) | Type::Ptr(_, to) => *to,
+        t => unreachable!("checked: {} is not a pointer", t.name()),
+    }
+}
+
+fn ir_ty(t: Type) -> Ty {
+    match t {
+        // all integers and `char` take 64 bits in the IR; the range is checked
+        // addresses travel as integers
+        Type::Int | Type::Sized(_) | Type::Char | Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Chan(_) => Ty::I64,
+        Type::Float | Type::F32 => Ty::F64,
+        Type::Bool => Ty::Bool,
+        Type::Str | Type::String | Type::Error => Ty::Str,
+        Type::Fallible(t) => ir_ty(*t),
+        // a `T?` of an owned value is the value itself (0 is `nil`); the others, a cell
+        Type::Optional(inner) if inner.is_owned() => ir_ty(*inner),
+        Type::Optional(_) => Ty::I64,
+        Type::Unit | Type::Unknown => Ty::Unit,
+    }
+}
+
+struct Module_ {
+    funcs: Vec<Func>,
+    externs: HashMap<String, usize>,
+    strings: Vec<String>,
+    globals: Vec<Ty>,
+    owned_globals: HashSet<usize>,
+    /// Functions generated per list type: free and print.
+    list_drops: HashMap<Type, usize>,
+    list_prints: HashMap<Type, usize>,
+    map_drops: HashMap<Type, usize>,
+    map_prints: HashMap<Type, usize>,
+    chan_drops: HashMap<Type, usize>,
+    /// Task entry function, per launched function.
+    tasks: HashMap<usize, String>,
+}
+
+impl Module_ {
+    fn external(&mut self, name: &str, params: &[Ty], ret: Ty) -> usize {
+        if let Some(&i) = self.externs.get(name) {
+            return i;
+        }
+        self.funcs.push(Func {
+            name: name.to_string(),
+            external: true,
+            params: params.to_vec(),
+            ret,
+            slots: Vec::new(),
+            slot_names: Vec::new(),
+            ntemps: 0,
+            blocks: Vec::new(),
+        });
+        self.externs.insert(name.to_string(), self.funcs.len() - 1);
+        self.funcs.len() - 1
+    }
+
+    fn string(&mut self, s: &str) -> Value {
+        let i = match self.strings.iter().position(|x| x == s) {
+            Some(i) => i,
+            None => {
+                self.strings.push(s.to_string());
+                self.strings.len() - 1
+            }
+        };
+        Value::Str(i)
+    }
+}
+
+pub fn lower(p: &TProgram) -> Module {
+    let mut m = Module_ {
+        funcs: Vec::new(),
+        externs: HashMap::new(),
+        strings: Vec::new(),
+        globals: p.globals.iter().map(|t| ir_ty(*t)).collect(),
+        owned_globals: (0..p.globals.len()).filter(|&g| p.globals[g].is_owned()).collect(),
+        list_drops: HashMap::new(),
+        list_prints: HashMap::new(),
+        map_drops: HashMap::new(),
+        map_prints: HashMap::new(),
+        chan_drops: HashMap::new(),
+        tasks: HashMap::new(),
+    };
+    let signatures: Vec<Vec<Type>> = p.functions.iter().map(|f| f.params.clone()).collect();
+    let returns: Vec<Type> = p.functions.iter().map(|f| f.ret).collect();
+    // the user's functions take the first indices; `main` is the next one
+    let all: Vec<&TFunction> = p.functions.iter().chain(std::iter::once(&p.main)).collect();
+    let names: Vec<String> = all
+        .iter()
+        .enumerate()
+        .map(|(i, f)| if i == p.functions.len() { "main".into() } else { format!("{}${i}", f.name) })
+        .collect();
+    for (f, name) in all.iter().zip(&names) {
+        m.funcs.push(Func {
+            name: name.clone(),
+            external: false,
+            params: f.params.iter().map(|t| ir_ty(*t)).collect(),
+            ret: if name == "main" { Ty::I32 } else { ir_ty(f.ret) },
+            slots: (0..f.locals.len())
+                .map(|s| if f.boxed.contains(&s) { Ty::I64 } else { ir_ty(f.locals[s].1) })
+                .collect(),
+            slot_names: f.locals.iter().map(|l| l.0.clone()).collect(),
+            ntemps: 0,
+            blocks: vec![Block::default()],
+        });
+    }
+    let drops: Vec<usize> = (0..p.structs.len())
+        .map(|i| {
+            m.funcs.push(Func {
+                name: format!("$drop${i}"),
+                external: false,
+                params: vec![Ty::I64],
+                ret: Ty::Unit,
+                slots: Vec::new(),
+                slot_names: Vec::new(),
+                ntemps: 0,
+                blocks: vec![Block::default()],
+            });
+            m.funcs.len() - 1
+        })
+        .collect();
+    let drop_names: Vec<String> = (0..p.structs.len()).map(|i| format!("$drop${i}")).collect();
+    let no_boxed = HashSet::new();
+    for (i, fields) in p.structs.iter().enumerate() {
+        let shell = m.funcs[drops[i]].clone();
+        let mut l = FnLower {
+            m: &mut m,
+            names: &drop_names,
+            signatures: &signatures,
+            returns: &returns,
+            owned_slots: HashSet::new(),
+            boxed: &no_boxed,
+            types: Vec::new(),
+            externs: &p.externs,
+            global_types: &p.globals,
+            drops: &drops,
+            f: shell,
+            cur: 0,
+            loops: Vec::new(),
+            held: Vec::new(),
+            ret: None,
+        };
+        // a struct that was already moved is 0 and is not freed
+        let some = l.cmp(CmpKind::Ne, Ty::I64, Value::Param(0), Value::ConstInt(0, Ty::I64));
+        let (body, end) = (l.new_block(), l.new_block());
+        l.terminate(Term::CondBr { cond: some, then_bb: body, else_bb: end });
+        l.cur = body;
+        for (k, &t) in fields.iter().enumerate() {
+            if t.is_owned() {
+                let addr = l.field_addr(Value::Param(0), k);
+                let v = l.peek(t, addr);
+                l.free(t, v);
+            }
+        }
+        l.rt("be_struct_drop", &[Ty::I64], Ty::Unit, vec![Value::Param(0)]);
+        l.terminate(Term::Br(end));
+        l.cur = end;
+        l.terminate(Term::Ret(None));
+        let done = l.f;
+        m.funcs[drops[i]] = done;
+    }
+    for (i, tf) in all.iter().enumerate() {
+        let shell = m.funcs[i].clone();
+        let is_main = i == p.functions.len();
+        let owned_slots = (0..tf.locals.len()).filter(|&s| tf.locals[s].1.is_owned()).collect();
+        let ret = (!is_main).then_some(tf.ret);
+        let mut l = FnLower {
+            m: &mut m,
+            names: &names,
+            signatures: &signatures,
+            returns: &returns,
+            owned_slots,
+            boxed: &tf.boxed,
+            types: tf.locals.iter().map(|l| l.1).collect(),
+            externs: &p.externs,
+            global_types: &p.globals,
+            drops: &drops,
+            f: shell,
+            cur: 0,
+            loops: Vec::new(),
+            held: Vec::new(),
+            ret,
+        };
+        for k in 0..tf.params.len() {
+            if l.boxed.contains(&k) {
+                l.declare(Place::Local(k), Value::Param(k));
+            } else {
+                l.emit(Inst::Store { slot: k, val: Value::Param(k) });
+            }
+        }
+        l.stmts(&tf.body);
+        if is_main {
+            l.rt("be_mem_report", &[], Ty::Unit, vec![]);
+        }
+        let end = if is_main {
+            Term::Ret(Some(Value::ConstInt(0, Ty::I32)))
+        } else if ir_ty(tf.ret) == Ty::Unit {
+            Term::Ret(None)
+        } else {
+            Term::Unreachable
+        };
+        for b in &mut l.f.blocks {
+            if b.term.is_none() {
+                b.term = Some(end.clone());
+            }
+        }
+        crate::ir::opt::remove_unreachable_blocks(&mut l.f);
+        let done = l.f;
+        m.funcs[i] = done;
+    }
+    Module { funcs: m.funcs, strings: m.strings }
+}
+
+struct FnLower<'a> {
+    m: &'a mut Module_,
+    names: &'a [String],
+    signatures: &'a [Vec<Type>],
+    returns: &'a [Type],
+    owned_slots: HashSet<usize>,
+    boxed: &'a HashSet<usize>,
+    types: Vec<Type>,
+    externs: &'a [TExtern],
+    global_types: &'a [Type],
+    /// Free function of each struct.
+    drops: &'a [usize],
+    f: Func,
+    cur: BlockId,
+    /// `(continue, break)` targets.
+    loops: Vec<(BlockId, BlockId)>,
+    /// Owned values already evaluated and still without an owner in the current statement:
+    /// they are freed if a `?` exits midway.
+    held: Vec<(Held, Value)>,
+    /// Return type of the function; `None` in `main`.
+    ret: Option<Type>,
+}
+
+#[derive(Clone, Copy)]
+enum Held {
+    Owned(Type),
+    /// Cell with a borrowed temporary.
+    Temp(Type),
+    /// Cell that does not own its contents.
+    Cell,
+}
+
+impl FnLower<'_> {
+    fn temp(&mut self) -> TempId {
+        self.f.ntemps += 1;
+        self.f.ntemps - 1
+    }
+    fn new_block(&mut self) -> BlockId {
+        self.f.blocks.push(Block::default());
+        self.f.blocks.len() - 1
+    }
+    fn emit(&mut self, i: Inst) {
+        self.f.blocks[self.cur].insts.push(i);
+    }
+    fn terminate(&mut self, t: Term) {
+        let b = &mut self.f.blocks[self.cur];
+        if b.term.is_none() {
+            b.term = Some(t);
+        }
+    }
+    fn slot(&mut self, ty: Ty, name: &str) -> SlotId {
+        self.f.slots.push(ty);
+        self.f.slot_names.push(name.to_string());
+        self.f.slots.len() - 1
+    }
+    fn load(&mut self, slot: SlotId) -> Value {
+        let dst = self.temp();
+        self.emit(Inst::Load { dst, slot });
+        Value::Temp(dst)
+    }
+
+    /// Call to a runtime function or to a helper generated by the backend.
+    fn rt(&mut self, name: &str, params: &[Ty], ret: Ty, args: Vec<Value>) -> Value {
+        let callee = self.m.external(name, params, ret);
+        let dst = (ret != Ty::Unit).then(|| self.temp());
+        self.emit(Inst::Call { dst, callee, name: name.to_string(), args });
+        dst.map_or(Value::Unit, Value::Temp)
+    }
+
+    fn float(&mut self, v: f64) -> Value {
+        self.rt("__be_fconst", &[Ty::I64], Ty::F64, vec![Value::ConstInt(v.to_bits() as i64, Ty::I64)])
+    }
+
+    fn stmts(&mut self, s: &[TStmt]) {
+        s.iter().for_each(|s| self.stmt(s));
+    }
+
+    fn stmt(&mut self, s: &TStmt) {
+        match s {
+            TStmt::Store(place, e) => {
+                let val = self.expr(e);
+                self.declare(*place, val);
+            }
+            TStmt::Poke(ptr, value) => {
+                let p = self.expr(ptr);
+                let v = self.expr(value);
+                let to = target(ptr.ty);
+                if to.is_owned() {
+                    let old = self.peek(to, p.clone());
+                    self.free(to, old);
+                }
+                self.poke(to, p, v);
+            }
+            TStmt::Assign(place, e) => {
+                let val = self.expr(e);
+                // the new value is computed before freeing the old one
+                let owned = match *place {
+                    Place::Local(s) => self.owned_slots.contains(&s),
+                    Place::Global(g) => self.m.owned_globals.contains(&g),
+                };
+                if owned {
+                    let t = match *place {
+                        Place::Local(s) => self.types[s],
+                        Place::Global(g) => self.global_types[g],
+                    };
+                    let old = self.read(*place);
+                    self.free(t, old);
+                }
+                self.write(*place, val);
+            }
+            TStmt::Drop { places, .. } => self.drop_places(places),
+            TStmt::SetField(obj, index, value) => {
+                let mark = self.held.len();
+                let v = self.operand(value);
+                let object = self.expr(obj);
+                self.held.truncate(mark);
+                let addr = self.field_addr(object, *index);
+                if value.ty.is_owned() {
+                    let old = self.peek(value.ty, addr.clone());
+                    self.free(value.ty, old);
+                }
+                self.poke(value.ty, addr, v);
+            }
+            TStmt::SetIndex(obj, index, value) => {
+                let mark = self.held.len();
+                // from left to right; the place is looked up last, because the value can change the list
+                let (addr, v) = if matches!(obj.ty, Type::Map(..)) {
+                    let h = self.expr(obj);
+                    let (k, raw) = self.key_before(index, value);
+                    let v = self.operand(value);
+                    let addr = self.rt("be_map_put", &[Ty::I64, Ty::I64], Ty::I64, vec![h, raw]);
+                    self.release_key(index, value, k);
+                    (addr, v)
+                } else {
+                    let h = self.expr(obj);
+                    let i = self.expr(index);
+                    let v = self.operand(value);
+                    (self.rt("be_list_at", &[Ty::I64, Ty::I64], Ty::I64, vec![h, i]), v)
+                };
+                self.held.truncate(mark);
+                // a new key starts at zero, and freeing zero does nothing
+                if value.ty.is_owned() {
+                    let old = self.peek(value.ty, addr.clone());
+                    self.free(value.ty, old);
+                }
+                self.poke(value.ty, addr, v);
+            }
+            TStmt::Print(args) => {
+                // all arguments are evaluated before printing
+                let mark = self.held.len();
+                let vals: Vec<(Type, Value)> = args.iter().map(|a| (a.ty, self.operand(a))).collect();
+                self.held.truncate(mark);
+                for (i, &(ty, ref v)) in vals.iter().enumerate() {
+                    let v = v.clone();
+                    if i > 0 {
+                        self.rt("be_print_space", &[], Ty::Unit, vec![]);
+                    }
+                    self.print_value(ty, v);
+                }
+                self.rt("be_print_newline", &[], Ty::Unit, vec![]);
+                for (a, (_, v)) in args.iter().zip(vals) {
+                    self.release(a, v);
+                }
+            }
+            TStmt::Expr(e) => {
+                let v = self.expr(e);
+                self.release(e, v);
+            }
+            TStmt::If(cond, a, b) => {
+                let c = self.expr(cond);
+                let (then_bb, else_bb, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.terminate(Term::CondBr { cond: c, then_bb, else_bb });
+                self.cur = then_bb;
+                self.stmts(a);
+                self.terminate(Term::Br(end));
+                self.cur = else_bb;
+                self.stmts(b);
+                self.terminate(Term::Br(end));
+                self.cur = end;
+            }
+            TStmt::Loop { cond, body, step } => {
+                let (head, body_bb, step_bb, exit) =
+                    (self.new_block(), self.new_block(), self.new_block(), self.new_block());
+                self.terminate(Term::Br(head));
+                self.cur = head;
+                match cond {
+                    Some(c) => {
+                        let c = self.expr(c);
+                        self.terminate(Term::CondBr { cond: c, then_bb: body_bb, else_bb: exit });
+                    }
+                    None => self.terminate(Term::Br(body_bb)),
+                }
+                self.cur = body_bb;
+                self.loops.push((step_bb, exit));
+                self.stmts(body);
+                self.loops.pop();
+                self.terminate(Term::Br(step_bb));
+                self.cur = step_bb;
+                self.stmts(step);
+                self.terminate(Term::Br(head));
+                self.cur = exit;
+            }
+            TStmt::Break | TStmt::Continue => {
+                let (cont, brk) = *self.loops.last().expect("checked: inside a loop");
+                self.terminate(Term::Br(if matches!(s, TStmt::Break) { brk } else { cont }));
+                self.cur = self.new_block();
+            }
+            TStmt::ReturnPair(value, error, places) => {
+                let mark = self.held.len();
+                let v = value.as_ref().map(|e| self.operand(e));
+                let err = self.expr(error);
+                self.held.truncate(mark);
+                self.drop_places(places);
+                self.rt("be_err_set", &[Ty::Str], Ty::Unit, vec![err]);
+                self.terminate(Term::Ret(v));
+                self.cur = self.new_block();
+            }
+            TStmt::StorePair(value, error, call) => {
+                let v = self.expr(call);
+                // collected right away, before any other call
+                let err = self.rt("be_err_take", &[], Ty::Str, vec![]);
+                if let Some(p) = value {
+                    self.declare(*p, v);
+                }
+                self.declare(*error, err);
+            }
+            TStmt::Spawn(call) => {
+                let TKind::Call(target, exprs) = &call.kind else { unreachable!("checked: a call") };
+                let mark = self.held.len();
+                let args: Vec<Value> = exprs.iter().map(|a| self.operand(a)).collect();
+                self.held.truncate(mark);
+                let n = Value::ConstInt(args.len() as i64, Ty::I64);
+                let pack = self.rt("be_struct_new", &[Ty::I64], Ty::I64, vec![n]);
+                for (k, (a, v)) in exprs.iter().zip(args).enumerate() {
+                    let addr = self.field_addr(pack.clone(), k);
+                    self.poke(a.ty, addr, v);
+                }
+                let entry = self.task_function(*target);
+                let address = self.rt(&format!("__be_fnaddr.{entry}"), &[], Ty::I64, vec![]);
+                self.rt("be_spawn", &[Ty::I64, Ty::I64], Ty::Unit, vec![address, pack]);
+            }
+            TStmt::Send(channel, value) => {
+                let mark = self.held.len();
+                let h = self.operand(channel);
+                let v = self.expr(value);
+                self.held.truncate(mark);
+                let name = if ir_ty(value.ty) == Ty::Str { "be_chan_send_s" } else { "be_chan_send" };
+                self.rt(name, &[Ty::I64, ir_ty(value.ty)], Ty::Unit, vec![h.clone(), v]);
+                self.release(channel, h);
+            }
+            TStmt::Select { cases, default } => self.select_statement(cases, default.as_ref()),
+            TStmt::Return(e, places) => {
+                let v = e.as_ref().map(|e| self.expr(e));
+                self.drop_places(places);
+                if self.ret.is_none() {
+                    self.end_main();
+                } else {
+                    self.terminate(Term::Ret(v));
+                }
+                self.cur = self.new_block();
+            }
+        }
+    }
+
+    /// `main` ends: the process exits with 0.
+    fn end_main(&mut self) {
+        self.rt("be_mem_report", &[], Ty::Unit, vec![]);
+        self.terminate(Term::Ret(Some(Value::ConstInt(0, Ty::I32))));
+    }
+
+    fn peek(&mut self, t: Type, addr: Value) -> Value {
+        self.rt(&format!("__be_peek.{}", code(t)), &[Ty::I64], ir_ty(t), vec![addr])
+    }
+
+    fn poke(&mut self, t: Type, addr: Value, v: Value) {
+        self.rt(&format!("__be_poke.{}", code(t)), &[Ty::I64, ir_ty(t)], Ty::Unit, vec![addr, v]);
+    }
+
+    /// First write: a variable whose address is used gets a new cell.
+    fn declare(&mut self, place: Place, val: Value) {
+        if let Place::Local(s) = place {
+            if self.boxed.contains(&s) {
+                let cell = self.rt("be_cell_new", &[], Ty::I64, vec![]);
+                self.emit(Inst::Store { slot: s, val: cell });
+            }
+        }
+        self.write(place, val);
+    }
+
+    fn read(&mut self, place: Place) -> Value {
+        match place {
+            Place::Local(s) if self.boxed.contains(&s) => {
+                let cell = self.load(s);
+                self.peek(self.types[s], cell)
+            }
+            Place::Local(s) => self.load(s),
+            Place::Global(g) => {
+                let ty = self.m.globals[g];
+                self.rt(&format!("__be_gload.{g}"), &[], ty, vec![])
+            }
+        }
+    }
+
+    fn write(&mut self, place: Place, val: Value) {
+        match place {
+            Place::Local(slot) if self.boxed.contains(&slot) => {
+                let cell = self.load(slot);
+                self.poke(self.types[slot], cell, val);
+            }
+            Place::Local(slot) => self.emit(Inst::Store { slot, val }),
+            Place::Global(g) => {
+                let ty = self.m.globals[g];
+                self.rt(&format!("__be_gstore.{g}"), &[ty], Ty::Unit, vec![val]);
+            }
+        }
+    }
+
+    fn free(&mut self, t: Type, v: Value) {
+        match t {
+            Type::Optional(inner) if inner.is_owned() => self.free(*inner, v),
+            Type::Optional(_) => {
+                self.rt("be_cell_drop", &[Ty::I64], Ty::Unit, vec![v]);
+            }
+            Type::Struct(i, _) => {
+                let callee = self.drops[i as usize];
+                self.emit(Inst::Call { dst: None, callee, name: format!("$drop${i}"), args: vec![v] });
+            }
+            Type::List(elem) | Type::Array(elem, _) => {
+                let (callee, name) = self.list_function(*elem, false);
+                self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
+            }
+            Type::Chan(element) => {
+                let (callee, name) = self.chan_function(*element);
+                self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
+            }
+            Type::Map(..) => {
+                let (callee, name) = self.map_function(t, false);
+                self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
+            }
+            _ => {
+                self.rt("be_str_drop", &[Ty::Str], Ty::Unit, vec![v]);
+            }
+        }
+    }
+
+    /// Generates (once per element type) the function that frees or prints a list.
+    fn list_function(&mut self, elem: Type, print: bool) -> (usize, String) {
+        let cache = if print { &self.m.list_prints } else { &self.m.list_drops };
+        let what = if print { "print" } else { "drop" };
+        if let Some(&id) = cache.get(&elem) {
+            return (id, self.m.funcs[id].name.clone());
+        }
+        let id = self.m.funcs.len();
+        let name = format!("{what}$list${id}");
+        let shell = Func {
+            name: name.clone(),
+            external: false,
+            params: vec![Ty::I64],
+            ret: Ty::Unit,
+            slots: Vec::new(),
+            slot_names: Vec::new(),
+            ntemps: 0,
+            blocks: vec![Block::default()],
+        };
+        self.m.funcs.push(shell.clone());
+        // registered before generating the body: a type may refer to itself
+        if print {
+            self.m.list_prints.insert(elem, id);
+        } else {
+            self.m.list_drops.insert(elem, id);
+        }
+        let no_boxed = HashSet::new();
+        let mut l = FnLower {
+            m: &mut *self.m,
+            names: self.names,
+            signatures: self.signatures,
+            returns: self.returns,
+            owned_slots: HashSet::new(),
+            boxed: &no_boxed,
+            types: Vec::new(),
+            externs: self.externs,
+            global_types: self.global_types,
+            drops: self.drops,
+            f: shell,
+            cur: 0,
+            loops: Vec::new(),
+            held: Vec::new(),
+            ret: None,
+        };
+        let some = l.cmp(CmpKind::Ne, Ty::I64, Value::Param(0), Value::ConstInt(0, Ty::I64));
+        let (start, end) = (l.new_block(), l.new_block());
+        l.terminate(Term::CondBr { cond: some, then_bb: start, else_bb: end });
+        l.cur = start;
+        if print {
+            l.text("[");
+        }
+        if print || elem.is_owned() {
+            l.each(Value::Param(0), |l, i, addr| {
+                if print {
+                    let first = l.cmp(CmpKind::Eq, Ty::I64, i, Value::ConstInt(0, Ty::I64));
+                    let (comma, item) = (l.new_block(), l.new_block());
+                    l.terminate(Term::CondBr { cond: first, then_bb: item, else_bb: comma });
+                    l.cur = comma;
+                    l.text(", ");
+                    l.terminate(Term::Br(item));
+                    l.cur = item;
+                    let v = l.peek(elem, addr);
+                    l.print_value(elem, v);
+                } else {
+                    let v = l.peek(elem, addr);
+                    l.free(elem, v);
+                }
+            });
+        }
+        if print {
+            l.text("]");
+        } else {
+            l.rt("be_list_free", &[Ty::I64], Ty::Unit, vec![Value::Param(0)]);
+        }
+        l.terminate(Term::Br(end));
+        l.cur = end;
+        l.terminate(Term::Ret(None));
+        let done = l.f;
+        self.m.funcs[id] = done;
+        (id, name)
+    }
+
+    /// A new function, with no return value and one integer parameter.
+    fn generate(&mut self, name: &str, body: impl FnOnce(&mut FnLower)) -> usize {
+        let id = self.m.funcs.len();
+        let shell = Func {
+            name: name.to_string(),
+            external: false,
+            params: vec![Ty::I64],
+            ret: Ty::Unit,
+            slots: Vec::new(),
+            slot_names: Vec::new(),
+            ntemps: 0,
+            blocks: vec![Block::default()],
+        };
+        self.m.funcs.push(shell.clone());
+        let no_boxed = HashSet::new();
+        let mut l = FnLower {
+            m: &mut *self.m,
+            names: self.names,
+            signatures: self.signatures,
+            returns: self.returns,
+            owned_slots: HashSet::new(),
+            boxed: &no_boxed,
+            types: Vec::new(),
+            externs: self.externs,
+            global_types: self.global_types,
+            drops: self.drops,
+            f: shell,
+            cur: 0,
+            loops: Vec::new(),
+            held: Vec::new(),
+            ret: None,
+        };
+        body(&mut l);
+        l.terminate(Term::Ret(None));
+        let done = l.f;
+        self.m.funcs[id] = done;
+        id
+    }
+
+    /// Drops a reference to a channel; the last one frees what was left in the buffer.
+    fn chan_function(&mut self, element: Type) -> (usize, String) {
+        if let Some(&id) = self.m.chan_drops.get(&element) {
+            return (id, self.m.funcs[id].name.clone());
+        }
+        let id = self.m.funcs.len();
+        let name = format!("drop$chan${id}");
+        self.m.chan_drops.insert(element, id);
+        self.generate(&name, |l| {
+            let last = l.rt("be_chan_release", &[Ty::I64], Ty::I64, vec![Value::Param(0)]);
+            let last = l.cmp(CmpKind::Ne, Ty::I64, last, Value::ConstInt(0, Ty::I64));
+            let (start, end) = (l.new_block(), l.new_block());
+            l.terminate(Term::CondBr { cond: last, then_bb: start, else_bb: end });
+            l.cur = start;
+            {
+                let item = Type::Optional(Box::leak(Box::new(element)));
+                let (head, body, done) = (l.new_block(), l.new_block(), l.new_block());
+                l.terminate(Term::Br(head));
+                l.cur = head;
+                let drain = if ir_ty(item) == Ty::Str { "be_chan_drain_s" } else { "be_chan_drain" };
+                let v = l.rt(drain, &[Ty::I64], ir_ty(item), vec![Value::Param(0)]);
+                let some = l.present(item, v.clone());
+                l.terminate(Term::CondBr { cond: some, then_bb: body, else_bb: done });
+                l.cur = body;
+                l.free(item, v);
+                l.terminate(Term::Br(head));
+                l.cur = done;
+            }
+            l.rt("be_chan_free", &[Ty::I64], Ty::Unit, vec![Value::Param(0)]);
+            l.terminate(Term::Br(end));
+            l.cur = end;
+        });
+        (id, name)
+    }
+
+    /// The entry of a task: reads the arguments from a block, frees it and calls.
+    fn task_function(&mut self, target: usize) -> String {
+        if let Some(name) = self.m.tasks.get(&target) {
+            return name.clone();
+        }
+        let name = format!("$spawn${target}");
+        self.m.tasks.insert(target, name.clone());
+        let params = self.signatures[target].clone();
+        let callee_name = self.names[target].clone();
+        let ret_ir = self.m.funcs[target].ret;
+        let ret = self.returns[target];
+        self.generate(&name, |l| {
+            let mut args = Vec::new();
+            for (k, &p) in params.iter().enumerate() {
+                let addr = l.field_addr(Value::Param(0), k);
+                args.push(l.peek(p, addr));
+            }
+            l.rt("be_struct_drop", &[Ty::I64], Ty::Unit, vec![Value::Param(0)]);
+            let dst = (ret_ir != Ty::Unit).then(|| l.temp());
+            l.emit(Inst::Call { dst, callee: target, name: callee_name, args });
+            if let Some(t) = dst {
+                if ret.is_owned() {
+                    l.free(ret, Value::Temp(t));
+                }
+            }
+        });
+        name
+    }
+
+    fn receive(&mut self, channel: Value, item: Type) -> Value {
+        let name = if ir_ty(item) == Ty::Str { "be_chan_receive_s" } else { "be_chan_receive" };
+        self.rt(name, &[Ty::I64], ir_ty(item), vec![channel])
+    }
+
+    fn select_statement(&mut self, cases: &[TCase], default: Option<&Vec<TStmt>>) {
+        let n = Value::ConstInt(cases.len() as i64, Ty::I64);
+        let s = self.rt("be_select_new", &[Ty::I64], Ty::I64, vec![n]);
+        let mark = self.held.len();
+        let mut channels = Vec::new();
+        let mut sent = Vec::new();
+        for (i, case) in cases.iter().enumerate() {
+            let at = Value::ConstInt(i as i64, Ty::I64);
+            match &case.op {
+                TOp::Receive(c, _) => {
+                    let h = self.operand(c);
+                    channels.push((c, h.clone()));
+                    self.rt("be_select_receive", &[Ty::I64; 3], Ty::Unit, vec![s.clone(), at, h]);
+                }
+                TOp::Send(c, v) => {
+                    let h = self.operand(c);
+                    channels.push((c, h.clone()));
+                    let value = self.operand(v);
+                    sent.push((i, v.ty, value.clone()));
+                    let name = if ir_ty(v.ty) == Ty::Str { "be_select_send_s" } else { "be_select_send" };
+                    self.rt(name, &[Ty::I64, Ty::I64, Ty::I64, ir_ty(v.ty)], Ty::Unit, vec![s.clone(), at, h, value]);
+                }
+                TOp::Timeout(d) => {
+                    let ns = self.expr(d);
+                    self.rt("be_select_timeout", &[Ty::I64; 3], Ty::Unit, vec![s.clone(), at, ns]);
+                }
+            }
+        }
+        self.held.truncate(mark);
+        let fallback = Value::ConstInt(i64::from(default.is_some()), Ty::I64);
+        let chosen = self.rt("be_select_wait", &[Ty::I64, Ty::I64], Ty::I64, vec![s.clone(), fallback]);
+        // what did not get sent still belongs to this task
+        for (i, ty, value) in sent {
+            let same = self.cmp(CmpKind::Eq, Ty::I64, chosen.clone(), Value::ConstInt(i as i64, Ty::I64));
+            let (skip, drop) = (self.new_block(), self.new_block());
+            self.terminate(Term::CondBr { cond: same, then_bb: skip, else_bb: drop });
+            self.cur = drop;
+            self.free(ty, value);
+            self.terminate(Term::Br(skip));
+            self.cur = skip;
+        }
+        let end = self.new_block();
+        for (i, case) in cases.iter().enumerate() {
+            let same = self.cmp(CmpKind::Eq, Ty::I64, chosen.clone(), Value::ConstInt(i as i64, Ty::I64));
+            let (body, next) = (self.new_block(), self.new_block());
+            self.terminate(Term::CondBr { cond: same, then_bb: body, else_bb: next });
+            self.cur = body;
+            let received = match &case.op {
+                TOp::Receive(_, p) => {
+                    let Place::Local(slot) = *p else { unreachable!("checked: a local") };
+                    let t = self.types[slot];
+                    let name = if ir_ty(t) == Ty::Str { "be_select_received_s" } else { "be_select_received" };
+                    Some((*p, self.rt(name, &[Ty::I64], ir_ty(t), vec![s.clone()])))
+                }
+                _ => None,
+            };
+            self.end_select(&s, &channels);
+            if let Some((p, v)) = received {
+                self.declare(p, v);
+            }
+            self.stmts(&case.body);
+            self.terminate(Term::Br(end));
+            self.cur = next;
+        }
+        self.end_select(&s, &channels);
+        if let Some(body) = default {
+            self.stmts(body);
+        }
+        self.terminate(Term::Br(end));
+        self.cur = end;
+    }
+
+    fn end_select(&mut self, s: &Value, channels: &[(&TExpr, Value)]) {
+        self.rt("be_select_free", &[Ty::I64], Ty::Unit, vec![s.clone()]);
+        for (e, v) in channels {
+            self.release(e, v.clone());
+        }
+    }
+
+    /// Generates (once per type) the function that frees or prints a map.
+    fn map_function(&mut self, map: Type, print: bool) -> (usize, String) {
+        let cache = if print { &self.m.map_prints } else { &self.m.map_drops };
+        if let Some(&id) = cache.get(&map) {
+            return (id, self.m.funcs[id].name.clone());
+        }
+        let Type::Map(key, value) = map else { unreachable!("checked: a map") };
+        let (key, value) = (*key, *value);
+        let id = self.m.funcs.len();
+        let name = format!("{}$map${id}", if print { "print" } else { "drop" });
+        let shell = Func {
+            name: name.clone(),
+            external: false,
+            params: vec![Ty::I64],
+            ret: Ty::Unit,
+            slots: Vec::new(),
+            slot_names: Vec::new(),
+            ntemps: 0,
+            blocks: vec![Block::default()],
+        };
+        self.m.funcs.push(shell.clone());
+        if print {
+            self.m.map_prints.insert(map, id);
+        } else {
+            self.m.map_drops.insert(map, id);
+        }
+        let no_boxed = HashSet::new();
+        let mut l = FnLower {
+            m: &mut *self.m,
+            names: self.names,
+            signatures: self.signatures,
+            returns: self.returns,
+            owned_slots: HashSet::new(),
+            boxed: &no_boxed,
+            types: Vec::new(),
+            externs: self.externs,
+            global_types: self.global_types,
+            drops: self.drops,
+            f: shell,
+            cur: 0,
+            loops: Vec::new(),
+            held: Vec::new(),
+            ret: None,
+        };
+        let some = l.cmp(CmpKind::Ne, Ty::I64, Value::Param(0), Value::ConstInt(0, Ty::I64));
+        let (start, end) = (l.new_block(), l.new_block());
+        l.terminate(Term::CondBr { cond: some, then_bb: start, else_bb: end });
+        l.cur = start;
+        if print {
+            l.text("{");
+        }
+        if print || value.is_owned() {
+            l.count("be_map_len", Value::Param(0), |l, i| {
+                if print {
+                    let first = l.cmp(CmpKind::Eq, Ty::I64, i.clone(), Value::ConstInt(0, Ty::I64));
+                    let (comma, item) = (l.new_block(), l.new_block());
+                    l.terminate(Term::CondBr { cond: first, then_bb: item, else_bb: comma });
+                    l.cur = comma;
+                    l.text(", ");
+                    l.terminate(Term::Br(item));
+                    l.cur = item;
+                    let k = l.map_key(Value::Param(0), key, i.clone());
+                    l.print_value(key, k);
+                    l.text(": ");
+                }
+                let addr = l.map_value_at(Value::Param(0), i);
+                let v = l.peek(value, addr);
+                if print {
+                    l.print_value(value, v);
+                } else {
+                    l.free(value, v);
+                }
+            });
+        }
+        if print {
+            l.text("}");
+        } else {
+            l.rt("be_map_free", &[Ty::I64], Ty::Unit, vec![Value::Param(0)]);
+        }
+        l.terminate(Term::Br(end));
+        l.cur = end;
+        l.terminate(Term::Ret(None));
+        let done = l.f;
+        self.m.funcs[id] = done;
+        (id, name)
+    }
+
+    /// Loop from 0 to the length of `object`.
+    fn count(&mut self, len: &str, object: Value, body: impl FnOnce(&mut Self, Value)) {
+        let counter = self.slot(Ty::I64, "$count");
+        self.emit(Inst::Store { slot: counter, val: Value::ConstInt(0, Ty::I64) });
+        let (head, inside, exit) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Term::Br(head));
+        self.cur = head;
+        let i = self.load(counter);
+        let n = self.rt(len, &[Ty::I64], Ty::I64, vec![object]);
+        let more = self.cmp(CmpKind::Lt, Ty::I64, i, n);
+        self.terminate(Term::CondBr { cond: more, then_bb: inside, else_bb: exit });
+        self.cur = inside;
+        let i = self.load(counter);
+        body(self, i);
+        let i = self.load(counter);
+        let next = self.rt("__be_add", &[Ty::I64, Ty::I64], Ty::I64, vec![i, Value::ConstInt(1, Ty::I64)]);
+        self.emit(Inst::Store { slot: counter, val: next });
+        self.terminate(Term::Br(head));
+        self.cur = exit;
+    }
+
+    fn map_key(&mut self, map: Value, key: Type, i: Value) -> Value {
+        let addr = self.rt("be_map_key_addr", &[Ty::I64, Ty::I64], Ty::I64, vec![map, i]);
+        self.peek(key, addr)
+    }
+
+    fn map_value_at(&mut self, map: Value, i: Value) -> Value {
+        self.rt("be_map_value_addr", &[Ty::I64, Ty::I64], Ty::I64, vec![map, i])
+    }
+
+    /// A key as a 64-bit integer, for the runtime.
+    fn key(&mut self, k: &TExpr) -> (Value, Value) {
+        let v = self.expr(k);
+        let raw = self.raw_key(k, &v);
+        (v, raw)
+    }
+
+    /// The key of `map[k] = value`, which is evaluated before the value.
+    fn key_before(&mut self, k: &TExpr, value: &TExpr) -> (Value, Value) {
+        let mut v = self.operand(k);
+        if copies_key(k, value) {
+            v = self.rt("be_str_copy", &[Ty::Str], Ty::Str, vec![v]);
+            self.held.push((Held::Owned(Type::String), v.clone()));
+        }
+        let raw = self.raw_key(k, &v);
+        (v, raw)
+    }
+
+    fn release_key(&mut self, k: &TExpr, value: &TExpr, v: Value) {
+        if copies_key(k, value) {
+            self.free(Type::String, v);
+        } else {
+            self.release(k, v);
+        }
+    }
+
+    fn raw_key(&mut self, k: &TExpr, v: &Value) -> Value {
+        if k.ty.is_text() {
+            self.rt("__be_p2i", &[Ty::Str], Ty::I64, vec![v.clone()])
+        } else if k.ty == Type::Bool {
+            self.rt("__be_b2i", &[Ty::Bool], Ty::I64, vec![v.clone()])
+        } else {
+            v.clone()
+        }
+    }
+
+    /// Copy of a value read from a map (text has to be duplicated).
+    fn copied(&mut self, t: Type, v: Value) -> Value {
+        if t == Type::String {
+            self.rt("be_str_copy", &[Ty::Str], Ty::Str, vec![v])
+        } else {
+            v
+        }
+    }
+
+    /// Address of `obj[index]`: by position in a list, by key in a map.
+    fn at(&mut self, obj: &TExpr, index: &TExpr) -> Value {
+        if !matches!(obj.ty, Type::Map(..)) {
+            return self.element(obj, index);
+        }
+        let h = self.expr(obj);
+        let (k, raw) = self.key(index);
+        let addr = self.rt("be_map_at", &[Ty::I64, Ty::I64], Ty::I64, vec![h, raw]);
+        self.release(index, k);
+        addr
+    }
+
+    fn text(&mut self, s: &str) {
+        let v = self.m.string(s);
+        self.rt("be_print_str", &[Ty::Str], Ty::Unit, vec![v]);
+    }
+
+    /// Walks the list; `body` receives the index and the address of each element.
+    fn each(&mut self, list: Value, body: impl FnOnce(&mut Self, Value, Value)) {
+        let counter = self.slot(Ty::I64, "$each");
+        self.emit(Inst::Store { slot: counter, val: Value::ConstInt(0, Ty::I64) });
+        let (head, inside, exit) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Term::Br(head));
+        self.cur = head;
+        let i = self.load(counter);
+        let n = self.rt("be_list_len", &[Ty::I64], Ty::I64, vec![list.clone()]);
+        let more = self.cmp(CmpKind::Lt, Ty::I64, i, n);
+        self.terminate(Term::CondBr { cond: more, then_bb: inside, else_bb: exit });
+        self.cur = inside;
+        let i = self.load(counter);
+        let addr = self.rt("be_list_at", &[Ty::I64, Ty::I64], Ty::I64, vec![list, i.clone()]);
+        body(self, i, addr);
+        let i = self.load(counter);
+        let next = self.rt("__be_add", &[Ty::I64, Ty::I64], Ty::I64, vec![i, Value::ConstInt(1, Ty::I64)]);
+        self.emit(Inst::Store { slot: counter, val: next });
+        self.terminate(Term::Br(head));
+        self.cur = exit;
+    }
+
+    fn print_value(&mut self, ty: Type, v: Value) {
+        match ty {
+            Type::Optional(inner) => {
+                let some = self.present(ty, v.clone());
+                let (yes, no, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.terminate(Term::CondBr { cond: some, then_bb: yes, else_bb: no });
+                self.cur = yes;
+                let value = if ty.is_boxed_optional() { self.peek(*inner, v) } else { v };
+                self.print_value(*inner, value);
+                self.terminate(Term::Br(end));
+                self.cur = no;
+                self.text("nil");
+                self.terminate(Term::Br(end));
+                self.cur = end;
+                Value::Unit
+            }
+            Type::Error => self.rt("be_print_error", &[Ty::Str], Ty::Unit, vec![v]),
+            Type::Sized(IntKind::U64) => self.rt("be_print_uint", &[Ty::I64], Ty::Unit, vec![v]),
+            Type::Char => self.rt("be_print_char", &[Ty::I64], Ty::Unit, vec![v]),
+            Type::Int | Type::Sized(_) => self.rt("be_print_int", &[Ty::I64], Ty::Unit, vec![v]),
+            Type::Float | Type::F32 => self.rt("be_print_float", &[Ty::F64], Ty::Unit, vec![v]),
+            Type::Bool => {
+                let v = self.rt("__be_b2i", &[Ty::Bool], Ty::I64, vec![v]);
+                self.rt("be_print_bool", &[Ty::I64], Ty::Unit, vec![v])
+            }
+            Type::List(elem) | Type::Array(elem, _) => {
+                let (callee, name) = self.list_function(*elem, true);
+                self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
+                Value::Unit
+            }
+            Type::Map(..) => {
+                let (callee, name) = self.map_function(ty, true);
+                self.emit(Inst::Call { dst: None, callee, name, args: vec![v] });
+                Value::Unit
+            }
+            _ => self.rt("be_print_str", &[Ty::Str], Ty::Unit, vec![v]),
+        };
+    }
+
+    fn contains(&mut self, list: Value, elem: Type, wanted: Value) -> Value {
+        let found = self.slot(Ty::Bool, "$found");
+        self.emit(Inst::Store { slot: found, val: Value::ConstBool(false) });
+        self.each(list, |l, _, addr| {
+            let v = l.peek(elem, addr);
+            let same = l.binary(BinOp::Eq, elem, v, wanted);
+            let (yes, no) = (l.new_block(), l.new_block());
+            l.terminate(Term::CondBr { cond: same, then_bb: yes, else_bb: no });
+            l.cur = yes;
+            l.emit(Inst::Store { slot: found, val: Value::ConstBool(true) });
+            l.terminate(Term::Br(no));
+            l.cur = no;
+        });
+        self.load(found)
+    }
+
+    fn element(&mut self, list: &TExpr, index: &TExpr) -> Value {
+        let h = self.expr(list);
+        let i = self.expr(index);
+        self.rt("be_list_at", &[Ty::I64, Ty::I64], Ty::I64, vec![h, i])
+    }
+
+    fn field_addr(&mut self, object: Value, index: usize) -> Value {
+        let at = Value::ConstInt(index as i64, Ty::I64);
+        self.rt("__be_offset.8", &[Ty::I64, Ty::I64], Ty::I64, vec![object, at])
+    }
+
+    /// Frees the value of `e` if it is temporary text, after it is used.
+    fn release(&mut self, e: &TExpr, v: Value) {
+        if let TKind::TempRef(inner) = &e.kind {
+            let object = self.peek(inner.ty, v.clone());
+            self.free(inner.ty, object);
+            self.rt("be_cell_drop", &[Ty::I64], Ty::Unit, vec![v]);
+        } else if e.ty.is_owned() && !is_place(e) {
+            self.free(e.ty, v);
+        }
+    }
+
+    fn drop_places(&mut self, places: &[Place]) {
+        for &p in places {
+            let owned = match p {
+                Place::Local(s) => self.owned_slots.contains(&s),
+                Place::Global(g) => self.m.owned_globals.contains(&g),
+            };
+            if owned {
+                let t = match p {
+                    Place::Local(s) => self.types[s],
+                    Place::Global(g) => self.global_types[g],
+                };
+                let v = self.read(p);
+                self.free(t, v);
+            }
+            if let Place::Local(s) = p {
+                if self.boxed.contains(&s) {
+                    let cell = self.load(s);
+                    self.rt("be_cell_drop", &[Ty::I64], Ty::Unit, vec![cell]);
+                }
+            }
+        }
+    }
+
+    fn cmp(&mut self, op: CmpKind, ty: Ty, lhs: Value, rhs: Value) -> Value {
+        let dst = self.temp();
+        self.emit(Inst::Cmp { dst, op, ty, lhs, rhs });
+        Value::Temp(dst)
+    }
+
+    /// Evaluates `a` or `b` depending on `c`, joining the result in a slot.
+    fn select(&mut self, c: Value, ty: Ty, a: &TExpr, b: &TExpr) -> Value {
+        let slot = self.slot(ty, "$sel");
+        let (then_bb, else_bb, end) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Term::CondBr { cond: c, then_bb, else_bb });
+        for (bb, e) in [(then_bb, a), (else_bb, b)] {
+            self.cur = bb;
+            let val = self.expr(e);
+            self.emit(Inst::Store { slot, val });
+            self.terminate(Term::Br(end));
+        }
+        self.cur = end;
+        self.load(slot)
+    }
+
+    /// Evaluates an operand that waits for the following ones: if it is an owned value,
+    /// a later `?` has to free it.
+    fn operand(&mut self, e: &TExpr) -> Value {
+        let v = self.expr(e);
+        match &e.kind {
+            TKind::TempRef(inner) => self.held.push((Held::Temp(inner.ty), v.clone())),
+            _ if e.ty.is_owned() && !is_place(e) => self.held.push((Held::Owned(e.ty), v.clone())),
+            _ => {}
+        }
+        v
+    }
+
+    /// `nil` of a `T?`.
+    fn none(&mut self, inner: Type) -> Value {
+        if ir_ty(Type::Optional(Box::leak(Box::new(inner)))) == Ty::Str {
+            self.rt("be_str_none", &[], Ty::Str, vec![])
+        } else {
+            Value::ConstInt(0, Ty::I64)
+        }
+    }
+
+    /// Is the value not `nil`?
+    fn present(&mut self, t: Type, v: Value) -> Value {
+        let raw = if ir_ty(t) == Ty::Str { self.rt("__be_p2i", &[Ty::Str], Ty::I64, vec![v]) } else { v };
+        self.cmp(CmpKind::Ne, Ty::I64, raw, Value::ConstInt(0, Ty::I64))
+    }
+
+    /// Value that accompanies a propagated error.
+    fn zero(&mut self, t: Type) -> Value {
+        match t {
+            Type::Float | Type::F32 => self.float(0.0),
+            Type::Bool => Value::ConstBool(false),
+            Type::Str => self.m.string(""),
+            Type::String => {
+                let empty = self.m.string("");
+                self.rt("be_str_copy", &[Ty::Str], Ty::Str, vec![empty])
+            }
+            Type::Error => self.rt("be_str_none", &[], Ty::Str, vec![]),
+            Type::Optional(inner) => self.none(*inner),
+            _ => Value::ConstInt(0, Ty::I64),
+        }
+    }
+
+    /// `f()?`: on error, frees everything that is alive and exits.
+    fn propagate(&mut self, ty: Type, call: &TExpr, places: &[Place]) -> Value {
+        let v = self.expr(call);
+        let err = self.rt("be_err_take", &[], Ty::Str, vec![]);
+        let raw = self.rt("__be_p2i", &[Ty::Str], Ty::I64, vec![err.clone()]);
+        let failed = self.cmp(CmpKind::Ne, Ty::I64, raw, Value::ConstInt(0, Ty::I64));
+        let (out, on) = (self.new_block(), self.new_block());
+        self.terminate(Term::CondBr { cond: failed, then_bb: out, else_bb: on });
+        self.cur = out;
+        if ty.is_owned() {
+            self.free(ty, v.clone());
+        }
+        for k in (0..self.held.len()).rev() {
+            let (held, value) = self.held[k].clone();
+            match held {
+                Held::Owned(t) => self.free(t, value),
+                Held::Temp(t) => {
+                    let inner = self.peek(t, value.clone());
+                    self.free(t, inner);
+                    self.rt("be_cell_drop", &[Ty::I64], Ty::Unit, vec![value]);
+                }
+                Held::Cell => {
+                    self.rt("be_cell_drop", &[Ty::I64], Ty::Unit, vec![value]);
+                }
+            }
+        }
+        self.drop_places(places);
+        match self.ret {
+            None => {
+                self.rt("be_die_error", &[Ty::Str], Ty::Unit, vec![err]);
+                self.terminate(Term::Unreachable);
+            }
+            Some(ret) => {
+                let Type::Fallible(value) = ret else { unreachable!("checked: '?' in a fallible function") };
+                let zero = (*value != Type::Unit).then(|| self.zero(*value));
+                self.rt("be_err_set", &[Ty::Str], Ty::Unit, vec![err]);
+                self.terminate(Term::Ret(zero));
+            }
+        }
+        self.cur = on;
+        v
+    }
+
+    fn expr(&mut self, e: &TExpr) -> Value {
+        match &e.kind {
+            TKind::Nil => match e.ty {
+                Type::Optional(inner) => self.none(*inner),
+                _ => self.rt("be_str_none", &[], Ty::Str, vec![]),
+            },
+            TKind::Some(a) => {
+                let v = self.expr(a);
+                if !e.ty.is_boxed_optional() {
+                    return v;
+                }
+                let cell = self.rt("be_cell_new", &[], Ty::I64, vec![]);
+                self.poke(a.ty, cell.clone(), v);
+                cell
+            }
+            TKind::Unwrap(a) => {
+                let cell = self.expr(a);
+                self.peek(e.ty, cell)
+            }
+            TKind::CloneOpt(a) => {
+                let v = self.expr(a);
+                if matches!(e.ty, Type::Chan(_)) {
+                    self.rt("be_chan_retain", &[Ty::I64], Ty::I64, vec![v])
+                } else if e.ty.is_boxed_optional() {
+                    self.rt("be_opt_copy", &[Ty::I64], Ty::I64, vec![v])
+                } else {
+                    self.rt("be_str_maybe_copy", &[Ty::Str], Ty::Str, vec![v])
+                }
+            }
+            TKind::MakeChan(capacity) => {
+                let n = self.expr(capacity);
+                self.rt("be_chan_new", &[Ty::I64], Ty::I64, vec![n])
+            }
+            TKind::Recv(channel) => {
+                let h = self.expr(channel);
+                let v = self.receive(h.clone(), e.ty);
+                self.release(channel, h);
+                v
+            }
+            TKind::Close(channel) => {
+                let h = self.expr(channel);
+                self.rt("be_chan_close", &[Ty::I64], Ty::Unit, vec![h.clone()]);
+                self.release(channel, h);
+                Value::Unit
+            }
+            TKind::Coalesce(a, b) => {
+                let v = self.expr(a);
+                let some = self.present(a.ty, v.clone());
+                let slot = self.slot(ir_ty(e.ty), "$or");
+                let (yes, no, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.terminate(Term::CondBr { cond: some, then_bb: yes, else_bb: no });
+                self.cur = yes;
+                let value = if a.ty.is_boxed_optional() && !e.ty.is_boxed_optional() {
+                    let value = self.peek(e.ty, v.clone());
+                    self.free(a.ty, v);
+                    value
+                } else {
+                    v
+                };
+                self.emit(Inst::Store { slot, val: value });
+                self.terminate(Term::Br(end));
+                self.cur = no;
+                let other = self.expr(b);
+                self.emit(Inst::Store { slot, val: other });
+                self.terminate(Term::Br(end));
+                self.cur = end;
+                self.load(slot)
+            }
+            TKind::MakeError(message) => self.expr(message),
+            TKind::IsSome(a) => {
+                let v = self.expr(a);
+                let some = self.present(a.ty, v.clone());
+                self.release(a, v);
+                some
+            }
+            TKind::ErrorMessage(a) => {
+                let v = self.expr(a);
+                self.rt("be_error_message", &[Ty::Str], Ty::Str, vec![v])
+            }
+            TKind::Try(call, places) => self.propagate(e.ty, call, places),
+            TKind::Int(v) => Value::ConstInt(*v, Ty::I64),
+            TKind::Float(v) => self.float(*v),
+            TKind::Bool(b) => Value::ConstBool(*b),
+            TKind::Str(s) => self.m.string(s),
+            TKind::Load(p) => self.read(*p),
+            TKind::Move(p) => {
+                let v = self.read(*p);
+                let none = match e.ty {
+                    t if t.is_compound() => Value::ConstInt(0, Ty::I64),
+                    _ => self.rt("be_str_none", &[], Ty::Str, vec![]),
+                };
+                self.write(*p, none);
+                v
+            }
+            TKind::Neg(a) => {
+                let v = self.expr(a);
+                if a.ty.is_float() {
+                    self.rt("__be_fneg", &[Ty::F64], Ty::F64, vec![v])
+                } else {
+                    let r = self.rt("__be_neg", &[Ty::I64], Ty::I64, vec![v]);
+                    self.in_range(e.ty, r)
+                }
+            }
+            TKind::Not(a) => {
+                let val = self.expr(a);
+                let dst = self.temp();
+                self.emit(Inst::Not { dst, val });
+                Value::Temp(dst)
+            }
+            TKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                let c = self.expr(a);
+                let constant = TExpr { kind: TKind::Bool(*op == BinOp::Or), ty: Type::Bool, span: e.span };
+                if *op == BinOp::And {
+                    self.select(c, Ty::Bool, b, &constant)
+                } else {
+                    self.select(c, Ty::Bool, &constant, b)
+                }
+            }
+            TKind::Binary(op, a, b) => {
+                let mark = self.held.len();
+                let x = self.operand(a);
+                let y = self.expr(b);
+                self.held.truncate(mark);
+                let r = self.binary(*op, a.ty, x.clone(), y.clone());
+                self.release(a, x);
+                self.release(b, y);
+                r
+            }
+            TKind::Ternary(c, a, b) => {
+                let c = self.expr(c);
+                self.select(c, ir_ty(e.ty), a, b)
+            }
+            TKind::Convert(a) => {
+                let v = self.expr(a);
+                let r = self.convert(a.ty, e.ty, v.clone());
+                self.release(a, v);
+                r
+            }
+            TKind::AddrOf(Place::Local(s)) => self.load(*s),
+            TKind::AddrOf(Place::Global(_)) => unreachable!("checked: globals are never referenced"),
+            TKind::Deref(p) => {
+                let addr = self.expr(p);
+                self.peek(e.ty, addr)
+            }
+            TKind::TempRef(inner) => {
+                let v = self.expr(inner);
+                let cell = self.rt("be_cell_new", &[], Ty::I64, vec![]);
+                self.poke(inner.ty, cell.clone(), v);
+                cell
+            }
+            TKind::ListNew(items) => {
+                let n = Value::ConstInt(items.len() as i64, Ty::I64);
+                let h = self.rt("be_list_new", &[Ty::I64], Ty::I64, vec![n]);
+                self.held.push((Held::Owned(e.ty), h.clone()));
+                for item in items {
+                    let v = self.expr(item);
+                    let addr = self.rt("be_list_grow", &[Ty::I64], Ty::I64, vec![h.clone()]);
+                    self.poke(item.ty, addr, v);
+                }
+                self.held.pop();
+                h
+            }
+            TKind::Index(list, index) => {
+                let addr = self.at(list, index);
+                self.peek(e.ty, addr)
+            }
+            TKind::IndexAddr(list, index) => self.at(list, index),
+            TKind::MapNew(entries) => {
+                let Type::Map(key, _) = e.ty else { unreachable!("checked: a map") };
+                let text = Value::ConstInt(i64::from(*key == Type::String), Ty::I64);
+                let h = self.rt("be_map_new", &[Ty::I64], Ty::I64, vec![text]);
+                self.held.push((Held::Owned(e.ty), h.clone()));
+                for (k, v) in entries {
+                    let mark = self.held.len();
+                    let (kv, raw) = self.key_before(k, v);
+                    let value = self.operand(v);
+                    self.held.truncate(mark);
+                    let addr = self.rt("be_map_put", &[Ty::I64, Ty::I64], Ty::I64, vec![h.clone(), raw]);
+                    self.release_key(k, v, kv);
+                    if v.ty.is_owned() {
+                        let old = self.peek(v.ty, addr.clone());
+                        self.free(v.ty, old);
+                    }
+                    self.poke(v.ty, addr, value);
+                }
+                self.held.pop();
+                h
+            }
+            TKind::MapGet(map, k, default) => {
+                let h = self.expr(map);
+                let (kv, raw) = self.key(k);
+                let addr = self.rt("be_map_find", &[Ty::I64, Ty::I64], Ty::I64, vec![h, raw]);
+                self.release(k, kv);
+                let other = self.expr(default);
+                let slot = self.slot(ir_ty(e.ty), "$get");
+                let found = self.cmp(CmpKind::Ne, Ty::I64, addr.clone(), Value::ConstInt(0, Ty::I64));
+                let (yes, no, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.terminate(Term::CondBr { cond: found, then_bb: yes, else_bb: no });
+                self.cur = yes;
+                let v = self.peek(e.ty, addr);
+                let v = self.copied(e.ty, v);
+                self.emit(Inst::Store { slot, val: v });
+                self.terminate(Term::Br(end));
+                self.cur = no;
+                let v = self.copied(e.ty, other.clone());
+                self.emit(Inst::Store { slot, val: v });
+                self.terminate(Term::Br(end));
+                self.cur = end;
+                self.release(default, other);
+                self.load(slot)
+            }
+            TKind::Remove(map, k) => {
+                let Type::Map(_, value) = map.ty else { unreachable!("checked: a map") };
+                let h = self.expr(map);
+                let (kv, raw) = self.key(k);
+                let addr = self.rt("be_map_remove", &[Ty::I64, Ty::I64], Ty::I64, vec![h, raw]);
+                self.release(k, kv);
+                let found = self.cmp(CmpKind::Ne, Ty::I64, addr.clone(), Value::ConstInt(0, Ty::I64));
+                if value.is_owned() {
+                    let (yes, end) = (self.new_block(), self.new_block());
+                    self.terminate(Term::CondBr { cond: found.clone(), then_bb: yes, else_bb: end });
+                    self.cur = yes;
+                    let old = self.peek(*value, addr);
+                    self.free(*value, old);
+                    self.terminate(Term::Br(end));
+                    self.cur = end;
+                }
+                found
+            }
+            TKind::Keys(map) | TKind::Values(map) => {
+                let keys = matches!(e.kind, TKind::Keys(_));
+                let item = e.ty.element().expect("checked: a list");
+                let h = self.expr(map);
+                let zero = Value::ConstInt(0, Ty::I64);
+                let out = self.rt("be_list_new", &[Ty::I64], Ty::I64, vec![zero]);
+                let list = out.clone();
+                self.count("be_map_len", h.clone(), |l, i| {
+                    let v = if keys {
+                        l.map_key(h.clone(), item, i)
+                    } else {
+                        let addr = l.map_value_at(h.clone(), i);
+                        l.peek(item, addr)
+                    };
+                    let v = l.copied(item, v);
+                    let addr = l.rt("be_list_grow", &[Ty::I64], Ty::I64, vec![list]);
+                    l.poke(item, addr, v);
+                });
+                out
+            }
+            TKind::KeyAt(map, i) => {
+                let h = self.expr(map);
+                let i = self.expr(i);
+                let Type::Map(key, _) = map.ty else { unreachable!("checked: a map") };
+                self.map_key(h, *key, i)
+            }
+            TKind::Push(list, value) => {
+                let h = self.expr(list);
+                let v = self.expr(value);
+                let addr = self.rt("be_list_grow", &[Ty::I64], Ty::I64, vec![h]);
+                self.poke(value.ty, addr, v);
+                Value::Unit
+            }
+            TKind::Pop(list) => {
+                let h = self.expr(list);
+                let addr = self.rt("be_list_pop", &[Ty::I64], Ty::I64, vec![h]);
+                self.peek(e.ty, addr)
+            }
+            TKind::Contains(map, k) if matches!(map.ty, Type::Map(..)) => {
+                let h = self.expr(map);
+                let (kv, raw) = self.key(k);
+                let addr = self.rt("be_map_find", &[Ty::I64, Ty::I64], Ty::I64, vec![h, raw]);
+                self.release(k, kv);
+                self.cmp(CmpKind::Ne, Ty::I64, addr, Value::ConstInt(0, Ty::I64))
+            }
+            TKind::Contains(list, value) => {
+                let h = self.expr(list);
+                let v = self.expr(value);
+                let elem = list.ty.element().expect("checked: a list");
+                let r = self.contains(h, elem, v.clone());
+                self.release(value, v);
+                r
+            }
+            TKind::Field(obj, index) => {
+                let object = self.expr(obj);
+                let addr = self.field_addr(object, *index);
+                self.peek(e.ty, addr)
+            }
+            TKind::FieldAddr(obj, index) => {
+                let object = self.expr(obj);
+                self.field_addr(object, *index)
+            }
+            TKind::New(inits, ctor) => {
+                let n = Value::ConstInt(inits.len() as i64, Ty::I64);
+                let object = self.rt("be_struct_new", &[Ty::I64], Ty::I64, vec![n]);
+                let mark = self.held.len();
+                self.held.push((Held::Owned(e.ty), object.clone()));
+                for (k, init) in inits.iter().enumerate() {
+                    let v = self.expr(init);
+                    let addr = self.field_addr(object.clone(), k);
+                    self.poke(init.ty, addr, v);
+                }
+                if let Some((f, exprs)) = ctor {
+                    // the constructor receives `&mut`: the address of a cell with the object
+                    let cell = self.rt("be_cell_new", &[], Ty::I64, vec![]);
+                    self.poke(e.ty, cell.clone(), object.clone());
+                    let mut args = vec![cell.clone()];
+                    self.held.push((Held::Cell, cell.clone()));
+                    for a in exprs {
+                        let v = self.operand(a);
+                        args.push(v);
+                    }
+                    let name = self.names[*f].clone();
+                    self.emit(Inst::Call { dst: None, callee: *f, name, args: args.clone() });
+                    let params = self.signatures[*f].clone();
+                    for ((a, v), p) in exprs.iter().zip(args.into_iter().skip(1)).zip(params.into_iter().skip(1)) {
+                        if !p.is_owned() {
+                            self.release(a, v);
+                        }
+                    }
+                    self.rt("be_cell_drop", &[Ty::I64], Ty::Unit, vec![cell]);
+                }
+                self.held.truncate(mark);
+                object
+            }
+            TKind::Offset(p, n) => {
+                let addr = self.expr(p);
+                let n = self.expr(n);
+                let size = size_of(target(p.ty));
+                self.rt(&format!("__be_offset.{size}"), &[Ty::I64, Ty::I64], Ty::I64, vec![addr, n])
+            }
+            TKind::Extern(i, exprs) => {
+                let f = &self.externs[*i];
+                let mut name = format!("__be_ffi.{}.{}", f.name, code(f.ret));
+                for &t in &f.params {
+                    name.push('.');
+                    name.push_str(code(t));
+                }
+                let params: Vec<Ty> = f.params.iter().map(|&t| ir_ty(t)).collect();
+                let ret = ir_ty(f.ret);
+                let mark = self.held.len();
+                let args: Vec<Value> = exprs.iter().map(|a| self.operand(a)).collect();
+                self.held.truncate(mark);
+                let r = self.rt(&name, &params, ret, args.clone());
+                for (a, v) in exprs.iter().zip(args) {
+                    self.release(a, v);
+                }
+                r
+            }
+            TKind::Len(a) => {
+                let v = self.expr(a);
+                let n = if matches!(a.ty, Type::Chan(_)) {
+                    self.rt("be_chan_len", &[Ty::I64], Ty::I64, vec![v.clone()])
+                } else if matches!(a.ty, Type::Map(..)) {
+                    self.rt("be_map_len", &[Ty::I64], Ty::I64, vec![v.clone()])
+                } else if a.ty.element().is_some() {
+                    self.rt("be_list_len", &[Ty::I64], Ty::I64, vec![v.clone()])
+                } else {
+                    self.rt("be_str_len", &[Ty::Str], Ty::I64, vec![v.clone()])
+                };
+                self.release(a, v);
+                n
+            }
+            TKind::Call(id, exprs) => {
+                let mark = self.held.len();
+                let args: Vec<Value> = exprs.iter().map(|a| self.operand(a)).collect();
+                self.held.truncate(mark);
+                let params = self.signatures[*id].clone();
+                let dst = (ir_ty(e.ty) != Ty::Unit).then(|| self.temp());
+                let name = self.names[*id].clone();
+                self.emit(Inst::Call { dst, callee: *id, name, args: args.clone() });
+                // what was only borrowed is freed here; the rest now belongs to the function
+                for ((a, v), p) in exprs.iter().zip(args).zip(params) {
+                    if !p.is_owned() {
+                        self.release(a, v);
+                    }
+                }
+                dst.map_or(Value::Unit, Value::Temp)
+            }
+        }
+    }
+
+    /// Trap if `v` is outside the range of the sized type.
+    fn in_range(&mut self, ty: Type, v: Value) -> Value {
+        match ty {
+            Type::Sized(k) if k != IntKind::U64 => {
+                let (lo, hi) = k.range();
+                self.rt(&format!("__be_range.{}", k.name()), &[Ty::I64, Ty::I64, Ty::I64], Ty::I64, vec![
+                    v,
+                    Value::ConstInt(lo as i64, Ty::I64),
+                    Value::ConstInt(hi as i64, Ty::I64),
+                ])
+            }
+            _ => v,
+        }
+    }
+
+    /// Explicit conversion; between integers it keeps the low bits, as in Fogu.
+    fn convert(&mut self, from: Type, to: Type, v: Value) -> Value {
+        use Type::*;
+        let u64t = Type::Sized(IntKind::U64);
+        if let (Ptr(..), String) = (from, to) {
+            return self.rt("be_str_from_ptr", &[Ty::I64], Ty::Str, vec![v]);
+        }
+        if from == Error {
+            return self.rt("be_error_text", &[Ty::Str], Ty::Str, vec![v]);
+        }
+        if to == String && from.is_text() {
+            return self.rt("be_str_copy", &[Ty::Str], Ty::Str, vec![v]);
+        }
+        let from = if from == String { Str } else { from };
+        match (from, to) {
+            (Bool, String) => {
+                let v = self.rt("__be_b2i", &[Ty::Bool], Ty::I64, vec![v]);
+                self.rt("be_bool_to_str", &[Ty::I64], Ty::Str, vec![v])
+            }
+            (Bool, _) => {
+                let v = self.rt("__be_b2i", &[Ty::Bool], Ty::I64, vec![v]);
+                self.convert(Int, to, v)
+            }
+            (Str, Float) => self.rt("be_str_to_float", &[Ty::Str], Ty::F64, vec![v]),
+            (Str, F32) => {
+                let v = self.rt("be_str_to_float", &[Ty::Str], Ty::F64, vec![v]);
+                self.rt("__be_fround", &[Ty::F64], Ty::F64, vec![v])
+            }
+            (Str, t) if t == u64t => self.rt("be_str_to_uint", &[Ty::Str], Ty::I64, vec![v]),
+            (Str, t) if t.is_int() => {
+                let v = self.rt("be_str_to_int", &[Ty::Str], Ty::I64, vec![v]);
+                self.in_range(t, v)
+            }
+            (Str, Bool) => self.cmp_str_nonempty(v),
+            (Char, String) => self.rt("be_char_to_str", &[Ty::I64], Ty::Str, vec![v]),
+            (f, String) if f == u64t => self.rt("be_uint_to_str", &[Ty::I64], Ty::Str, vec![v]),
+            (f, String) if f.is_int() => self.rt("be_int_to_str", &[Ty::I64], Ty::Str, vec![v]),
+            (f, String) if f.is_float() => self.rt("be_float_to_str", &[Ty::F64], Ty::Str, vec![v]),
+            (f, t) if f.is_float() && t.is_float() => {
+                if t == F32 {
+                    self.rt("__be_fround", &[Ty::F64], Ty::F64, vec![v])
+                } else {
+                    v
+                }
+            }
+            (f, t) if f.is_float() && t == u64t => self.rt("be_float_to_uint", &[Ty::F64], Ty::I64, vec![v]),
+            (f, t) if f.is_float() && t == Bool => {
+                let zero = self.float(0.0);
+                self.rt("__be_fne", &[Ty::F64, Ty::F64], Ty::Bool, vec![v, zero])
+            }
+            (f, t) if f.is_float() => {
+                let v = self.rt("be_float_to_int", &[Ty::F64], Ty::I64, vec![v]);
+                self.convert(Int, t, v)
+            }
+            (f, t) if t.is_float() => {
+                let name = if f == u64t { "__be_u2f" } else { "__be_i2f" };
+                let r = self.rt(name, &[Ty::I64], Ty::F64, vec![v]);
+                if t == F32 {
+                    self.rt("__be_fround", &[Ty::F64], Ty::F64, vec![r])
+                } else {
+                    r
+                }
+            }
+            (_, Bool) => self.cmp(CmpKind::Ne, Ty::I64, v, Value::ConstInt(0, Ty::I64)),
+            (_, Char) => self.rt("be_int_to_char", &[Ty::I64], Ty::I64, vec![v]),
+            (_, Type::Sized(k)) if k != IntKind::U64 => {
+                self.rt(&format!("__be_wrap.{}", k.name()), &[Ty::I64], Ty::I64, vec![v])
+            }
+            _ => v,
+        }
+    }
+
+    fn cmp_str_nonempty(&mut self, v: Value) -> Value {
+        let n = self.rt("be_str_len", &[Ty::Str], Ty::I64, vec![v]);
+        self.cmp(CmpKind::Ne, Ty::I64, n, Value::ConstInt(0, Ty::I64))
+    }
+
+    fn binary(&mut self, op: BinOp, ty: Type, x: Value, y: Value) -> Value {
+        use BinOp::*;
+        let cmp = match op {
+            Eq => Some(CmpKind::Eq),
+            Ne => Some(CmpKind::Ne),
+            Lt => Some(CmpKind::Lt),
+            Le => Some(CmpKind::Le),
+            Gt => Some(CmpKind::Gt),
+            Ge => Some(CmpKind::Ge),
+            _ => None,
+        };
+        let arith = |op| match op {
+            Add => "add",
+            Sub => "sub",
+            Mul => "mul",
+            Div => "div",
+            Rem => "rem",
+            _ => "pow",
+        };
+        match ty {
+            Type::Str | Type::String => match cmp {
+                Some(k) => {
+                    let r = self.rt("be_str_cmp", &[Ty::Str, Ty::Str], Ty::I64, vec![x, y]);
+                    self.cmp(k, Ty::I64, r, Value::ConstInt(0, Ty::I64))
+                }
+                None => self.rt("be_str_concat", &[Ty::Str, Ty::Str], Ty::Str, vec![x, y]),
+            },
+            Type::Float | Type::F32 => {
+                let p = [Ty::F64, Ty::F64];
+                let r = match op {
+                    Eq => self.rt("__be_feq", &p, Ty::Bool, vec![x, y]),
+                    Ne => self.rt("__be_fne", &p, Ty::Bool, vec![x, y]),
+                    Lt => self.rt("__be_flt", &p, Ty::Bool, vec![x, y]),
+                    Le => self.rt("__be_fle", &p, Ty::Bool, vec![x, y]),
+                    Gt => self.rt("__be_flt", &p, Ty::Bool, vec![y, x]),
+                    Ge => self.rt("__be_fle", &p, Ty::Bool, vec![y, x]),
+                    Rem => self.rt("be_fmod", &p, Ty::F64, vec![x, y]),
+                    Pow => self.rt("be_fpow", &p, Ty::F64, vec![x, y]),
+                    _ => self.rt(&format!("__be_f{}", arith(op)), &p, Ty::F64, vec![x, y]),
+                };
+                // `float32`: rounding the 64-bit result gives the IEEE 32-bit result
+                if ty == Type::F32 && cmp.is_none() {
+                    return self.rt("__be_fround", &[Ty::F64], Ty::F64, vec![r]);
+                }
+                r
+            }
+            Type::Bool => self.cmp(cmp.expect("checked: bool comparison"), Ty::Bool, x, y),
+            Type::Sized(IntKind::U64) => {
+                let p = [Ty::I64, Ty::I64];
+                match op {
+                    Eq => self.cmp(CmpKind::Eq, Ty::I64, x, y),
+                    Ne => self.cmp(CmpKind::Ne, Ty::I64, x, y),
+                    Lt => self.rt("__be_ult", &p, Ty::Bool, vec![x, y]),
+                    Le => self.rt("__be_ule", &p, Ty::Bool, vec![x, y]),
+                    Gt => self.rt("__be_ult", &p, Ty::Bool, vec![y, x]),
+                    Ge => self.rt("__be_ule", &p, Ty::Bool, vec![y, x]),
+                    Pow => self.rt("be_upow", &p, Ty::I64, vec![x, y]),
+                    _ => self.rt(&format!("__be_u{}", arith(op)), &p, Ty::I64, vec![x, y]),
+                }
+            }
+            _ => match cmp {
+                Some(k) => self.cmp(k, Ty::I64, x, y),
+                None => {
+                    let name = if op == Pow { "be_ipow".to_string() } else { format!("__be_{}", arith(op)) };
+                    let r = self.rt(&name, &[Ty::I64, Ty::I64], Ty::I64, vec![x, y]);
+                    self.in_range(ty, r)
+                }
+            },
+        }
+    }
+}

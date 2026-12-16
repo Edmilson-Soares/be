@@ -1,0 +1,6 @@
+fn main() {
+    let a = String("x")
+    while true { let b = a
+     break }
+    print(a)
+}

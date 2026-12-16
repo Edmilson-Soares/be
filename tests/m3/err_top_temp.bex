@@ -1,0 +1,7 @@
+fn fail(): (int, error) { return nil, error("no" + "!") }
+fn take(a: String, b: int) { print(a, b) return 1 }
+
+fn main() {
+    let kept = "main" + "!"
+    take(kept + "", fail()?)
+}

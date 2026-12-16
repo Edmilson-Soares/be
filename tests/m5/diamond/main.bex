@@ -1,0 +1,10 @@
+import { left } from "./lib/left"
+import { load } from "./base"
+const ready = load("main")
+
+fn main() {
+    print("start")
+    print(left(), right())
+}
+
+import { right } from "./lib/right"

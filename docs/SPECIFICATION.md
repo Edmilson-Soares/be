@@ -1,0 +1,68 @@
+# BÊ v0.5: specification (working base)
+
+Summary of the specification proposed on 2026-12-16. It replaces, where there is conflict, `PLAN.md`.
+
+**BÊ** is a static language, compiled to native code, with ownership, pointers and its own runtime, **without a Garbage Collector**. Syntax inspired by Fogu; full compatibility is not intended.
+
+## Program
+
+- Every program has a `fn main() { ... }` in the entry file, with no parameters and no return value. It cannot be called. A bare `return` ends the program; an error that reaches `main` through `?` is printed and the program exits with 1.
+- The top level of a file only has declarations: `import`, `export`, `struct`, `extern`, `fn`, `let`, `const`. Statements go inside a function.
+- Top-level variables are initialized before `main` starts: those of the imported modules first, in import order, each module once.
+
+## Types
+
+- Integers: `i8` `i16` `i32` `i64` `u8` `u16` `u32` `u64`; `int` = `i64`.
+- `float32`, `float64`; `float` = `float64`. IEEE 754.
+- `bool`; `char` (Unicode scalar value); `u8` is the byte.
+- `str` (UTF-8 text view) and `String` (owning); `nil`; `duration` (i64, nanoseconds).
+- No implicit conversions, neither between integer widths nor between integers and floats.
+- Compound: `[T; N]`, `list<T>`, `map<K, V>`, tuples, `struct`, unions, `T?`, `interface`, generics.
+
+## Memory
+
+- Each value with resources has an owner; moving invalidates the previous one.
+- `&T` (immutable) and `&mut T` (exclusive), with no references that outlive the owner.
+- `*T` and `*mut T`; dereferencing, arithmetic and unverifiable FFI only in `unsafe`.
+- Deterministic destruction at end of scope; `Box<T>` and `list<T>` for dynamic memory; no general-purpose `free()`.
+
+## Errors
+
+`T?` is absence. Success or failure is as in Fogu: the function returns `v, err` (`return nil, error("x")`), it is received with `const v, err = f()` and `?` propagates. There is no `Result<T, E>`. `?.`, `??` and `match`.
+
+## Concurrency and library
+
+`be f()`, `chan<T>`, `select`, `timeout`, deadlock detection, `be:sync`.
+Modules, always imported (`import std from "be:std"`), never global: `be:std` `be:io` `be:fs` `be:path` `be:net` `be:time` `be:math` `be:json` `be:sync` `be:mem` `be:str` `be:collections` `be:stream` `be:http` `be:protobuff` `be:grpc` `be:cli` `be:event`, preferably written in BÊ.
+
+The modules form a set: they share the contracts for streams, events, channels, errors, cancellation and closing (see `PLAN.md`).
+
+## Milestones
+
+| Milestone | Delivery |
+|---|---|
+| M0 | LLVM 19.1.7, macOS/Linux, v0.4 baseline |
+| M1 | primitive types, `char`, strings, `print`, templates, `for`, ranges |
+| M2 | ownership, references, pointers, FFI, memory runtime without GC |
+| M3 | arrays, `list`, `map`, `struct`, tuples, optionals, errors, closures |
+| M4 | tasks, channels, `select`, scheduler, `be:sync` |
+| M5 | modules, I/O, networking, time, math, JSON |
+| M6 | interfaces, generics, unions, `any`, tools, packages |
+| M7 | streams, HTTP/1.1 and 2, Protocol Buffers, gRPC |
+
+Outside the first cycle: GC, reflection, macros, adaptive JIT, GPU, Windows.
+
+## Status of M1 against this specification
+
+Implemented: `int`/`i64`, `i8`…`u64`, `float`/`float64`, `float32`, `char`, `bool`, `str`, `print`, templates, `for`, ranges, no implicit conversions.
+**Missing:** `duration`. M1 and M2 validated on Linux and macOS.
+
+M2 partial: ownership and `str`/`String` (`M2.md`); `&T`, `&mut T`, pointers, `unsafe` and FFI applied; `Box<T>` missing.
+
+## To be decided
+
+1. Ownership and borrowing: **moves and text views applied in M2** (`M2.md`); `&T`/`&mut T` applied without lifetime annotations.
+2. `char` as a Unicode scalar value (**applied in M1**).
+3. `str` / `String` separation (**applied in M2**).
+4. Overflow for sized types: **error, as in `int` (applied in M1)**; explicit conversion keeps the low bits.
+5. Concurrency without GC: which values may cross a `be f()` or a channel.

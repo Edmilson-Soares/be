@@ -1,0 +1,6 @@
+# Always use through scripts/bazel.sh, which says where LLVM 19 is.
+common --enable_platform_specific_config
+common --symlink_prefix=/
+build --compilation_mode=opt
+build --@rules_rust//rust/settings:extra_rustc_flag=-Ccodegen-units=16
+test --test_output=errors

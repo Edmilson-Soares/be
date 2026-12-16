@@ -1,0 +1,5 @@
+fn main() {
+    let a = 9223372036854775807
+    print("before")
+    print(a + 1)
+}

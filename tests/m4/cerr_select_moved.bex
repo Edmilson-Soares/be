@@ -1,0 +1,9 @@
+fn main() {
+    const c = chan<String>(1)
+    let message = "a" + "b"
+    select {
+     case c <- message: print("sent")
+     case <-timeout(10ms): print("timeout")
+    }
+    print(message)
+}

@@ -1,0 +1,25 @@
+1 nil false true int?
+1 -1 1
+2
+has 2
+none
+6
+6
+nil 3 0
+nil 4
+zero is not nil
+nil default
+hi! hi! 3
+long hi!
+false
+1.5 false false z
+[1, nil, 3] 3 9 1
+item 1
+item 3
+ab
+{a: 1, b: nil, c: 3} true
+42 0 0
+got 4
+got hi!
+nothing
+0

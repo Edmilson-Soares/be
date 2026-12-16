@@ -1,0 +1,7 @@
+fn main() {
+    let a = 1
+    let r = &mut a
+    let q = &mut a
+    *r = 2
+    print(*q)
+}

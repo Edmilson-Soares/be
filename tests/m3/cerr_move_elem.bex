@@ -1,0 +1,4 @@
+fn main() {
+    let l = ["a" + "b"]
+    let s: String = l[0]
+}

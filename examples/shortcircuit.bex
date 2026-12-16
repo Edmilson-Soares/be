@@ -1,0 +1,24 @@
+// `&&` and `||` only evaluate the right side when they need it:
+// each function prints its name, so the output shows which ones ran.
+// expect-exit: 0
+// expect-out: a
+// expect-out: c
+// expect-out: c or d
+// expect-out: e
+// expect-out: f
+// expect-out: e or f
+fn yes(name) {
+    print(name)
+    return true
+}
+
+fn no(name) {
+    print(name)
+    return false
+}
+
+fn main() {
+    if no("a") && yes("b") { print("a and b") }
+    if yes("c") || yes("d") { print("c or d") }
+    if no("e") || yes("f") { print("e or f") }
+}

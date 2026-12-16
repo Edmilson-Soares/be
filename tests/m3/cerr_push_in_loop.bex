@@ -1,0 +1,5 @@
+fn main() {
+    let l = ["a"]
+    for x in l { l.push("b")
+     print(x) }
+}

@@ -1,0 +1,62 @@
+struct Item { name = ""; price = 0
+    new(name: String, price: int) { self.name = name; self.price = price } }
+struct Cart {
+    items: list<Item> = []
+    tags: list<String> = []
+    totals: [int; 3] = [0, 0, 0]
+    fn add(name: String, price: int) { self.items.push(new Item(name, price)) }
+    fn total() {
+        let sum = 0
+        for it in self.items { sum += it.price }
+        return sum
+    }
+}
+fn sum(l) { let t = 0 for x in l { t += x } return t }
+fn grow(l: &mut list<int>) { l.push(99) }
+
+fn main() {
+    let cart = new Cart()
+    cart.add("tea", 3)
+    cart.add("bread", 5)
+    cart.tags.push("a" + "b")
+    cart.totals[1] = 7
+    cart.totals[2] += 2
+    print(cart.total(), len(cart.items), cart.items[0].name, cart.tags, cart.totals)
+    cart.items[1].price += 10
+    for it in cart.items { print(it.name, it.price) }
+    let first = cart.items[0].name
+    print(first, typeof(first))
+    let taken = cart.items.pop()
+    print(taken.name, len(cart.items), cart.total())
+    let grid: list<list<int>> = []
+    for i in 0..3 {
+        let row: list<int> = []
+        for j in 0..i { row.push(j) }
+        grid.push(row)
+    }
+    print(grid, grid[2][1], len(grid[2]))
+    grid[2][0] = 9
+    grid[0] = [4, 4]
+    print(grid)
+    let nums: list<int> = [1, 2]
+    grow(&mut nums)
+    print(sum(nums), nums, sum([7, 8]))
+    let moved = nums
+    let r = &mut moved[0]
+    *r += 100
+    print(moved)
+    let words: [String; 2] = ["up", "down"]
+    for w in words { print(w, len(w)) }
+    words[0] = words[1] + "!"
+    print(words, words.contains("down"), words.contains("left"))
+    let bytes: list<u8> = [200, 100]
+    bytes.push(1)
+    print(bytes, ['x', 'y'])
+    for i in 0..4 {
+        let tmp = ["v" + str(i), "w"]
+        if i == 1 { continue }
+        if i == 3 { break }
+        let keep = tmp
+        print(keep)
+    }
+}

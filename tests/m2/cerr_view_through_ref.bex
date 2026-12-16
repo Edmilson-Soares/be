@@ -1,0 +1,5 @@
+fn f(x: &mut String) { let v: str = *x
+ *x = "a" + "b"
+ print(v) }
+
+fn main() {}

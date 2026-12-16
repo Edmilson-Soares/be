@@ -1,0 +1,87 @@
+//! `be new`, `be init` and `be.toml`.
+
+use super::integration::code;
+use super::*;
+
+/// `be` in another folder.
+fn at(dir: &Path, args: &[&str]) -> Output {
+    let be = std::fs::canonicalize(BE).unwrap();
+    Command::new(be).args(args).current_dir(dir).output().unwrap()
+}
+
+fn read(p: PathBuf) -> String {
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+#[test]
+fn a_new_project_runs_and_builds() {
+    let dir = Scratch::new("project_new");
+    let o = at(&dir.path(""), &["new", "hello"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("created project 'hello'") && stdout(&o).contains("be run"), "{}", stdout(&o));
+    let root = dir.path("hello");
+    assert_eq!(read(root.join("be.toml")), "name = \"hello\"\nversion = \"0.1.0\"\nentry = \"src/main.bex\"\n");
+    assert_eq!(read(root.join(".gitignore")), "/build/\n");
+
+    // the project is found from any of its folders
+    for here in [root.clone(), root.join("src")] {
+        for args in [&["run"][..], &["jit", "-O2"]] {
+            let o = at(&here, args);
+            assert_eq!((stdout(&o).as_str(), code(&o)), ("Hello from hello!\n", 0), "{args:?}: {}", stderr(&o));
+        }
+    }
+    assert_eq!(code(&at(&root, &["check"])), 0);
+    assert_eq!(code(&at(&root.join("src"), &["build"])), 0);
+    let built = Command::new(root.join("build/hello")).output().unwrap();
+    assert_eq!(stdout(&built), "Hello from hello!\n");
+
+    // the second time there is something to lose
+    let o = at(&dir.path(""), &["new", "hello"]);
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).contains("'hello' already exists"), "{}", stderr(&o));
+}
+
+#[test]
+fn init_keeps_the_files_that_exist() {
+    let dir = Scratch::new("project_init");
+    let root = dir.path("my.app");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let mine = "fn main() { print(\"mine\") }\n";
+    std::fs::write(root.join("src/main.bex"), mine).unwrap();
+    let o = at(&root, &["init"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("kept src/main.bex") && stdout(&o).contains("'my-app'"), "{}", stdout(&o));
+    assert_eq!(read(root.join("src/main.bex")), mine);
+    assert_eq!(stdout(&at(&root, &["run"])), "mine\n");
+
+    let o = at(&root, &["init"]);
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).contains("already has a be.toml"), "{}", stderr(&o));
+}
+
+#[test]
+fn project_mistakes_are_reported() {
+    let dir = Scratch::new("project_errors");
+    let root = dir.path("");
+    for (args, message) in [
+        (&["new"][..], "usage: be new <name>"),
+        (&["new", "a", "b"], "usage: be new <name>"),
+        (&["new", "2x"], "invalid project name '2x'"),
+        (&["new", "--help"], "invalid project name"),
+        (&["init", "x"], "usage: be init"),
+    ] {
+        let o = at(&root, args);
+        assert_eq!(code(&o), 1, "{args:?}");
+        assert!(stderr(&o).contains(message), "{args:?}: {}", stderr(&o));
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing was created");
+
+    dir.write("be.toml", "name = \"p\"\nentri = \"x\"\n");
+    let o = at(&root, &["run"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("be.toml:2: unknown key 'entri'"), "{}", stderr(&o));
+
+    // a file on the command line does not need the project
+    dir.write("p.bex", "fn main() { print(1) }\n");
+    assert_eq!(stdout(&at(&root, &["jit", "p.bex"])), "1\n");
+}

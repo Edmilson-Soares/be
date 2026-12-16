@@ -1,0 +1,8 @@
+struct U { n = 1 }
+
+fn main() {
+    let u: U? = nil
+    if u == nil { u = new U() }
+    for i in 0..2 { print(u.n)
+     u = nil }
+}

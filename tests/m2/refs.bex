@@ -1,0 +1,56 @@
+
+fn bump(x: &mut int) { *x += 1 }
+fn read(x: &int): int { return *x }
+fn forward(x: &mut int) { bump(x) bump(x) }
+
+fn shout(t: &mut String) { *t += "!" }
+fn size(t: &String): int { return len(*t) }
+
+fn swap(a: &mut int, b: &mut int) { let t = *a; *a = *b; *b = t }
+fn param(k: int): int { let h = &mut k; *h *= 2; return k }
+
+fn main() {
+    // the borrow ends at the last use
+    let s = String("a")
+    let v: str = s
+    print(v)
+    s += "b"
+    let moved = s
+    print(moved)
+
+    let n = 10
+    let r = &mut n
+    *r = *r + 5
+    *r += 1
+    print(n)
+    let c = 0
+    bump(&mut c)
+    forward(&mut c)
+    print(c, read(&c))
+    let p = &c
+    let q = &c
+    print(*p + *q, read(p))
+    let msg = String("hey")
+    shout(&mut msg)
+    let m = &mut msg
+    shout(m)
+    *m += "?"
+    print(size(&msg), msg)
+    let x = 1
+    let y = 2
+    swap(&mut x, &mut y)
+    print(x, y)
+
+    // references in loops, with break and continue
+    let total: u8 = 0
+    for i in 0..6 {
+        let acc = &mut total
+        if i == 1 { continue }
+        if i == 4 { break }
+        *acc += u8(i)
+        let w = String("w")
+        let rw = &w
+        print(*rw, total)
+    }
+    print(param(21), typeof(&x), typeof(&mut y))
+}

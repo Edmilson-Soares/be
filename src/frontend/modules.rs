@@ -1,0 +1,746 @@
+//! Modules (M5): reads the imported files, resolves names and joins everything in a single `Program`.
+//!
+//! Whole-program compilation. Each file is lexed with its own offset, so a `Span`
+//! also identifies the file. If the entry uses `import`/`export`, the top-level symbols
+//! of each module become `name$mK` (`extern`s stay as they are: they are C names).
+
+use super::ast::*;
+use super::{check, lexer, parser};
+use crate::diag::{Diagnostic, Span};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+type R<T> = Result<T, Diagnostic>;
+
+fn fail<T>(message: impl Into<String>, span: Span) -> R<T> {
+    Err(Diagnostic::new(message, span))
+}
+
+/// A file that was read: the `Span`s from `base` to `base + src.len()` belong to it.
+pub struct Source {
+    pub path: String,
+    pub src: String,
+    pub base: usize,
+}
+
+/// The files that were read, to report each error in its own file.
+#[derive(Default)]
+pub struct Sources(Vec<Source>);
+
+impl Sources {
+    fn add(&mut self, path: String, src: String) -> usize {
+        let base = self.0.last().map_or(0, |s| s.base + s.src.len() + 1);
+        self.0.push(Source { path, src, base });
+        self.0.len() - 1
+    }
+
+    pub fn render(&self, d: &Diagnostic) -> String {
+        let s = self.0.iter().rev().find(|s| s.base <= d.span.start).unwrap_or(&self.0[0]);
+        let mut local = d.clone();
+        local.span = Span::new(d.span.start - s.base, d.span.end.saturating_sub(s.base));
+        local.related = d.related.map(|r| Span::new(r.start.saturating_sub(s.base), r.end.saturating_sub(s.base)));
+        local.message = demangle(&local.message);
+        local.note = local.note.map(|n| demangle(&n));
+        crate::diag::render_all(&[local], &s.path, &s.src)
+    }
+}
+
+/// Strips the `$mK` suffixes from names, for messages and `typeof`.
+pub fn demangle(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("$m") {
+        let digits = rest[i + 2..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            out.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+        } else {
+            out.push_str(&rest[..i]);
+            rest = &rest[i + 2 + digits..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Fn,
+    Struct,
+    Const,
+    Let,
+    Extern,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Symbol {
+    target: String,
+    kind: Kind,
+}
+
+/// What an imported name refers to.
+#[derive(Debug, Clone)]
+enum Binding {
+    Symbol(Symbol),
+    Namespace(usize),
+}
+
+struct Module {
+    program: Program,
+    exports: HashMap<String, Symbol>,
+}
+
+struct Loader<'a> {
+    sources: &'a mut Sources,
+    modules: Vec<Module>,
+    /// Canonical path -> module; `None` while it is being loaded (cycle).
+    seen: HashMap<PathBuf, Option<usize>>,
+    /// For each module, the module of each `from "..."` in source order.
+    targets: Vec<HashMap<String, usize>>,
+}
+
+/// Reads the entry and everything it imports.
+pub fn load(src: &str, file: &str, sources: &mut Sources) -> R<Program> {
+    let entry = sources.add(file.to_string(), src.to_string());
+    let mut program = parse(sources, entry)?;
+    let start = take_main(&mut program, sources.0[entry].base)?;
+    // last of all: the top-level variables come first
+    program.main.push(start);
+    if program.imports.is_empty() && program.exports.is_empty() {
+        return Ok(program);
+    }
+    let mut loader = Loader { sources, modules: Vec::new(), seen: HashMap::new(), targets: Vec::new() };
+    let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
+    loader.seen.insert(canonical.clone(), None);
+    loader.module(program, entry, &canonical)?;
+    link(loader.modules, loader.targets)
+}
+
+/// The program starts in `fn main()`: its body becomes the last block of the entry file.
+fn take_main(p: &mut Program, base: usize) -> R<Stmt> {
+    let Some(i) = p.functions.iter().position(|f| f.name == "main") else {
+        return Err(Diagnostic::new("this program has no 'main' function", Span { start: base, end: base })
+            .with_note("a program starts in 'fn main() { ... }'"));
+    };
+    let f = p.functions.remove(i);
+    if let Some(again) = p.functions.iter().find(|f| f.name == "main") {
+        return fail("'main' is already declared", again.span);
+    }
+    if let Some(p) = f.params.first() {
+        return fail("'main' takes no parameters", p.span);
+    }
+    if let Some((_, span)) = f.ret {
+        return fail("'main' returns no value", span);
+    }
+    Ok(Stmt { kind: StmtKind::Block(f.body), span: f.span })
+}
+
+fn parse(sources: &Sources, i: usize) -> R<Program> {
+    let s = &sources.0[i];
+    parser::parse(lexer::lex_at(&s.src, s.base)?)
+}
+
+impl Loader<'_> {
+    /// Loads the dependencies first: the order of `modules` is the order in which top-level variables are initialized.
+    fn module(&mut self, program: Program, source: usize, path: &Path) -> R<usize> {
+        let wanted: Vec<(String, Span)> = program
+            .imports
+            .iter()
+            .map(|i| (i.path.clone(), i.span))
+            .chain(program.exports.iter().filter_map(|e| match e {
+                Export::From { path, span, .. } => Some((path.clone(), *span)),
+                Export::Local { .. } => None,
+            }))
+            .collect();
+        let mut targets = HashMap::new();
+        let mut ordered = wanted;
+        ordered.sort_by_key(|w| w.1.start);
+        for (spec, span) in ordered {
+            if targets.contains_key(&spec) {
+                continue;
+            }
+            let file = resolve_path(path, &spec, span)?;
+            let index = match self.seen.get(&file) {
+                Some(Some(i)) => *i,
+                Some(None) => return fail(format!("cyclic import: '{spec}' is already being loaded"), span),
+                None => {
+                    let text = std::fs::read_to_string(&file)
+                        .map_err(|e| Diagnostic::new(format!("cannot read '{spec}': {e}"), span))?;
+                    let shown = display_path(&self.sources.0[source].path, &spec);
+                    let next = self.sources.add(shown, text);
+                    let parsed = parse(self.sources, next)?;
+                    if let Some(f) = parsed.functions.iter().find(|f| f.name == "main") {
+                        return fail("only the program has a 'main' function: an imported module only has declarations", f.span);
+                    }
+                    self.seen.insert(file.clone(), None);
+                    self.module(parsed, next, &file)?
+                }
+            };
+            targets.insert(spec, index);
+        }
+        let index = self.modules.len();
+        self.modules.push(Module { program, exports: HashMap::new() });
+        self.targets.push(targets);
+        self.seen.insert(path.to_path_buf(), Some(index));
+        Ok(index)
+    }
+}
+
+fn resolve_path(from: &Path, spec: &str, span: Span) -> R<PathBuf> {
+    if spec.starts_with("be:") {
+        return fail(format!("the standard module '{spec}' is not available yet"), span);
+    }
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        return fail(format!("'{spec}': a module path starts with './' or '../'"), span);
+    }
+    let base = from.parent().unwrap_or(Path::new("."));
+    let mut file = base.join(spec);
+    if !file.is_file() && file.extension().is_none() {
+        file.set_extension("bex");
+    }
+    std::fs::canonicalize(&file).map_err(|_| Diagnostic::new(format!("module '{spec}' not found"), span))
+}
+
+/// Path shown in errors, relative to that of the importing file.
+fn display_path(importer: &str, spec: &str) -> String {
+    let dir = Path::new(importer).parent().unwrap_or(Path::new(""));
+    let mut p = dir.join(spec.strip_prefix("./").unwrap_or(spec));
+    if p.extension().is_none() {
+        p.set_extension("bex");
+    }
+    p.display().to_string()
+}
+
+/// The symbols declared at the top level of a module.
+fn declared(p: &Program, m: usize) -> R<HashMap<String, Symbol>> {
+    let mut out: HashMap<String, Symbol> = HashMap::new();
+    let mut add = |name: &str, kind: Kind, span: Span| -> R<()> {
+        if check::is_builtin(name) || name == "bool" || name == "String" {
+            return fail(format!("'{name}' is already declared"), span);
+        }
+        let target = if kind == Kind::Extern { name.to_string() } else { format!("{name}$m{m}") };
+        if out.insert(name.to_string(), Symbol { target, kind }).is_some() {
+            return fail(format!("'{name}' is already declared"), span);
+        }
+        Ok(())
+    };
+    for s in &p.structs {
+        add(&s.name, Kind::Struct, s.span)?;
+    }
+    for f in &p.functions {
+        add(&f.name, Kind::Fn, f.span)?;
+    }
+    for f in &p.externs {
+        add(&f.name, Kind::Extern, f.span)?;
+    }
+    for s in &p.main {
+        match &s.kind {
+            StmtKind::Let { name, mutable, .. } => add(name, if *mutable { Kind::Let } else { Kind::Const }, s.span)?,
+            StmtKind::LetPair { value, error, mutable, .. } => {
+                for name in [value, error].into_iter().filter(|n| *n != "_") {
+                    add(name, if *mutable { Kind::Let } else { Kind::Const }, s.span)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn link(mut modules: Vec<Module>, targets: Vec<HashMap<String, usize>>) -> R<Program> {
+    let mut all = Program {
+        structs: Vec::new(),
+        externs: Vec::new(),
+        functions: Vec::new(),
+        main: Vec::new(),
+        imports: Vec::new(),
+        exports: Vec::new(),
+    };
+    let mut externs: HashMap<String, String> = HashMap::new();
+    let mut mains: Vec<Vec<Stmt>> = Vec::new();
+    // dependencies are always resolved before whoever imports them
+    for m in 0..modules.len() {
+        let own = declared(&modules[m].program, m)?;
+        let mut imports: HashMap<String, Binding> = HashMap::new();
+        for import in &modules[m].program.imports {
+            let from = targets[m][&import.path];
+            let exports = &modules[from].exports;
+            let mut bind = |name: &str, b: Binding, span: Span| -> R<()> {
+                if own.contains_key(name) || check::is_builtin(name) || imports.insert(name.to_string(), b).is_some() {
+                    return fail(format!("'{name}' is already declared"), span);
+                }
+                Ok(())
+            };
+            if let Some((name, span)) = &import.default {
+                // as in Fogu: the `export default`, or the whole module if there is none
+                let b = match exports.get("default") {
+                    Some(s) => Binding::Symbol(s.clone()),
+                    None => Binding::Namespace(from),
+                };
+                bind(name, b, *span)?;
+            }
+            if let Some((name, span)) = &import.namespace {
+                bind(name, Binding::Namespace(from), *span)?;
+            }
+            for (name, alias, span) in &import.names {
+                let Some(s) = exports.get(name) else {
+                    return fail(format!("'{name}' is not exported by '{}'", import.path), *span);
+                };
+                if s.kind == Kind::Let {
+                    return Err(Diagnostic::new(format!("'{name}' is a 'let' in '{}': it cannot be imported by name", import.path), *span)
+                        .with_note(format!("import the module and read it as m.{name}")));
+                }
+                bind(alias, Binding::Symbol(s.clone()), *span)?;
+            }
+        }
+        modules[m].exports = exports_of(&modules, &targets, m, &own, &imports)?;
+        let mut r = Resolver {
+            own: &own,
+            imports: &imports,
+            modules: &modules,
+            scopes: Vec::new(),
+        };
+        let mut p = modules[m].program.clone();
+        r.program(&mut p)?;
+        for e in p.externs {
+            // the same `extern` in two modules is the same C function
+            let signature = format!(
+                "{:?} {:?}",
+                e.params.iter().map(|p| p.ty.as_ref().map(|t| &t.0)).collect::<Vec<_>>(),
+                e.ret.as_ref().map(|t| &t.0)
+            );
+            match externs.get(&e.name) {
+                Some(s) if *s == signature => {}
+                Some(_) => return fail(format!("'{}' is declared twice with different signatures", e.name), e.span),
+                None => {
+                    externs.insert(e.name.clone(), signature);
+                    all.externs.push(e);
+                }
+            }
+        }
+        all.structs.extend(p.structs);
+        all.functions.extend(p.functions);
+        mains.push(p.main);
+    }
+    // the entry was the last one to be loaded
+    let entry = modules.len() - 1;
+    splice(entry, &modules, &targets, &mut mains, &mut vec![false; modules.len()], &mut all.main);
+    Ok(all)
+}
+
+/// The top-level variables of a module exist before those of whoever imports it.
+fn splice(m: usize, modules: &[Module], targets: &[HashMap<String, usize>], mains: &mut [Vec<Stmt>], done: &mut [bool], out: &mut Vec<Stmt>) {
+    done[m] = true;
+    let program = &modules[m].program;
+    let mut requests: Vec<(usize, &String)> = program
+        .imports
+        .iter()
+        .map(|i| (i.span.start, &i.path))
+        .chain(program.exports.iter().filter_map(|e| match e {
+            Export::From { path, span, .. } => Some((span.start, path)),
+            Export::Local { .. } => None,
+        }))
+        .collect();
+    requests.sort();
+    for (_, path) in requests {
+        let dependency = targets[m][path];
+        if !done[dependency] {
+            splice(dependency, modules, targets, mains, done, out);
+        }
+    }
+    out.append(&mut mains[m]);
+}
+
+fn exports_of(
+    modules: &[Module],
+    targets: &[HashMap<String, usize>],
+    m: usize,
+    own: &HashMap<String, Symbol>,
+    imports: &HashMap<String, Binding>,
+) -> R<HashMap<String, Symbol>> {
+    let mut out: HashMap<String, Symbol> = HashMap::new();
+    let mut star = Vec::new();
+    for e in &modules[m].program.exports {
+        match e {
+            Export::Local { name, exported, span } => {
+                let symbol = match (own.get(name), imports.get(name)) {
+                    (Some(s), _) | (None, Some(Binding::Symbol(s))) => s.clone(),
+                    (None, Some(Binding::Namespace(_))) => return fail("a whole module cannot be exported: use 'export * from'", *span),
+                    (None, None) => return fail(format!("cannot export '{name}': it is not defined"), *span),
+                };
+                if out.insert(exported.clone(), symbol).is_some() {
+                    return fail(format!("'{exported}' is exported twice"), *span);
+                }
+            }
+            Export::From { path, names: Some(names), span } => {
+                let from = &modules[targets[m][path]].exports;
+                for (name, exported) in names {
+                    let Some(s) = from.get(name) else {
+                        return fail(format!("'{name}' is not exported by '{path}'"), *span);
+                    };
+                    if out.insert(exported.clone(), s.clone()).is_some() {
+                        return fail(format!("'{exported}' is exported twice"), *span);
+                    }
+                }
+            }
+            Export::From { path, names: None, span } => star.push((path, *span)),
+        }
+    }
+    // `export *`: never the `default`; what the module exports by name takes priority
+    let explicit: HashSet<String> = out.keys().cloned().collect();
+    for (path, span) in star {
+        for (name, s) in &modules[targets[m][path]].exports {
+            if name == "default" || explicit.contains(name) {
+                continue;
+            }
+            if out.insert(name.clone(), s.clone()).is_some_and(|old| old != *s) {
+                return fail(format!("'{name}' is exported by two 'export * from'"), span);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrites the names of a module, respecting the local variables that shadow them.
+struct Resolver<'a> {
+    own: &'a HashMap<String, Symbol>,
+    imports: &'a HashMap<String, Binding>,
+    modules: &'a [Module],
+    /// Empty at the top level of the module: there a `let` declares a symbol, not a local.
+    scopes: Vec<HashSet<String>>,
+}
+
+impl Resolver<'_> {
+    fn is_local(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains(name))
+    }
+
+    fn declare(&mut self, name: &mut String) {
+        match self.scopes.last_mut() {
+            Some(s) => {
+                s.insert(name.clone());
+            }
+            None => {
+                if let Some(s) = self.own.get(name.as_str()) {
+                    *name = s.target.clone();
+                }
+            }
+        }
+    }
+
+    /// The symbol a bare name refers to; `None` if it is local, builtin or unknown.
+    fn symbol(&self, name: &str) -> Option<Binding> {
+        if self.is_local(name) {
+            return None;
+        }
+        self.own.get(name).map(|s| Binding::Symbol(s.clone())).or_else(|| self.imports.get(name).cloned())
+    }
+
+    fn name(&self, name: &mut String, span: Span) -> R<()> {
+        match self.symbol(name) {
+            Some(Binding::Symbol(s)) => *name = s.target,
+            Some(Binding::Namespace(_)) => return fail(format!("'{name}' is a module: use '{name}.name'"), span),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// `ns.name`, if `object` is an imported module.
+    fn member(&self, object: &Expr, name: &str, span: Span) -> R<Option<Symbol>> {
+        let ExprKind::Var(ns) = &object.kind else { return Ok(None) };
+        let Some(Binding::Namespace(m)) = self.symbol(ns) else { return Ok(None) };
+        match self.modules[m].exports.get(name) {
+            Some(s) => Ok(Some(s.clone())),
+            None => fail(format!("'{name}' is not exported by the module '{ns}'"), span),
+        }
+    }
+
+    /// Replaces the struct names in a written type (`list<m.P>?`, `map<str,P>`...).
+    fn ty(&self, t: &mut (String, Span)) -> R<()> {
+        let (text, span) = (t.0.clone(), t.1);
+        let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(c) = rest.chars().next() {
+            if !(c.is_alphabetic() || c == '_') {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            let n = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+            let word = &rest[..n];
+            rest = &rest[n..];
+            if let Some((ns, name)) = word.split_once('.') {
+                let object = Expr { kind: ExprKind::Var(ns.to_string()), span };
+                match self.member(&object, name, span)? {
+                    Some(s) if s.kind == Kind::Struct => out.push_str(&s.target),
+                    Some(_) => return fail(format!("'{word}' is not a type"), span),
+                    None => return fail(format!("'{ns}' is not an imported module"), span),
+                }
+            } else {
+                match self.own.get(word).cloned().map(Binding::Symbol).or_else(|| self.imports.get(word).cloned()) {
+                    Some(Binding::Symbol(s)) if s.kind == Kind::Struct => out.push_str(&s.target),
+                    _ => out.push_str(word),
+                }
+            }
+        }
+        t.0 = out;
+        Ok(())
+    }
+
+    fn program(&mut self, p: &mut Program) -> R<()> {
+        for s in &mut p.structs {
+            s.name = self.own[&s.name].target.clone();
+            for f in &mut s.fields {
+                if let Some(t) = &mut f.ty {
+                    self.ty(t)?;
+                }
+                if let Some(d) = &mut f.default {
+                    self.expr(d)?;
+                }
+            }
+            for f in s.ctor.iter_mut().chain(&mut s.methods) {
+                self.function(f, true)?;
+            }
+        }
+        for f in &mut p.functions {
+            f.name = self.own[&f.name].target.clone();
+            self.function(f, false)?;
+        }
+        for f in &mut p.externs {
+            for param in &mut f.params {
+                if let Some(t) = &mut param.ty {
+                    self.ty(t)?;
+                }
+            }
+            if let Some(t) = &mut f.ret {
+                self.ty(t)?;
+            }
+        }
+        for s in &mut p.main {
+            self.stmt(s)?;
+        }
+        Ok(())
+    }
+
+    fn function(&mut self, f: &mut Function, method: bool) -> R<()> {
+        let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        if method {
+            locals.insert("self".to_string());
+        }
+        for p in &mut f.params {
+            if let Some(t) = &mut p.ty {
+                self.ty(t)?;
+            }
+        }
+        if let Some(t) = &mut f.ret {
+            self.ty(t)?;
+        }
+        self.scopes.push(locals);
+        for s in &mut f.body {
+            self.stmt(s)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    /// A block: a new scope, with the variables that it introduces itself.
+    fn block(&mut self, stmts: &mut [Stmt], bound: &[&str]) -> R<()> {
+        self.scopes.push(bound.iter().map(|s| s.to_string()).collect());
+        for s in stmts {
+            self.stmt(s)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn assignable(&self, name: &mut String, span: Span) -> R<()> {
+        if !self.is_local(name) && !self.own.contains_key(name.as_str()) && self.imports.contains_key(name.as_str()) {
+            return fail(format!("cannot assign to '{name}': it is imported"), span);
+        }
+        self.name(name, span)
+    }
+
+    fn stmt(&mut self, s: &mut Stmt) -> R<()> {
+        let span = s.span;
+        match &mut s.kind {
+            StmtKind::Let { name, ty, init, .. } => {
+                self.expr(init)?;
+                if let Some(t) = ty {
+                    self.ty(t)?;
+                }
+                self.declare(name);
+            }
+            StmtKind::LetPair { value, error, init, .. } => {
+                self.expr(init)?;
+                self.declare(value);
+                self.declare(error);
+            }
+            StmtKind::Assign { name, value, .. } => {
+                self.expr(value)?;
+                self.assignable(name, span)?;
+            }
+            StmtKind::AssignField { object, field, value, .. } => {
+                if self.member(object, field, span)?.is_some() {
+                    return fail(format!("cannot assign to '{field}': it is imported"), span);
+                }
+                self.expr(object)?;
+                self.expr(value)?;
+            }
+            StmtKind::AssignIndex { object, index, value, .. } => {
+                self.expr(object)?;
+                self.expr(index)?;
+                self.expr(value)?;
+            }
+            StmtKind::AssignThrough { target, value, .. } => {
+                self.expr(target)?;
+                self.expr(value)?;
+            }
+            StmtKind::Expr(e) | StmtKind::Spawn(e) => self.expr(e)?,
+            StmtKind::If { cond, then, els } => {
+                self.expr(cond)?;
+                self.block(then, &[])?;
+                self.block(els, &[])?;
+            }
+            StmtKind::While { cond, body } => {
+                self.expr(cond)?;
+                self.block(body, &[])?;
+            }
+            StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::Unsafe(body) => self.block(body, &[])?,
+            StmtKind::For { var, start, end, body } => {
+                self.expr(start)?;
+                self.expr(end)?;
+                self.block(body, &[var])?;
+            }
+            StmtKind::ForIn { index, var, list, body } => {
+                self.expr(list)?;
+                let mut bound = vec![var.as_str()];
+                bound.extend(index.as_deref());
+                self.block(body, &bound)?;
+            }
+            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Return(e) => {
+                if let Some(e) = e {
+                    self.expr(e)?;
+                }
+            }
+            StmtKind::ReturnPair(a, b) => {
+                self.expr(a)?;
+                self.expr(b)?;
+            }
+            StmtKind::Send { channel, value } => {
+                self.expr(channel)?;
+                self.expr(value)?;
+            }
+            StmtKind::Select { cases, default } => {
+                for c in cases {
+                    let mut bound = None;
+                    match &mut c.op {
+                        SelectOp::Receive { var, channel } => {
+                            self.expr(channel)?;
+                            bound = var.clone();
+                        }
+                        SelectOp::Send { channel, value } => {
+                            self.expr(channel)?;
+                            self.expr(value)?;
+                        }
+                        SelectOp::Timeout(d) => self.expr(d)?,
+                    }
+                    let bound: Vec<&str> = bound.as_deref().into_iter().collect();
+                    self.block(&mut c.body, &bound)?;
+                }
+                if let Some(body) = default {
+                    self.block(body, &[])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &mut Expr) -> R<()> {
+        let span = e.span;
+        // `ns.x` and `ns.f(...)` now refer to the symbol of the other module
+        match &mut e.kind {
+            ExprKind::Field(object, field) => {
+                if let Some(s) = self.member(object, field, span)? {
+                    match s.kind {
+                        Kind::Const | Kind::Let => e.kind = ExprKind::Var(s.target),
+                        Kind::Struct => return fail(format!("'{field}' is a struct: create it with 'new'"), span),
+                        Kind::Fn | Kind::Extern => return fail(format!("'{field}' is a function: call it"), span),
+                    }
+                    return Ok(());
+                }
+            }
+            ExprKind::MethodCall(object, method, args) => {
+                if let Some(s) = self.member(object, method, span)? {
+                    if !matches!(s.kind, Kind::Fn | Kind::Extern) {
+                        return fail(format!("'{method}' is not a function"), span);
+                    }
+                    let mut args = std::mem::take(args);
+                    for a in &mut args {
+                        self.expr(a)?;
+                    }
+                    e.kind = ExprKind::Call(s.target, args);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        match &mut e.kind {
+            ExprKind::Var(name) => self.name(name, span)?,
+            ExprKind::Call(name, args) => {
+                self.name(name, span)?;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            ExprKind::New(name, args) => {
+                let mut t = (std::mem::take(name), span);
+                self.ty(&mut t)?;
+                *name = t.0;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            ExprKind::MakeChan(element, size) => {
+                if let Some(t) = element {
+                    self.ty(t)?;
+                }
+                if let Some(n) = size {
+                    self.expr(n)?;
+                }
+            }
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Nil | ExprKind::Duration(_) => {}
+            ExprKind::Template(parts) | ExprKind::List(parts) => {
+                for p in parts {
+                    self.expr(p)?;
+                }
+            }
+            ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Ref(_, a) | ExprKind::Deref(a) | ExprKind::Field(a, _) | ExprKind::Try(a) | ExprKind::Recv(a) => {
+                self.expr(a)?
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.expr(a)?;
+                self.expr(b)?;
+            }
+            ExprKind::Ternary(a, b, c) => {
+                self.expr(a)?;
+                self.expr(b)?;
+                self.expr(c)?;
+            }
+            ExprKind::MethodCall(object, _, args) => {
+                self.expr(object)?;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            ExprKind::Map(entries) => {
+                for (k, v) in entries {
+                    self.expr(k)?;
+                    self.expr(v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,3 @@
+extern fn f(s: String)
+
+fn main() {}

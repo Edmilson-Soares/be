@@ -1,0 +1,5 @@
+struct C { items: list<String> = []
+ fn f() { for x in self.items { self.items.push("a")
+ print(x) } } }
+
+fn main() {}

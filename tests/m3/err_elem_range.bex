@@ -1,0 +1,4 @@
+fn main() {
+    let l: list<u8> = [1]
+    l[0] += 255
+}

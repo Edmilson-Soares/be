@@ -1,0 +1,5 @@
+import { n } from "./lib"
+
+fn main() {
+    print(n)
+}

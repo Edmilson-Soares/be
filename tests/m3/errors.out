@@ -1,0 +1,19 @@
+5 nil true false true
+0 error: odd: 3 odd: 3
+failed: error: odd: 3
+error [error: odd: 3] nil
+3 nil
+0 error: odd: 3
+0 error: no name
+ada! 5
+nil true
+error: boom
+show: error: boom boom
+show: error: tmp! tmp!
+saved 1
+error: negative
+ada
+2
+0 error: wrap: odd: 5
+half 0 0
+half 2 1

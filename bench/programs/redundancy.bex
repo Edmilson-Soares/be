@@ -1,0 +1,20 @@
+// Repeated and commutative subexpressions inside a loop.
+fn run(n: int): int {
+    let acc = 0
+    for i in 0..n {
+        const a = i % 17
+        const b = i % 13
+        let p = (a + b) * (a + b) + (a + b) * 3 + (b + a)
+        if a > b {
+            p += (a + b) * 2
+        } else {
+            p += (b + a) * 5
+        }
+        acc = (acc + p) % 1000003
+    }
+    return acc
+}
+
+fn main() {
+    print(run(@N@))
+}

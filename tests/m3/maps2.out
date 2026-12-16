@@ -1,0 +1,9 @@
+2 0 2 false
+{k: [three, four]}
+{a: other!, b: B!}
+true false
+{b: B!} B! --
+B! map<str, String> [b]
+{a: 3, b: 1} {b: B!, c: B!?}
+100 false 100 -1
+27 5 {a: 1, z: 26}

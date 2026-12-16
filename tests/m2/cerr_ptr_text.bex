@@ -1,0 +1,4 @@
+fn main() {
+    let a = String("x")
+    let p: *String = &a
+}

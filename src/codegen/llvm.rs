@@ -1,0 +1,433 @@
+//! LLVM backend: BÊ IR -> LLVM IR (Inkwell) -> optimisation -> object / JIT.
+
+use crate::ir;
+use crate::types::Ty;
+use inkwell::attributes::{Attribute, AttributeLoc};
+use inkwell::basic_block::BasicBlock;
+use inkwell::builder::{Builder, BuilderError};
+use inkwell::context::Context;
+use inkwell::module::{Linkage, Module};
+use inkwell::passes::PassBuilderOptions;
+use inkwell::targets::{
+    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
+};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType};
+use inkwell::values::{
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, PhiValue, PointerValue,
+};
+use inkwell::{AddressSpace, IntPredicate, OptimizationLevel};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+
+pub(super) fn be(e: BuilderError) -> String {
+    format!("LLVM builder error: {e}")
+}
+
+/// `main` keeps its name (entry point); everything else gets a prefix so as not to
+/// collide with libc symbols.
+pub(super) fn symbol(name: &str) -> String {
+    if name == "main" { "main".into() } else { format!("be_{name}") }
+}
+
+pub struct LlvmBackend<'ctx> {
+    pub(super) context: &'ctx Context,
+    pub module: Module<'ctx>,
+    pub(super) builder: Builder<'ctx>,
+    strings: RefCell<Vec<PointerValue<'ctx>>>,
+    traps: RefCell<HashMap<ir::TrapKind, FunctionValue<'ctx>>>,
+}
+
+impl<'ctx> LlvmBackend<'ctx> {
+    pub fn new(context: &'ctx Context, name: &str) -> Self {
+        LlvmBackend {
+            context,
+            module: context.create_module(name),
+            builder: context.create_builder(),
+            strings: RefCell::new(Vec::new()),
+            traps: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn basic_ty(&self, ty: Ty) -> BasicTypeEnum<'ctx> {
+        match ty {
+            Ty::Str => self.context.ptr_type(AddressSpace::default()).into(),
+            Ty::Unit => unreachable!("`()` has no LLVM value type"),
+            Ty::F64 => self.context.f64_type().into(),
+            t => self.int_ty(t).into(),
+        }
+    }
+
+    fn fn_type(&self, f: &ir::Func) -> FunctionType<'ctx> {
+        let params: Vec<BasicMetadataTypeEnum> =
+            f.params.iter().map(|t| self.basic_ty(*t).into()).collect();
+        match f.ret {
+            Ty::Unit => self.context.void_type().fn_type(&params, false),
+            t => self.basic_ty(t).fn_type(&params, false),
+        }
+    }
+
+    /// `noreturn` helper function: writes the message to stderr and calls `exit(101)`.
+    fn trap_helper(&self, kind: ir::TrapKind) -> FunctionValue<'ctx> {
+        if let Some(f) = self.traps.borrow().get(&kind) {
+            return *f;
+        }
+        let (name, msg) = match kind {
+            ir::TrapKind::DivByZero => {
+                ("__be_trap_div_zero", "be: runtime error: division by zero\n")
+            }
+            ir::TrapKind::DivOverflow => {
+                ("__be_trap_div_overflow", "be: runtime error: integer overflow in division\n")
+            }
+        };
+        let (i32t, i64t) = (self.context.i32_type(), self.context.i64_type());
+        let ptr = self.context.ptr_type(AddressSpace::default());
+        let f = self.module.add_function(
+            name,
+            self.context.void_type().fn_type(&[], false),
+            Some(Linkage::Internal),
+        );
+        let noreturn = self.context.create_enum_attribute(Attribute::get_named_enum_kind_id("noreturn"), 0);
+        f.add_attribute(AttributeLoc::Function, noreturn);
+        let write = self.module.get_function("write").unwrap_or_else(|| {
+            self.module.add_function(
+                "write",
+                i64t.fn_type(&[i32t.into(), ptr.into(), i64t.into()], false),
+                None,
+            )
+        });
+        let exit = self.module.get_function("exit").unwrap_or_else(|| {
+            self.module.add_function("exit", self.context.void_type().fn_type(&[i32t.into()], false), None)
+        });
+        let saved = self.builder.get_insert_block();
+        let bb = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(bb);
+        let text = self.builder.build_global_string_ptr(msg, ".bex.trapmsg").expect("global string");
+        let _ = self.builder.build_call(
+            write,
+            &[
+                i32t.const_int(2, false).into(),
+                text.as_pointer_value().into(),
+                i64t.const_int(msg.len() as u64, false).into(),
+            ],
+            "",
+        );
+        let _ = self.builder.build_call(exit, &[i32t.const_int(101, false).into()], "");
+        let _ = self.builder.build_unreachable();
+        if let Some(b) = saved {
+            self.builder.position_at_end(b);
+        }
+        self.traps.borrow_mut().insert(kind, f);
+        f
+    }
+
+    fn int_ty(&self, ty: Ty) -> IntType<'ctx> {
+        match ty {
+            Ty::I32 => self.context.i32_type(),
+            Ty::I64 => self.context.i64_type(),
+            Ty::Bool => self.context.bool_type(),
+            Ty::F64 | Ty::Str | Ty::Unit => unreachable!("not an integer type"),
+        }
+    }
+
+    /// Generates the whole LLVM module and verifies it.
+    pub fn lower_module(&self, m: &ir::Module) -> Result<(), String> {
+        for (i, text) in m.strings.iter().enumerate() {
+            let arr = self.context.const_string(text.as_bytes(), true);
+            let g = self.module.add_global(arr.get_type(), None, &format!(".bex.str.{i}"));
+            g.set_initializer(&arr);
+            g.set_constant(true);
+            g.set_linkage(Linkage::Private);
+            g.set_unnamed_addr(true);
+            self.strings.borrow_mut().push(g.as_pointer_value());
+        }
+        let mut fns = Vec::new();
+        for f in &m.funcs {
+            let name = if f.external { f.name.clone() } else { symbol(&f.name) };
+            fns.push(self.module.add_function(&name, self.fn_type(f), None));
+        }
+        for (f, fv) in m.funcs.iter().zip(&fns) {
+            if f.external && f.name.starts_with("__be_") {
+                self.define_helper(f, *fv)?;
+            } else if !f.external {
+                self.lower_func(f, *fv, &fns)?;
+            }
+        }
+        self.module
+            .verify()
+            .map_err(|e| format!("LLVM module verification failed:\n{e}"))
+    }
+
+    fn value(
+        &self,
+        v: &ir::Value,
+        temps: &[Option<BasicValueEnum<'ctx>>],
+        fv: FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        match v {
+            ir::Value::Temp(t) => temps[*t].expect("temporary used before definition"),
+            ir::Value::Param(i) => fv.get_nth_param(*i as u32).expect("missing parameter"),
+            ir::Value::ConstInt(n, ty) => self.int_ty(*ty).const_int(*n as u64, true).into(),
+            ir::Value::ConstBool(b) => self.context.bool_type().const_int(*b as u64, false).into(),
+            ir::Value::Str(i) => self.strings.borrow()[*i].into(),
+            ir::Value::Undef(ty) => match self.basic_ty(*ty) {
+                BasicTypeEnum::IntType(t) => t.get_undef().into(),
+                BasicTypeEnum::PointerType(p) => p.get_undef().into(),
+                BasicTypeEnum::FloatType(t) => t.get_undef().into(),
+                _ => unreachable!("undef of unsupported type"),
+            },
+            ir::Value::Unit => unreachable!("`()` is never used as a value"),
+        }
+    }
+
+    fn lower_func(
+        &self,
+        f: &ir::Func,
+        fv: FunctionValue<'ctx>,
+        fns: &[FunctionValue<'ctx>],
+    ) -> Result<(), String> {
+        let b = &self.builder;
+        let entry = self.context.append_basic_block(fv, "entry");
+        b.position_at_end(entry);
+
+        // one alloca per slot, all in the entry block (mem2reg promotes them)
+        let mut slots: Vec<PointerValue<'ctx>> = Vec::new();
+        for (i, ty) in f.slots.iter().enumerate() {
+            let name = format!("{}.{i}", f.slot_names[i]);
+            slots.push(b.build_alloca(self.basic_ty(*ty), &name).map_err(be)?);
+        }
+        let blocks: Vec<BasicBlock<'ctx>> = (0..f.blocks.len())
+            .map(|i| self.context.append_basic_block(fv, &format!("bb{i}")))
+            .collect();
+        b.build_unconditional_branch(blocks[0]).map_err(be)?;
+
+        let mut temps: Vec<Option<BasicValueEnum<'ctx>>> = vec![None; f.ntemps];
+
+        // Pass 1: the phi nodes of all blocks, at the start of each one. The incoming entries
+        // are left for pass 2, when all values (including those coming from
+        // back edges in loops) already exist.
+        let mut phis: Vec<(PhiValue<'ctx>, &[(ir::BlockId, ir::Value)])> = Vec::new();
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            b.position_at_end(blocks[bi]);
+            for inst in &blk.insts {
+                if let ir::Inst::Phi { dst, ty, incoming } = inst {
+                    let phi = b.build_phi(self.basic_ty(*ty), &format!("t{dst}")).map_err(be)?;
+                    temps[*dst] = Some(phi.as_basic_value());
+                    phis.push((phi, incoming.as_slice()));
+                }
+            }
+        }
+
+        // Pass 2: the remaining instructions, in reverse post-order (a block appears
+        // after those that dominate it). The LLVM blocks remain 1:1 with the BÊ IR ones.
+        let order = crate::ir::cfg::Cfg::build(f);
+        if let Some(u) = order.reachable.iter().position(|r| !r) {
+            return Err(format!("`{}`: bb{u} is unreachable (run the IR verifier)", f.name));
+        }
+        for &bi in &order.rpo {
+            let blk = &f.blocks[bi];
+            b.position_at_end(blocks[bi]);
+            for inst in &blk.insts {
+                match inst {
+                    ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
+                        let l = self.value(lhs, &temps, fv).into_int_value();
+                        let r = self.value(rhs, &temps, fv).into_int_value();
+                        let v = match op {
+                            ir::BinKind::Add => b.build_int_add(l, r, "add"),
+                            ir::BinKind::Sub => b.build_int_sub(l, r, "sub"),
+                            ir::BinKind::Mul => b.build_int_mul(l, r, "mul"),
+                            ir::BinKind::Div => b.build_int_signed_div(l, r, "div"),
+                            ir::BinKind::Rem => b.build_int_signed_rem(l, r, "rem"),
+                        }
+                        .map_err(be)?;
+                        temps[*dst] = Some(v.into());
+                    }
+                    ir::Inst::Cmp { dst, op, lhs, rhs, .. } => {
+                        let l = self.value(lhs, &temps, fv).into_int_value();
+                        let r = self.value(rhs, &temps, fv).into_int_value();
+                        let pred = match op {
+                            ir::CmpKind::Eq => IntPredicate::EQ,
+                            ir::CmpKind::Ne => IntPredicate::NE,
+                            ir::CmpKind::Lt => IntPredicate::SLT,
+                            ir::CmpKind::Le => IntPredicate::SLE,
+                            ir::CmpKind::Gt => IntPredicate::SGT,
+                            ir::CmpKind::Ge => IntPredicate::SGE,
+                        };
+                        temps[*dst] = Some(b.build_int_compare(pred, l, r, "cmp").map_err(be)?.into());
+                    }
+                    ir::Inst::Neg { dst, val, .. } => {
+                        let v = self.value(val, &temps, fv).into_int_value();
+                        temps[*dst] = Some(b.build_int_neg(v, "neg").map_err(be)?.into());
+                    }
+                    ir::Inst::Not { dst, val } => {
+                        let v = self.value(val, &temps, fv).into_int_value();
+                        temps[*dst] = Some(b.build_not(v, "not").map_err(be)?.into());
+                    }
+                    ir::Inst::Cast { dst, from, to, val } => {
+                        let v = self.value(val, &temps, fv).into_int_value();
+                        let t = self.int_ty(*to);
+                        let r = if *from == Ty::I32 && *to == Ty::I64 {
+                            b.build_int_s_extend(v, t, "sext")
+                        } else {
+                            b.build_int_truncate(v, t, "trunc")
+                        }
+                        .map_err(be)?;
+                        temps[*dst] = Some(r.into());
+                    }
+                    ir::Inst::Load { dst, slot } => {
+                        let ty = self.basic_ty(f.slots[*slot]);
+                        temps[*dst] = Some(b.build_load(ty, slots[*slot], "ld").map_err(be)?);
+                    }
+                    ir::Inst::Phi { .. } => {} // created in pass 1
+                    ir::Inst::Store { slot, val } => {
+                        let v = self.value(val, &temps, fv);
+                        b.build_store(slots[*slot], v).map_err(be)?;
+                    }
+                    ir::Inst::Call { dst, callee, args, .. } => {
+                        let a: Vec<BasicMetadataValueEnum> =
+                            args.iter().map(|a| self.value(a, &temps, fv).into()).collect();
+                        let call = b.build_call(fns[*callee], &a, "call").map_err(be)?;
+                        if let Some(d) = dst {
+                            temps[*d] = Some(call.try_as_basic_value().unwrap_basic());
+                        }
+                    }
+                }
+            }
+            match blk.term.as_ref().expect("block without terminator") {
+                ir::Term::Ret(Some(v)) => {
+                    let v = self.value(v, &temps, fv);
+                    b.build_return(Some(&v)).map_err(be)?;
+                }
+                ir::Term::Ret(None) => {
+                    b.build_return(None).map_err(be)?;
+                }
+                ir::Term::Trap(kind) => {
+                    let helper = self.trap_helper(*kind);
+                    b.build_call(helper, &[], "").map_err(be)?;
+                    b.build_unreachable().map_err(be)?;
+                }
+                ir::Term::Br(t) => {
+                    b.build_unconditional_branch(blocks[*t]).map_err(be)?;
+                }
+                ir::Term::CondBr { cond, then_bb, else_bb } => {
+                    let c = self.value(cond, &temps, fv).into_int_value();
+                    b.build_conditional_branch(c, blocks[*then_bb], blocks[*else_bb]).map_err(be)?;
+                }
+                ir::Term::Unreachable => {
+                    b.build_unreachable().map_err(be)?;
+                }
+            }
+        }
+
+        // phi incoming entries: one (value, predecessor block) pair per edge
+        for (phi, incoming) in phis {
+            for (p, v) in incoming {
+                let val = self.value(v, &temps, fv);
+                phi.add_incoming(&[(&val as &dyn BasicValue<'ctx>, blocks[*p])]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Counts over the LLVM module (to compare BÊ IR, `--be-opt` and `-O2`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LlvmMetrics {
+    pub functions: usize,
+    pub blocks: usize,
+    pub insts: usize,
+    pub loads: usize,
+    pub stores: usize,
+    pub allocas: usize,
+    pub phis: usize,
+}
+
+impl std::fmt::Display for LlvmMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "functions={} blocks={} insts={} loads={} stores={} allocas={} phis={}",
+            self.functions, self.blocks, self.insts, self.loads, self.stores, self.allocas, self.phis
+        )
+    }
+}
+
+pub fn llvm_metrics(module: &Module<'_>) -> LlvmMetrics {
+    use inkwell::values::InstructionOpcode as Op;
+    let mut m = LlvmMetrics::default();
+    for f in module.get_functions() {
+        if f.count_basic_blocks() == 0 {
+            continue;
+        }
+        m.functions += 1;
+        for bb in f.get_basic_blocks() {
+            m.blocks += 1;
+            for inst in bb.get_instructions() {
+                m.insts += 1;
+                match inst.get_opcode() {
+                    Op::Load => m.loads += 1,
+                    Op::Store => m.stores += 1,
+                    Op::Alloca => m.allocas += 1,
+                    Op::Phi => m.phis += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    m
+}
+
+pub fn opt_level(n: u8) -> OptimizationLevel {
+    match n {
+        0 => OptimizationLevel::None,
+        1 => OptimizationLevel::Less,
+        2 => OptimizationLevel::Default,
+        _ => OptimizationLevel::Aggressive,
+    }
+}
+
+pub fn target_machine(opt: u8) -> Result<TargetMachine, String> {
+    Target::initialize_native(&InitializationConfig::default())?;
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+    target
+        .create_target_machine(&triple, "generic", "", opt_level(opt), RelocMode::PIC, CodeModel::Default)
+        .ok_or_else(|| "could not create LLVM target machine".to_string())
+}
+
+/// Sets triple/data layout and runs the optimisation passes (`-O1..-O3`).
+pub fn prepare_module(module: &Module<'_>, machine: &TargetMachine, opt: u8) -> Result<(), String> {
+    module.set_triple(&machine.get_triple());
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    if opt > 0 {
+        module
+            .run_passes(&format!("default<O{opt}>"), machine, PassBuilderOptions::create())
+            .map_err(|e| format!("LLVM optimisation failed: {e}"))?;
+    }
+    module.verify().map_err(|e| format!("LLVM verification after optimisation failed:\n{e}"))
+}
+
+pub fn write_object(module: &Module<'_>, machine: &TargetMachine, path: &Path) -> Result<(), String> {
+    machine.write_to_file(module, FileType::Object, path).map_err(|e| e.to_string())
+}
+
+pub fn write_asm(module: &Module<'_>, machine: &TargetMachine, path: &Path) -> Result<(), String> {
+    machine.write_to_file(module, FileType::Assembly, path).map_err(|e| e.to_string())
+}
+
+/// Runs `main` directly through the LLVM Execution Engine.
+pub fn jit_main(module: &Module<'_>, opt: u8) -> Result<i32, String> {
+    Target::initialize_native(&InitializationConfig::default())?;
+    let ee = module.create_jit_execution_engine(opt_level(opt)).map_err(|e| e.to_string())?;
+    for (name, addr) in crate::frontend::runtime::symbols() {
+        if let Some(f) = module.get_function(name) {
+            ee.add_global_mapping(&f, addr);
+        }
+    }
+    unsafe {
+        let main = ee
+            .get_function::<unsafe extern "C" fn() -> i32>("main")
+            .map_err(|e| format!("JIT: {e}"))?;
+        Ok(main.call())
+    }
+}

@@ -1,0 +1,6 @@
+fn take(s: String) { }
+
+fn main() {
+    let a = "x"
+    take(a)
+}

@@ -1,0 +1,6 @@
+fn main() {
+    let a = 1
+    let r = &mut a
+    print(a)
+    *r = 2
+}

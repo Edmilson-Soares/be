@@ -1,0 +1,10 @@
+export const limit = 10
+export let count = 0
+export fn add(a: int, b: int) { return a + b }
+fn helper(n: int) { return n * 2 }
+export fn twice(n: int) {
+    count += 1
+    return helper(n)
+}
+fn square(n: int) { return n * n }
+export { square as sq }

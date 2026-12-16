@@ -1,0 +1,22 @@
+fn sum(a, b) { return a + b }
+fn factorial(n) {
+    if n <= 1 { return 1 }
+    return n * factorial(n - 1)
+}
+fn fib(n: int): int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+fn is_even(n) { if n == 0 { return true } return is_odd(n - 1) }
+fn is_odd(n) { if n == 0 { return false } return is_even(n - 1) }
+fn greet(who) { print("hello", who) }
+let base = 100
+fn add_base(x) { base += 1 return x + base }
+
+fn main() {
+    print(sum(10, 20), sum("a", "b"), sum(1.5, 2.25))
+    print(factorial(15), fib(25), is_even(10), is_odd(7))
+    greet("world")
+    greet(5)
+    print(add_base(1), add_base(1), base)
+}

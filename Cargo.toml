@@ -1,0 +1,25 @@
+[package]
+name = "be"
+version = "0.5.0-dev"
+edition = "2021"
+rust-version = "1.85"
+description = "BÊ: experimental compiler in Rust with Inkwell + LLVM"
+exclude = ["reference"]
+
+[lib]
+name = "be"
+path = "src/lib.rs"
+
+[[bin]]
+name = "be"
+path = "src/main.rs"
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+# zstd compiled from source: LLVM needs it (see scripts/setup_llvm.sh)
+zstd-sys = "2"
+# The LLVM in use is version 19 -> feature llvm19-1.
+# For another LLVM, change the feature (e.g. "llvm21-1") and keep the Inkwell version pinned.
+inkwell = { version = "0.11.0", default-features = false, features = ["llvm19-1-prefer-dynamic", "target-x86", "target-aarch64"] }

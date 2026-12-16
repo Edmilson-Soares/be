@@ -1,0 +1,6 @@
+let l = [1]
+fn f() { print(l) }
+
+fn main() {
+    let r = &l[0]
+}

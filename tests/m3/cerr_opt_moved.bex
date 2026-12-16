@@ -1,0 +1,7 @@
+struct U { n = 1 }
+
+fn main() {
+    let a: U? = new U()
+    const b = a
+    if a != nil { print(1) }
+}

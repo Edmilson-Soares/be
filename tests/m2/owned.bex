@@ -1,0 +1,17 @@
+fn main() {
+    let name = "Zoë"
+    let greeting: String = "Hey, " + name
+    print(greeting, len(greeting), typeof(name), typeof(greeting))
+    let moved = greeting
+    print(moved)
+    let acc = ""
+    for i in 0..5 { acc += str(i) }
+    print(acc, len(acc))
+    let line = "a"
+    line = line + line
+    line = line
+    print(line)
+    let copy = String(line)
+    line += "!"
+    print(copy, line)
+}

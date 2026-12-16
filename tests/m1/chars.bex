@@ -1,0 +1,14 @@
+fn next(c: char): char { return char(int(c) + 1) }
+
+fn main() {
+    let a: char = 'A'
+    let euro: char = "€"
+    print(a, euro, char(66), int(a), u32(euro), typeof(a), typeof("A"))
+    print(a == 'A', a < 'B', a != euro, str(a) + str(euro), `${a}${char(128293)}`)
+    print(next('a'), next(next('0')), next(a))
+    let x: float32 = 0.1
+    let y: float32 = 16777217.0
+    let z: float32 = 1.5
+    print(x, float(x), y, z * 2.0, x + x, typeof(x), float32(0.1) == x, float64(x) == 0.1)
+    print(float32(1.0) / 3.0, float32("1.5") + float32(2))
+}

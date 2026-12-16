@@ -1,0 +1,61 @@
+# Builds and tests the compiler on Linux and macOS. Runs on each push, and release.yml reuses it.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: linux-x86_64 }
+          - { os: macos-15-intel, name: macos-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: LLVM 19 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-19-dev libpolly-19-dev libzstd-dev zlib1g-dev
+
+      # on macOS the official libraries are compiled to native code once, which takes a while
+      - name: LLVM 19 from the cache (macOS)
+        if: runner.os == 'macOS'
+        id: llvm
+        uses: actions/cache@v6
+        with:
+          path: .toolchain/llvm-native
+          key: llvm-${{ matrix.name }}-${{ hashFiles('scripts/setup_llvm.sh', 'scripts/native_llvm.py') }}
+      - name: LLVM 19 (macOS)
+        if: runner.os == 'macOS' && steps.llvm.outputs.cache-hit != 'true'
+        run: scripts/setup_llvm.sh
+
+      - name: Bazel cache
+        uses: actions/cache@v6
+        with:
+          path: .toolchain/bazel/cache
+          key: bazel-${{ matrix.name }}-${{ hashFiles('MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: bazel-${{ matrix.name }}-${{ hashFiles('MODULE.bazel.lock', 'Cargo.lock') }}-
+
+      - name: Test
+        run: scripts/bazel.sh test //...
+
+      - name: Package
+        run: scripts/package.sh ${{ matrix.name }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: be-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error

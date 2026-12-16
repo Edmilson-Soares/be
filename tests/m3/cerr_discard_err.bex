@@ -1,0 +1,7 @@
+struct U { n = 1 }
+fn f(): (U, error) { return new U(), nil }
+
+fn main() {
+    const u, _ = f()
+    print(u.n)
+}

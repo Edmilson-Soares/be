@@ -1,0 +1,10 @@
+show <0><2> str
+show <0><2> str
+show lit str
+show <0><2>x str
+7 3
+<0><2>? <0><2>?1 none pos neg
+7 <0> true <0><0><2>
+x
+x
+x

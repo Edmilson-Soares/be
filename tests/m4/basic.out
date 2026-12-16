@@ -1,0 +1,10 @@
+start 1
+start 2
+main
+1
+2
+2 1 2 nil
+sent 1
+sent 2
+timeout
+default

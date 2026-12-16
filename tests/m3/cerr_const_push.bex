@@ -1,0 +1,4 @@
+fn main() {
+    const l = [1]
+    l.push(2)
+}

@@ -1,0 +1,5 @@
+fn main() {
+    let a = String("x")
+    for i in 0..2 { let b = a
+     continue }
+}

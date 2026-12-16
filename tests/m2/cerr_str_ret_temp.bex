@@ -1,0 +1,5 @@
+fn f(n): str { return str(n) }
+
+fn main() {
+    print(f(1))
+}

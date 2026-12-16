@@ -1,0 +1,20 @@
+struct C {
+    value: int = 9
+    log: list<int> = []
+    fn reset() { self.set_value(0) }
+    fn set_value(n: int) { self.value = n }
+    fn via_fn() { bump(&mut self.value) }
+    fn record() { push(self) }
+}
+fn bump(x: &mut int) { *x += 1 }
+fn push(c: &mut C) { c.log.push(c.value) }
+
+fn main() {
+    let c = new C()
+    c.reset()
+    c.via_fn()
+    c.record()
+    print(c.value, c.log)
+    let l: list<int> = [1, 2]
+    print(l[-len(l)], l[-1])
+}

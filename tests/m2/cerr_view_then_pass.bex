@@ -1,0 +1,6 @@
+fn shout(t: &mut String) { *t += "!" }
+fn f(r: &mut String) { let v: str = *r
+ shout(r)
+ print(v) }
+
+fn main() {}

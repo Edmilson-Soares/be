@@ -1,0 +1,7 @@
+fn f(x: error) { print(x) }
+
+fn main() {
+    const e = error("a")
+    f(e)
+    print(e)
+}

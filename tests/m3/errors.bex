@@ -1,0 +1,42 @@
+fn half(x: int) { if x % 2 != 0 { return nil, error("odd: " + str(x)) } return x / 2, nil }
+fn quarter(x: int) { const a = half(x)? const b = half(a)? return b, nil }
+fn name(ok: bool): (String, error) { if ok { return "ada", nil } return nil, error("no name") }
+fn show(x) { print("show:", x, x.message) }
+fn save(x: int) { if x < 0 { return nil, error("negative") } print("saved", x) return nil, nil }
+fn wrap(x: int) { const v, err = half(x) if err { return nil, error("wrap: " + err.message) } return v, nil }
+
+fn main() {
+    const v, err = half(10)
+    print(v, err, err == nil, err != nil, !err)
+    const w, e2 = half(3)
+    print(w, e2, e2.message)
+    if e2 { print("failed:", e2) }
+    print(typeof(e2), `[${e2}]`, String(err))
+    const q, qe = quarter(12)
+    print(q, qe)
+    const r, re = quarter(6)
+    print(r, re)
+    const n, ne = name(false)
+    print(len(n), ne)
+    print(name(true)? + "!", half(8)? + half(2)?)
+    let last: error = nil
+    print(last, last == nil)
+    last = error("boom")
+    print(last)
+    show(last)
+    show(error("tmp" + "!"))
+    save(1)?
+    const _, se = save(-1)
+    print(se)
+    const _, _ = save(-2)
+    const first, _ = name(true)
+    print(first)
+    print(wrap(4)?)
+    const a, ae = wrap(5)
+    print(a, ae)
+    for i in 0..4 {
+        const h, he = half(i)
+        if he { continue }
+        print("half", i, h)
+    }
+}

@@ -1,0 +1,1 @@
+'main' returns no value

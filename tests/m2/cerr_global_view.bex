@@ -1,0 +1,8 @@
+let g = String("x")
+fn f() { print(g) }
+
+fn main() {
+    let v: str = g
+    g = "y" + "z"
+    print(v)
+}

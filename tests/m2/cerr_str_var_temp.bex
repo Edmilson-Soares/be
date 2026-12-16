@@ -1,0 +1,5 @@
+fn main() {
+    let v: str = "a"
+    v = "b" + "c"
+    print(v)
+}

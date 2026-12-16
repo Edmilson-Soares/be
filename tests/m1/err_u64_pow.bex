@@ -1,0 +1,4 @@
+fn main() {
+    let a: u64 = 3
+    print(a ** 63)
+}

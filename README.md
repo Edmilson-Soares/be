@@ -52,6 +52,14 @@ The exit code is 0, or 1 after an error. `BE_MEMCHECK=1` makes the program repor
 
 The programs in `examples/` declare what they print in comments (`// expect-out:`, one per line) and the exit code (`// expect-exit:`). `scripts/smoke.sh` checks them in JIT and native.
 
+## Releases
+
+Pushing a tag with the version that `be --version` prints builds, tests and publishes the compiler for Linux and macOS x86_64 (`.github/workflows/release.yml`). The version is `VERSION` in `src/driver/cli.rs`, and also in `Cargo.toml`:
+
+    git tag v0.5.0 && git push origin v0.5.0
+
+`scripts/package.sh macos-x86_64` makes the same package locally, in `dist/`. A program compiled with `be` needs a C compiler (`cc`) on the machine that builds it.
+
 ## Optimizer options
 
 With no options, `be` runs the BÊ IR optimizer and its own SSA (pruned `mem2reg`).

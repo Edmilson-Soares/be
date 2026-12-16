@@ -1,0 +1,214 @@
+//! Tests of the compiler: lexer, parser, checks, lowering, BÊ IR passes, command line, examples and
+//! generated programs. The programs in `tests/m1` to `tests/m5` cover each feature of the language.
+
+mod check;
+mod gen;
+mod integration;
+mod ir;
+mod lexer;
+mod lowering;
+mod parser;
+mod project;
+mod robust;
+
+use be::driver::Passes;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// The compiler, as a user runs it.
+pub const BE: &str = env!("CARGO_BIN_EXE_be");
+
+pub fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A combination of passes and LLVM level, as options of `be` and as the library takes it.
+#[derive(Debug)]
+pub struct Config {
+    pub flags: &'static [&'static str],
+    pub passes: Passes,
+    pub opt: u8,
+}
+
+const fn config(flags: &'static [&'static str], opt: bool, ssa: bool, gvn: bool, sccp: bool, llvm: u8) -> Config {
+    Config { flags, passes: Passes { opt, ssa, gvn, sccp }, opt: llvm }
+}
+
+/// Every program gives the same result in all of them.
+pub static CONFIGS: [Config; 11] = [
+    config(&["--no-opt"], false, false, false, false, 0),
+    config(&["--no-ssa"], true, false, false, false, 0),
+    config(&[], true, true, false, false, 0),
+    config(&["--no-opt", "--ssa"], false, true, false, false, 0),
+    config(&["--no-opt", "--ssa", "--gvn", "--sccp"], false, true, true, true, 0),
+    config(&["--gvn"], true, true, true, false, 0),
+    config(&["--sccp"], true, true, false, true, 0),
+    config(&["--gvn", "--sccp"], true, true, true, true, 0),
+    config(&["-O2", "--gvn", "--sccp"], true, true, true, true, 2),
+    config(&["-O3"], true, true, false, false, 3),
+    config(&["-O3", "--no-ssa"], true, false, false, false, 3),
+];
+
+/// A temporary folder, deleted at the end of the test.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    /// `tag` is unique to each test.
+    pub fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("be_compiler_{}_{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    pub fn write(&self, name: &str, text: &str) -> PathBuf {
+        let p = self.path(name);
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `be <cmd> <flags> <file>`.
+pub fn be(cmd: &str, flags: &[&str], file: &Path) -> Output {
+    Command::new(BE).arg(cmd).args(flags).arg(file).output().unwrap()
+}
+
+pub fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+pub fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+
+/// Compiles to verified BÊ IR and runs the passes, which verify it again after each phase.
+pub fn compile(src: &str, passes: &Passes) -> be::ir::Module {
+    let (mut m, _) = be::frontend::compile(src, "t.bex").unwrap_or_else(|e| panic!("should compile: {e}\n{src}"));
+    be::driver::run_passes(&mut m, passes).unwrap_or_else(|e| panic!("{passes:?}: {e}\n{src}"));
+    m
+}
+
+/// Many programs in one native executable, which runs the one whose number it receives.
+/// Each executable costs a link and, on macOS, about a second the first time it starts.
+pub struct Native {
+    dir: Scratch,
+    objects: Vec<PathBuf>,
+}
+
+pub struct Executable {
+    path: PathBuf,
+    _dir: Scratch,
+}
+
+impl Native {
+    pub fn new(tag: &str) -> Native {
+        Native { dir: Scratch::new(&format!("native_{tag}")), objects: Vec::new() }
+    }
+
+    /// Compiles the program to an object; returns its number.
+    pub fn add(&mut self, src: &str, c: &Config) -> usize {
+        let n = self.objects.len();
+        let mut m = compile(src, &c.passes);
+        // the functions of each program (`main` included) get names of their own
+        for f in &mut m.funcs {
+            if !f.external {
+                f.name = format!("p{n}_{}", f.name);
+            } else if let Some(task) = f.name.strip_prefix("__be_fnaddr.") {
+                f.name = format!("__be_fnaddr.p{n}_{task}");
+            }
+        }
+        let object = self.dir.path(&format!("p{n}.o"));
+        be::driver::with_llvm(&m, c.opt, |m, machine| be::codegen::llvm::write_object(m, machine, &object))
+            .unwrap_or_else(|e| panic!("{c:?}: {e}\n{src}"));
+        self.objects.push(object);
+        n
+    }
+
+    pub fn link(self) -> Executable {
+        let names: Vec<String> = (0..self.objects.len()).map(|n| format!("be_p{n}_main")).collect();
+        let declarations: String = names.iter().map(|n| format!("int {n}(void);\n")).collect();
+        let main = format!(
+            "#include <stdlib.h>\n{declarations}int main(int argc, char **argv) {{\n\
+             \x20   static int (*const programs[])(void) = {{ {} }};\n\
+             \x20   return argc == 2 ? programs[atoi(argv[1])]() : 2;\n}}\n",
+            names.join(", ")
+        );
+        let path = self.dir.path("programs");
+        let o = Command::new("cc")
+            .arg("-O2")
+            .arg(self.dir.write("programs_main.c", &main))
+            .arg(self.dir.write("be_rt.c", be::frontend::runtime::SOURCE))
+            .args(&self.objects)
+            .args(["-lm", "-o"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        Executable { path, _dir: self.dir }
+    }
+}
+
+impl Executable {
+    pub fn run(&self, n: usize) -> Output {
+        Command::new(&self.path).arg(n.to_string()).output().unwrap()
+    }
+}
+
+/// Checks what a program wrote and how it ended: exit code 0, or 1 and `error: <err>`.
+/// `what` describes the program, and only runs if the check fails.
+pub fn assert_result(o: &Output, out: &str, err: Option<&str>, what: impl Fn() -> String) {
+    let got = stdout(o);
+    if got != out {
+        let line = got.lines().zip(out.lines()).take_while(|(a, b)| a == b).count();
+        panic!(
+            "output differs at line {}: expected {:?}, got {:?}\n{}\n{}",
+            line + 1,
+            out.lines().nth(line),
+            got.lines().nth(line),
+            stderr(o),
+            what()
+        );
+    }
+    assert_eq!(o.status.code(), Some(i32::from(err.is_some())), "exit code\n{}\n{}", stderr(o), what());
+    if let Some(e) = err {
+        assert!(stderr(o).lines().any(|l| l == format!("error: {e}")), "expected `{e}`\n{}\n{}", stderr(o), what());
+    }
+}
+
+/// xorshift64: the same numbers on every machine.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed | 1)
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    pub fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
+
+    /// True once in `n` times.
+    pub fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}

@@ -1,0 +1,2 @@
+fn again() { main() }
+fn main() { again() }

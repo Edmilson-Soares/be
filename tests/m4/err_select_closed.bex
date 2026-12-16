@@ -1,0 +1,13 @@
+fn main() {
+    const c = chan<int>(1)
+    const d = chan<int>(1)
+    d <- 1
+    close(c)
+    for i in 0..4 {
+     select {
+      case v = <-d: print(v)
+      case c <- 2: print("sent")
+      default: print("none")
+     }
+    }
+}

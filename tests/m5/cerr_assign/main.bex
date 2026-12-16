@@ -1,0 +1,5 @@
+import { k } from "./lib"
+
+fn main() {
+    k = 2
+}

@@ -1,0 +1,57 @@
+struct Node { name: String = "" kids: list<String> = [] }
+fn build(n: int) {
+    if n < 0 { return nil, error("negative") }
+    let node = new Node()
+    node.name = "n" + str(n)
+    node.kids.push("k" + str(n))
+    return node, nil
+}
+fn depth(n: int): (int, error) {
+    if n > 5 { return nil, error("too deep") }
+    if n == 0 { return 0, nil }
+    const d = depth(n - 1)?
+    return d + 1, nil
+}
+fn ok() { return true }
+struct Box {
+    seen: list<String> = []
+    fn add(s: String) { if len(s) == 0 { return nil, error("empty") } self.seen.push(s) return len(self.seen), nil }
+    fn both() { self.add("a" + "1")? self.add("b")? return len(self.seen), nil }
+}
+fn use(n: int) {
+    const node, err = build(n)
+    if err != nil { return nil, err }
+    return node.name + node.kids[0], nil
+}
+fn make(n: int) { const node = build(n)? return node, nil }
+fn text(n: int) { const node = build(n)? return len(node.name), nil }
+
+fn main() {
+    print(ok()? "yes" : "no", ok() ?1 :2)
+    print(depth(3)?)
+    const d, de = depth(9)
+    print(d, de)
+    let b = new Box()
+    const total = b.both()?
+    print(total, b.seen)
+    const x, xe = b.add("" + "")
+    print(x, xe)
+    print(use(1)?)
+    const u, ue = use(-1)
+    print(len(u), ue)
+    const m, me = make(2)
+    if me == nil && true { print(m.name, m.kids) }
+    for i in -1..2 {
+        const node, err = build(i)
+        if err { print(err) continue }
+        print(node.name)
+    }
+    const last = make(3)?
+    print(text(12)?, last.name)
+    let errs: int = 0
+    while errs < 3 {
+        const _, err = depth(10 + errs)
+        if err { errs += 1 }
+    }
+    print(errs)
+}

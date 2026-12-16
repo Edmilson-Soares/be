@@ -1,0 +1,6 @@
+fn f(x: &mut String, y: str) { }
+
+fn main() {
+    let a = String("x")
+    f(&mut a, a)
+}

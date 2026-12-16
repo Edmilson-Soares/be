@@ -1,0 +1,19 @@
+fn main() {
+    const c: chan<int> = chan(3)
+    c <- 0
+    c <- 7
+    close(c)
+    const a = <-c
+    const b = <-c
+    const d = <-c
+    print(a, b, d, d ?? -1, d == nil)
+    const l: chan<list<int>> = chan(1)
+    l <- [1, 2]
+    const got = <-l
+    if got { print(got, len(got)) }
+    const nested: chan<chan<int>> = chan(1)
+    nested <- chan<int>(1)
+    const inner = <-nested
+    if inner { inner <- 5 print(<-inner) }
+    select { case <-timeout(5ms): }
+}

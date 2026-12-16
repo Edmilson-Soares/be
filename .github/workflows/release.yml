@@ -1,0 +1,43 @@
+# Publishes a release when a tag `v<version>` arrives, with the version that `be --version` prints:
+#   git tag v0.5.0 && git push origin v0.5.0
+# A version with a suffix (v0.5.0-beta.1) is published as a pre-release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: The tag is the version of the compiler
+        run: |
+          for f in "be-${TAG#v}-linux-x86_64.tar.gz" "be-${TAG#v}-macos-x86_64.tar.gz"; do
+            [ -f "dist/$f" ] || { echo "missing $f: does the tag match VERSION in src/driver/cli.rs?"; ls dist; exit 1; }
+          done
+
+      - name: Publish
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          case "$TAG" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "$TAG" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "BÊ ${TAG#v}" --generate-notes --verify-tag $kind

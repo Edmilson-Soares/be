@@ -1,0 +1,22 @@
+// `while` and conversions. `int` has 64 bits: 13! no longer fits in an `i32`
+// and 20! is the largest factorial that fits in an `int`.
+// expect-exit: 0
+// expect-out: 6227020800
+// expect-out: 1932053504
+// expect-out: 2432902008176640000
+fn factorial(n: int): int {
+    let result = 1
+    let i = 2
+    while i <= n {
+        result *= i
+        i += 1
+    }
+    return result
+}
+
+fn main() {
+    const f = factorial(13)
+    print(f)
+    print(i32(f))            // keeps the low 32 bits
+    print(factorial(20))
+}

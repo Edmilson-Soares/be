@@ -1,0 +1,6 @@
+fn main() {
+    let l = [["a"]]
+    let r = &mut l
+    for x in r[0] { r[0].push("b")
+     print(x) }
+}

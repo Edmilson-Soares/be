@@ -1,0 +1,7 @@
+struct P { name = "x"; n = 0
+ fn set(v: String) { self.name = v }
+ fn read() { return self.n } }
+
+fn main() {
+    print(new P())
+}

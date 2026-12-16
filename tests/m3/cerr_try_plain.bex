@@ -1,0 +1,6 @@
+fn f() { if true { return 1, nil } return nil, error("x") }
+fn g() { const v = f()? return v }
+
+fn main() {
+    print(g())
+}

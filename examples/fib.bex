@@ -1,0 +1,26 @@
+// Fibonacci twice: recursive and iterative.
+// expect-exit: 0
+// expect-out: 610
+// expect-out: 6765
+// expect-out: true
+fn fib_rec(n: int): int {
+    if n < 2 { return n }
+    return fib_rec(n - 1) + fib_rec(n - 2)
+}
+
+fn fib_iter(n: int): int {
+    let a = 0
+    let b = 1
+    for _ in 0..n {
+        const next = a + b
+        a = b
+        b = next
+    }
+    return a
+}
+
+fn main() {
+    print(fib_rec(15))
+    print(fib_iter(20))
+    print(fib_rec(20) == fib_iter(20))
+}

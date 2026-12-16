@@ -1,0 +1,7 @@
+fn main() {
+    let l = [[1]]
+    let r = &mut l
+    let e = &r[0][0]
+    r[0].push(2)
+    print(*e)
+}

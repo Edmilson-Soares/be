@@ -1,0 +1,26 @@
+fn f(n: int): String { return n > 0 ? "yes" : "n" + "o" }
+let k: str = "constant"
+fn show() { print(k) }
+fn take(x: str): String { return "." + x }
+
+fn main() {
+    let g = String("one")
+    let h = String(g)
+    g = "two" + "!"
+    print(g, h)
+    let v: str = "a"
+    let flag = true
+    let w: str = "fixed"
+    print(flag ? v : w + "?", flag ? w + "?" : v)
+    print(f(1), f(0))
+    show()
+    let s = String("x")
+    for i in 0..3 {
+        let t = s + str(i)
+        if i == 1 { continue }
+        s = t + take(s)
+    }
+    while str(len(s)) != "0" { print(len(s) > 0) break }
+    s = s + s
+    print(s)
+}

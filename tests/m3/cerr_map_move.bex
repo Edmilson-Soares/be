@@ -1,0 +1,4 @@
+fn main() {
+    let m = {a: ["x"]}
+    let v: list<str> = m["a"]
+}

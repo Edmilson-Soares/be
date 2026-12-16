@@ -1,0 +1,26 @@
+let g = "global"
+fn read() { print(g) }
+fn change() { g = g + "+" return 1 }
+
+fn main() {
+    let s = String("words")
+    if true {
+        let v: str = s
+        print(v, s, len(v))
+    }
+    let t = s
+    if true {
+        let w: str = t
+        print(w == t, str(t), t < "z", t + w)
+    }
+    read()
+    print(g, change(), g)
+    print(g + str(change()), g)
+    let flag = true
+    let x = flag ? t : "other"
+    print(x)
+    let y = String("one")
+    let z = String("two")
+    print(flag ? y : z + "!", !flag ? y : z)
+    print(y, z)
+}

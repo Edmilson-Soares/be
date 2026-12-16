@@ -1,0 +1,5 @@
+fn main() {
+    let a = String("x")
+    let b = a
+    let r = &a
+}

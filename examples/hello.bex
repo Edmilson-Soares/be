@@ -1,0 +1,6 @@
+// The smallest program: it starts in `main`.
+// expect-exit: 0
+// expect-out: Hello, world!
+fn main() {
+    print("Hello, world!")
+}

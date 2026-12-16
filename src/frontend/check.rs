@@ -1,0 +1,3116 @@
+//! Type checking with inference.
+//!
+//! A function without annotations is instantiated for each combination of types it is
+//! called with (monomorphization). The return type is inferred from the body; with recursion,
+//! the program is checked repeatedly until the return types stabilize.
+
+use super::ast::*;
+use crate::diag::{Diagnostic, Span};
+use std::collections::{HashMap, HashSet};
+
+/// Integer widths besides `int` (= `i64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntKind {
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl IntKind {
+    pub fn name(self) -> &'static str {
+        use IntKind::*;
+        match self {
+            I8 => "i8",
+            I16 => "i16",
+            I32 => "i32",
+            U8 => "u8",
+            U16 => "u16",
+            U32 => "u32",
+            U64 => "u64",
+        }
+    }
+
+    /// Smallest and largest value.
+    pub fn range(self) -> (i128, i128) {
+        use IntKind::*;
+        match self {
+            I8 => (i8::MIN as i128, i8::MAX as i128),
+            I16 => (i16::MIN as i128, i16::MAX as i128),
+            I32 => (i32::MIN as i128, i32::MAX as i128),
+            U8 => (0, u8::MAX as i128),
+            U16 => (0, u16::MAX as i128),
+            U32 => (0, u32::MAX as i128),
+            U64 => (0, u64::MAX as i128),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Type {
+    /// `int` / `i64`.
+    Int,
+    Sized(IntKind),
+    /// `float` / `float64`.
+    Float,
+    F32,
+    /// Unicode scalar value.
+    Char,
+    Bool,
+    /// View of text; never freed by whoever uses it.
+    Str,
+    /// Owned text (`String`): has one owner and is freed at the end of the scope.
+    String,
+    /// Struct (index in the table and name); the value has one owner, like `String`.
+    Struct(u32, &'static str),
+    /// `list<T>`: grows; has one owner.
+    List(&'static Type),
+    /// `[T; N]`: fixed length; has one owner.
+    Array(&'static Type, u32),
+    /// `map<K, V>`: has one owner; keeps insertion order.
+    Map(&'static Type, &'static Type),
+    /// `error`: the message (with one owner) or `nil`.
+    Error,
+    /// `chan<T>`: shared between tasks, with reference counting.
+    Chan(&'static Type),
+    /// `T?`: a `T` or `nil`.
+    Optional(&'static Type),
+    /// `(T, error)`: only exists as the result of a function.
+    Fallible(&'static Type),
+    /// `&T` / `&mut T`: checked reference.
+    Ref(bool, &'static Type),
+    /// `*T` / `*mut T`: unchecked pointer.
+    Ptr(bool, &'static Type),
+    /// Function without a return value.
+    Unit,
+    /// Not inferred yet (only during recursion).
+    Unknown,
+}
+
+impl Type {
+    pub fn name(self) -> String {
+        let m = |mutable: bool| if mutable { "mut " } else { "" };
+        match self {
+            Type::Ref(mutable, t) => return format!("&{}{}", m(mutable), t.name()),
+            Type::Ptr(mutable, t) => return format!("*{}{}", m(mutable), t.name()),
+            Type::List(t) => return format!("list<{}>", t.name()),
+            Type::Map(k, v) => {
+                let k = if *k == Type::String { "str".to_string() } else { k.name() };
+                return format!("map<{k}, {}>", v.name());
+            }
+            Type::Array(t, n) => return format!("[{}; {n}]", t.name()),
+            Type::Fallible(t) => return format!("({}, error)", t.name()),
+            Type::Optional(t) => return format!("{}?", t.name()),
+            Type::Chan(t) => return format!("chan<{}>", t.name()),
+            _ => {}
+        }
+        match self {
+            Type::Ref(..) | Type::Ptr(..) | Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Fallible(_) | Type::Optional(_) | Type::Chan(_) => unreachable!(),
+            Type::Error => "error",
+            Type::Struct(_, n) => n,
+            Type::Int => "int",
+            Type::Sized(k) => k.name(),
+            Type::Float => "float",
+            Type::F32 => "float32",
+            Type::Char => "char",
+            Type::Bool => "bool",
+            Type::Str => "str",
+            Type::String => "String",
+            Type::Unit => "nothing",
+            Type::Unknown => "unknown",
+        }
+        .to_string()
+    }
+    /// Has an owner, which frees it.
+    pub fn is_owned(self) -> bool {
+        matches!(self, Type::String | Type::Error | Type::Optional(_) | Type::Chan(_)) || self.is_compound()
+    }
+    /// Structs, lists and arrays.
+    pub fn is_compound(self) -> bool {
+        matches!(self.inner(), Type::Struct(..) | Type::List(_) | Type::Array(..) | Type::Map(..))
+    }
+    /// The type, or the target if it is a reference.
+    pub fn inner_ref(self) -> Type {
+        match self {
+            Type::Ref(_, t) => *t,
+            t => t,
+        }
+    }
+    /// The `T` of `T?`; other types stay the same.
+    pub fn inner(self) -> Type {
+        match self {
+            Type::Optional(t) => *t,
+            t => t,
+        }
+    }
+    /// `T?` of a value that is copied: lives in its own cell.
+    pub fn is_boxed_optional(self) -> bool {
+        matches!(self, Type::Optional(t) if !t.is_owned())
+    }
+    pub fn element(self) -> Option<Type> {
+        match self {
+            Type::List(t) | Type::Array(t, _) => Some(*t),
+            _ => None,
+        }
+    }
+    pub fn is_text(self) -> bool {
+        matches!(self, Type::Str | Type::String)
+    }
+    pub fn is_int(self) -> bool {
+        matches!(self, Type::Int | Type::Sized(_))
+    }
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::Float | Type::F32)
+    }
+    pub fn is_number(self) -> bool {
+        self.is_int() || self.is_float()
+    }
+}
+
+/// Type name, with Fogu's names as synonyms.
+fn type_from_name(n: &str) -> Option<Type> {
+    named_type(n, &[])
+}
+
+fn named_type(n: &str, structs: &[&'static str]) -> Option<Type> {
+    use IntKind::*;
+    // an element has to be a value: neither a view nor a reference
+    // in a container, `str` is owned text
+    let element = |t: &str| {
+        let t = named_type(t, structs).filter(|t| !matches!(t, Type::Ref(..) | Type::Error))?;
+        Some(intern(if t == Type::Str { Type::String } else { t }))
+    };
+    if let Some(inner) = n.strip_prefix("map<").and_then(|r| r.strip_suffix('>')) {
+        // the comma that separates the key from the value is the outer one
+        let mut depth = 0;
+        let at = inner.char_indices().find(|&(_, c)| {
+            depth += i32::from(c == '<' || c == '[') - i32::from(c == '>' || c == ']');
+            c == ',' && depth == 0
+        })?;
+        let key = element(&inner[..at.0])?;
+        if !(*key == Type::String || *key == Type::Char || *key == Type::Bool || key.is_int()) {
+            return None;
+        }
+        return Some(Type::Map(key, element(&inner[at.0 + 1..])?));
+    }
+    if let Some(inner) = n.strip_prefix("chan<").and_then(|r| r.strip_suffix('>')) {
+        // a closed channel gives `nil`: the element cannot itself be `nil`
+        let t = match named_type(inner, structs)? {
+            Type::Ref(..) | Type::Ptr(..) | Type::Error | Type::Optional(_) => return None,
+            Type::Str => Type::String,
+            t => t,
+        };
+        return Some(Type::Chan(intern(t)));
+    }
+    if let Some(inner) = n.strip_prefix("list<").and_then(|r| r.strip_suffix('>')) {
+        return Some(Type::List(element(inner)?));
+    }
+    if let Some(inner) = n.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let (t, len) = inner.rsplit_once(';')?;
+        return Some(Type::Array(element(t)?, len.parse().ok()?));
+    }
+    if !n.starts_with(['&', '*']) {
+        if let Some(rest) = n.strip_suffix('?') {
+            let t = match named_type(rest, structs)? {
+                Type::Ref(..) | Type::Ptr(..) | Type::Error | Type::Optional(_) | Type::Chan(_) => return None,
+                Type::Str => Type::String,
+                t => t,
+            };
+            return Some(Type::Optional(intern(t)));
+        }
+    }
+    for (prefix, is_ref) in [("&", true), ("*", false)] {
+        if let Some(rest) = n.strip_prefix(prefix) {
+            let (mutable, rest) = match rest.strip_prefix("mut ") {
+                Some(r) => (true, r),
+                None => (false, rest),
+            };
+            let to = intern(named_type(rest, structs)?);
+            // no reference to a reference or to a view; no pointers to text
+            return match (is_ref, to) {
+                (true, Type::Ref(..) | Type::Str) => None,
+                (false, t) if t.is_owned() || matches!(t, Type::Ref(..) | Type::Str) => None,
+                (true, _) => Some(Type::Ref(mutable, to)),
+                (false, _) => Some(Type::Ptr(mutable, to)),
+            };
+        }
+    }
+    Some(match n {
+        "int" | "i64" | "int64" => Type::Int,
+        "i8" | "int8" => Type::Sized(I8),
+        "i16" | "int16" => Type::Sized(I16),
+        "i32" | "int32" => Type::Sized(I32),
+        "u8" | "uint8" | "byte" => Type::Sized(U8),
+        "u16" | "uint16" => Type::Sized(U16),
+        "u32" | "uint32" => Type::Sized(U32),
+        "u64" | "uint64" => Type::Sized(U64),
+        "float" | "float64" => Type::Float,
+        "float32" => Type::F32,
+        "char" => Type::Char,
+        "bool" => Type::Bool,
+        "str" => Type::Str,
+        "String" => Type::String,
+        "error" => Type::Error,
+        _ => {
+            let i = structs.iter().position(|s| *s == n)?;
+            Type::Struct(i as u32, structs[i])
+        }
+    })
+}
+
+fn intern(t: Type) -> &'static Type {
+    Box::leak(Box::new(t))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Place {
+    Local(usize),
+    Global(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct TExpr {
+    pub kind: TKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Load(Place),
+    /// Transfer of a `String`: the source is left empty.
+    Move(Place),
+    Neg(Box<TExpr>),
+    Not(Box<TExpr>),
+    /// Both operands already have the same type.
+    Binary(BinOp, Box<TExpr>, Box<TExpr>),
+    Ternary(Box<TExpr>, Box<TExpr>, Box<TExpr>),
+    /// Conversion to the type of the expression.
+    Convert(Box<TExpr>),
+    /// Number of characters of a string.
+    Len(Box<TExpr>),
+    Call(usize, Vec<TExpr>),
+    /// Call to an `extern` function.
+    Extern(usize, Vec<TExpr>),
+    /// Address of a local variable; the type says whether it is `&`, `&mut` or a pointer.
+    AddrOf(Place),
+    Deref(Box<TExpr>),
+    /// Pointer plus a number of elements.
+    Offset(Box<TExpr>, Box<TExpr>),
+    /// Value of field `n` of a struct.
+    Field(Box<TExpr>, usize),
+    /// Address of the field, for references and method receivers.
+    FieldAddr(Box<TExpr>, usize),
+    /// New struct: initial values of all the fields and, if there is one, the constructor.
+    New(Vec<TExpr>, Option<(usize, Vec<TExpr>)>),
+    /// List or array with these elements.
+    ListNew(Vec<TExpr>),
+    /// Borrow of a temporary, freed after the call that receives it.
+    TempRef(Box<TExpr>),
+    Index(Box<TExpr>, Box<TExpr>),
+    IndexAddr(Box<TExpr>, Box<TExpr>),
+    Push(Box<TExpr>, Box<TExpr>),
+    Pop(Box<TExpr>),
+    Contains(Box<TExpr>, Box<TExpr>),
+    MapNew(Vec<(TExpr, TExpr)>),
+    /// Value of the key, or the second argument if it does not exist.
+    MapGet(Box<TExpr>, Box<TExpr>, Box<TExpr>),
+    Remove(Box<TExpr>, Box<TExpr>),
+    Keys(Box<TExpr>),
+    Values(Box<TExpr>),
+    /// Key at the given position (for `for`).
+    KeyAt(Box<TExpr>, Box<TExpr>),
+    /// `nil` of type `error`.
+    Nil,
+    /// New channel with this buffer.
+    MakeChan(Box<TExpr>),
+    /// `<-ch`: the value, or `nil` if the channel is closed.
+    Recv(Box<TExpr>),
+    Close(Box<TExpr>),
+    /// A `T` as `T?`.
+    Some(Box<TExpr>),
+    /// The value of a copyable `T?` known not to be `nil`.
+    Unwrap(Box<TExpr>),
+    /// Copy of a `T?` read from a variable.
+    CloneOpt(Box<TExpr>),
+    /// `a ?? b`.
+    Coalesce(Box<TExpr>, Box<TExpr>),
+    /// `error(message)`: the error is the message itself, which now has this owner.
+    MakeError(Box<TExpr>),
+    /// `err != nil`.
+    IsSome(Box<TExpr>),
+    ErrorMessage(Box<TExpr>),
+    /// `f()?`: the call and the variables to free if the error propagates.
+    Try(Box<TExpr>, Vec<Place>),
+}
+
+#[derive(Debug, Clone)]
+pub enum TStmt {
+    /// First write (declaration).
+    Store(Place, TExpr),
+    /// Assignment: the previous value of a `String` is freed.
+    Assign(Place, TExpr),
+    /// Write through a reference or pointer.
+    Poke(TExpr, TExpr),
+    /// `obj.field = v`.
+    SetField(TExpr, usize, TExpr),
+    /// `obj[i] = v`.
+    SetIndex(TExpr, TExpr, TExpr),
+    /// Frees the `String`s in the list; `end` marks the lexical end of the scope.
+    Drop { places: Vec<Place>, end: bool },
+    Print(Vec<TExpr>),
+    Expr(TExpr),
+    If(TExpr, Vec<TStmt>, Vec<TStmt>),
+    /// `cond` is absent in `loop`; `step` is the target of `continue`.
+    Loop { cond: Option<TExpr>, body: Vec<TStmt>, step: Vec<TStmt> },
+    Break,
+    Continue,
+    /// The value is evaluated before freeing the list.
+    Return(Option<TExpr>, Vec<Place>),
+    /// `return value, error`; without a value (`nil`) it returns the zero of the type.
+    ReturnPair(Option<TExpr>, TExpr, Vec<Place>),
+    /// `const v, err = f()`.
+    StorePair(Option<Place>, Place, TExpr),
+    /// `be f()`; the expression is the call.
+    Spawn(TExpr),
+    Send(TExpr, TExpr),
+    Select { cases: Vec<TCase>, default: Option<Vec<TStmt>> },
+}
+
+#[derive(Debug, Clone)]
+pub enum TOp {
+    Receive(TExpr, Place),
+    Send(TExpr, TExpr),
+    /// Nanoseconds.
+    Timeout(TExpr),
+}
+
+#[derive(Debug, Clone)]
+pub struct TCase {
+    pub op: TOp,
+    pub body: Vec<TStmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TFunction {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
+    pub locals: Vec<(String, Type)>,
+    /// Locals whose address is used: they live in their own cell.
+    pub boxed: HashSet<usize>,
+    pub body: Vec<TStmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TExtern {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
+pub struct TProgram {
+    pub functions: Vec<TFunction>,
+    pub main: TFunction,
+    pub globals: Vec<Type>,
+    pub externs: Vec<TExtern>,
+    /// Types of the fields of each struct.
+    pub structs: Vec<Vec<Type>>,
+}
+
+type R<T> = Result<T, Diagnostic>;
+
+fn fail<T>(msg: impl Into<String>, span: Span) -> R<T> {
+    Err(Diagnostic::new(msg, span))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Var {
+    place: Place,
+    ty: Type,
+    mutable: bool,
+    /// `let` without annotation: may go from `str` to `String` (position of the declaration).
+    decl: Option<Span>,
+}
+
+/// State of the function being checked.
+#[derive(Default)]
+struct Frame {
+    locals: Vec<(String, Type)>,
+    scopes: Vec<HashMap<String, Var>>,
+    /// Scope depth at the entry of each loop.
+    loops: Vec<usize>,
+    in_function: bool,
+    unsafe_depth: usize,
+    boxed: HashSet<usize>,
+    declared_ret: Option<Type>,
+    returns: Vec<(Type, Span)>,
+    /// The function returns `(T, error)`.
+    fallible: bool,
+    /// Compound results that are only valid after the error is checked.
+    unchecked: Vec<(usize, usize)>,
+    /// `T?` locals known not to be `nil` at this point.
+    narrowed: HashSet<usize>,
+}
+
+struct Checker<'a> {
+    prog: &'a Program,
+    hints: HashMap<(usize, Vec<Type>), Type>,
+    instances: HashMap<(usize, Vec<Type>), usize>,
+    functions: Vec<TFunction>,
+    globals: Vec<Type>,
+    global_names: HashMap<String, Var>,
+    /// Names used inside functions: the top-level variables with these names are globals.
+    shared: HashSet<String>,
+    depth: usize,
+    /// Declarations that receive owned text and are therefore `String`.
+    promoted: Vec<Span>,
+    externs: Vec<TExtern>,
+    structs: Vec<StructInfo>,
+    names: Vec<&'static str>,
+}
+
+#[derive(Clone)]
+struct StructInfo {
+    name: &'static str,
+    fields: Vec<(String, Type, Option<Expr>)>,
+    ctor: Option<usize>,
+    /// Name -> (function, changes `self`).
+    methods: HashMap<String, (usize, bool)>,
+}
+
+const BUILTINS: [&str; 4] = ["print", "len", "typeof", "error"];
+
+/// Builtin functions: `print`, `len`, `typeof` and one conversion per type name.
+pub fn is_builtin(name: &str) -> bool {
+    BUILTINS.contains(&name) || (name != "bool" && type_from_name(name).is_some())
+}
+
+pub fn check(source: &Program) -> R<TProgram> {
+    let mut type_names = HashSet::new();
+    for st in &source.structs {
+        if is_builtin(&st.name) || st.name == "bool" || st.name == "String" || !type_names.insert(st.name.as_str()) {
+            return fail(format!("'{}' is already declared", st.name), st.span);
+        }
+    }
+    let names: Vec<&'static str> = source.structs.iter().map(|s| &*Box::leak(s.name.clone().into_boxed_str())).collect();
+    let (expanded, structs) = methods(source, &names)?;
+    let prog = &expanded;
+    let mut seen = HashSet::new();
+    for f in &prog.functions {
+        if !seen.insert(f.name.as_str()) || is_builtin(&f.name) {
+            return fail(format!("'{}' is already declared", f.name), f.span);
+        }
+        for (i, p) in f.params.iter().enumerate() {
+            if f.params[..i].iter().any(|q| q.name == p.name) {
+                return fail(format!("duplicate parameter '{}'", p.name), p.span);
+            }
+        }
+    }
+    let mut externs: Vec<TExtern> = Vec::new();
+    for f in &prog.externs {
+        let reserved = ["main", "exit", "write"].contains(&f.name.as_str())
+            || f.name.starts_with("be_")
+            || f.name.starts_with("__");
+        if reserved || !seen.insert(f.name.as_str()) || is_builtin(&f.name) {
+            return fail(format!("'{}' is already declared or reserved", f.name), f.span);
+        }
+        let mut params = Vec::new();
+        for p in &f.params {
+            let t = p.ty.as_ref().expect("parser: extern parameters are typed");
+            let ty = annotation(t, &names)?;
+            if ty.is_owned() || matches!(ty, Type::Ref(..)) {
+                return fail(format!("a C function cannot take {}: use str or a pointer", ty.name()), t.1);
+            }
+            params.push(ty);
+        }
+        let ret = match &f.ret {
+            Some(t) => match annotation(t, &names)? {
+                ty @ (Type::String | Type::Str | Type::Ref(..) | Type::Struct(..)) => {
+                    return fail(format!("a C function cannot return {}: use *u8", ty.name()), t.1)
+                }
+                ty => ty,
+            },
+            None => Type::Unit,
+        };
+        externs.push(TExtern { name: f.name.clone(), params, ret });
+    }
+    let mut shared = HashSet::new();
+    for f in &prog.functions {
+        names_in(&f.body, f.params.iter().map(|p| p.name.clone()).collect(), &mut shared);
+    }
+    let mut hints = HashMap::new();
+    let mut promoted = Vec::new();
+    for _ in 0..16 {
+        let mut c = Checker {
+            prog,
+            hints: hints.clone(),
+            instances: HashMap::new(),
+            functions: Vec::new(),
+            globals: Vec::new(),
+            global_names: HashMap::new(),
+            shared: shared.clone(),
+            depth: 0,
+            promoted: promoted.clone(),
+            externs: externs.clone(),
+            structs: structs.clone(),
+            names: names.clone(),
+        };
+        let main = match c.run() {
+            Ok(m) => m,
+            // a promotion to `String` may fix the error: repeat
+            Err(_) if c.promoted.len() > promoted.len() => {
+                promoted = c.promoted;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let next: HashMap<_, _> = c.instances.iter().map(|(k, &i)| (k.clone(), c.functions[i].ret)).collect();
+        if next == hints && c.promoted.len() == promoted.len() {
+            if let Some((k, _)) = next.iter().find(|(_, t)| matches!(t, Type::Unknown | Type::Fallible(Type::Unknown))) {
+                let f = &prog.functions[k.0];
+                return fail(format!("cannot infer the return type of '{}': annotate it", f.name), f.span);
+            }
+            let structs = c.structs.iter().map(|s| s.fields.iter().map(|f| f.1).collect()).collect();
+            return Ok(TProgram { functions: c.functions, main, globals: c.globals, externs: c.externs, structs });
+        }
+        hints = next;
+        promoted = c.promoted;
+    }
+    fail("type inference did not converge: annotate the return types", Span::default())
+}
+
+/// Turns methods and constructors into functions `Name.method(self: &Name, ...)` and
+/// determines the type of each field.
+fn methods(source: &Program, names: &[&'static str]) -> R<(Program, Vec<StructInfo>)> {
+    // a method changes `self` if it writes to it or calls on it a method that does
+    let mut mutating: HashSet<&str> = HashSet::new();
+    // functions with `&mut` parameters: passing `self` to them changes it
+    for f in source.functions.iter().chain(source.structs.iter().flat_map(|s| &s.methods)) {
+        if f.params.iter().any(|p| p.ty.as_ref().is_some_and(|t| t.0.starts_with("&mut "))) {
+            mutating.insert(&f.name);
+        }
+    }
+    loop {
+        let before = mutating.len();
+        for m in source.structs.iter().flat_map(|s| &s.methods) {
+            if writes_self(&m.body, &mutating) {
+                mutating.insert(&m.name);
+            }
+        }
+        if mutating.len() == before {
+            break;
+        }
+    }
+    let mut prog = source.clone();
+    let mut infos = Vec::new();
+    for (i, st) in source.structs.iter().enumerate() {
+        let mut fields: Vec<(String, Type, Option<Expr>)> = Vec::new();
+        for f in &st.fields {
+            if fields.iter().any(|x| x.0 == f.name) {
+                return fail(format!("duplicate field '{}'", f.name), f.span);
+            }
+            let ty = match (&f.ty, &f.default) {
+                (Some(t), _) => annotation(t, names)?,
+                (None, Some(d)) => match &d.kind {
+                    ExprKind::Int(_) => Type::Int,
+                    ExprKind::Neg(a) if matches!(a.kind, ExprKind::Int(_)) => Type::Int,
+                    ExprKind::Neg(a) if matches!(a.kind, ExprKind::Float(_)) => Type::Float,
+                    ExprKind::Float(_) => Type::Float,
+                    ExprKind::Bool(_) => Type::Bool,
+                    ExprKind::Str(_) | ExprKind::Template(_) => Type::String,
+                    ExprKind::New(n, _) => named_type(n, names).unwrap_or(Type::Unknown),
+                    _ => return fail(format!("field '{}' needs a type annotation", f.name), f.span),
+                },
+                (None, None) => return fail(format!("field '{}' needs a type or a default value", f.name), f.span),
+            };
+            match ty {
+                Type::Str | Type::Ref(..) | Type::Unknown => {
+                    return fail(format!("a field cannot be {}: use String or another owned type", ty.name()), f.span)
+                }
+                // only structs already declared: no recursion, no infinite size
+                Type::Struct(j, n) if j as usize >= i => {
+                    return fail(format!("'{n}' must be declared before '{}' to be a field of it", st.name), f.span)
+                }
+                Type::Struct(..) if f.default.is_none() => {
+                    return fail(format!("field '{}' needs a default value, e.g. = new {}()", f.name, ty.name()), f.span)
+                }
+                Type::Array(..) if f.default.is_none() => {
+                    return fail(format!("the array field '{}' needs a default value", f.name), f.span)
+                }
+                _ => {}
+            }
+            fields.push((f.name.clone(), ty, f.default.clone()));
+        }
+        let mut add = |f: &Function, mutable: bool| {
+            let mut f = f.clone();
+            f.name = format!("{}.{}", st.name, f.name);
+            let this = format!("&{}{}", if mutable { "mut " } else { "" }, st.name);
+            f.params.insert(0, Param { name: "self".into(), ty: Some((this, f.span)), span: f.span });
+            prog.functions.push(f);
+            prog.functions.len() - 1
+        };
+        let ctor = st.ctor.as_ref().map(|f| add(f, true));
+        let mut table = HashMap::new();
+        for m in &st.methods {
+            let mutable = mutating.contains(m.name.as_str());
+            if fields.iter().any(|x| x.0 == m.name) || table.insert(m.name.clone(), (add(m, mutable), mutable)).is_some() {
+                return fail(format!("'{}' is already declared in '{}'", m.name, st.name), m.span);
+            }
+        }
+        infos.push(StructInfo { name: names[i], fields, ctor, methods: table });
+    }
+    Ok((prog, infos))
+}
+
+fn rooted_at_self(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(n) => n == "self",
+        ExprKind::Field(o, _) | ExprKind::Index(o, _) => rooted_at_self(o),
+        _ => false,
+    }
+}
+
+fn writes_self(stmts: &[Stmt], mutating: &HashSet<&str>) -> bool {
+    fn expr(e: &Expr, m: &HashSet<&str>) -> bool {
+        match &e.kind {
+            ExprKind::MethodCall(o, name, args) => {
+                ((m.contains(name.as_str()) || name == "push" || name == "pop" || name == "remove") && rooted_at_self(o)) || expr(o, m) || args.iter().any(|a| expr(a, m))
+            }
+            ExprKind::Ref(true, a) => rooted_at_self(a),
+            ExprKind::Try(a) | ExprKind::Ref(false, a) | ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Deref(a) | ExprKind::Field(a, _) => {
+                expr(a, m)
+            }
+            ExprKind::Binary(_, a, b) => expr(a, m) || expr(b, m),
+            ExprKind::Ternary(a, b, c) => expr(a, m) || expr(b, m) || expr(c, m),
+            ExprKind::Call(name, v) => {
+                v.iter().any(|a| (m.contains(name.as_str()) && rooted_at_self(a)) || expr(a, m))
+            }
+            ExprKind::Template(v) | ExprKind::New(_, v) | ExprKind::List(v) => v.iter().any(|a| expr(a, m)),
+            ExprKind::Index(a, b) => expr(a, m) || expr(b, m),
+            ExprKind::Map(v) => v.iter().any(|(k, a)| expr(k, m) || expr(a, m)),
+            _ => false,
+        }
+    }
+    let any = |s: &[Stmt]| writes_self(s, mutating);
+    let e = |x: &Expr| expr(x, mutating);
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::AssignField { object, value, .. } => rooted_at_self(object) || e(value),
+        StmtKind::AssignIndex { object, index, value, .. } => rooted_at_self(object) || e(index) || e(value),
+        StmtKind::ForIn { list, body, .. } => e(list) || any(body),
+        StmtKind::Let { init, .. } => e(init),
+        StmtKind::Assign { value, .. } => e(value),
+        StmtKind::AssignThrough { target, value, .. } => e(target) || e(value),
+        StmtKind::Expr(x) => e(x),
+        StmtKind::If { cond, then, els } => e(cond) || any(then) || any(els),
+        StmtKind::While { cond, body } => e(cond) || any(body),
+        StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::Unsafe(body) => any(body),
+        StmtKind::For { start, end, body, .. } => e(start) || e(end) || any(body),
+        StmtKind::Return(v) => v.as_ref().is_some_and(e),
+        StmtKind::ReturnPair(a, b) => e(a) || e(b),
+        StmtKind::LetPair { init, .. } => e(init),
+        StmtKind::Spawn(x) => e(x),
+        StmtKind::Send { channel, value } => e(channel) || e(value),
+        StmtKind::Select { cases, default } => {
+            cases.iter().any(|c| any(&c.body)) || default.as_ref().is_some_and(|b| any(b))
+        }
+        StmtKind::Break | StmtKind::Continue => false,
+    })
+}
+
+/// Names that a function uses without declaring them (`bound` are those declared so far):
+/// only these refer to top-level variables, which become globals.
+fn names_in(stmts: &[Stmt], mut bound: HashSet<String>, out: &mut HashSet<String>) {
+    fn expr(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
+        match &e.kind {
+            ExprKind::Var(n) => {
+                if !bound.contains(n) {
+                    out.insert(n.clone());
+                }
+            }
+            ExprKind::Template(v) | ExprKind::Call(_, v) | ExprKind::New(_, v) | ExprKind::List(v) => {
+                v.iter().for_each(|e| expr(e, bound, out))
+            }
+            ExprKind::Map(v) => v.iter().for_each(|(k, a)| {
+                expr(k, bound, out);
+                expr(a, bound, out);
+            }),
+            ExprKind::Index(a, b) => {
+                expr(a, bound, out);
+                expr(b, bound, out);
+            }
+            ExprKind::Field(a, _) => expr(a, bound, out),
+            ExprKind::MethodCall(o, _, v) => {
+                expr(o, bound, out);
+                v.iter().for_each(|e| expr(e, bound, out));
+            }
+            ExprKind::Recv(a)
+            | ExprKind::Try(a)
+            | ExprKind::Neg(a)
+            | ExprKind::Not(a)
+            | ExprKind::Ref(_, a)
+            | ExprKind::Deref(a) => expr(a, bound, out),
+            ExprKind::MakeChan(_, capacity) => capacity.iter().for_each(|a| expr(a, bound, out)),
+            ExprKind::Binary(_, a, b) => {
+                expr(a, bound, out);
+                expr(b, bound, out);
+            }
+            ExprKind::Ternary(a, b, c) => {
+                expr(a, bound, out);
+                expr(b, bound, out);
+                expr(c, bound, out);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Let { name, init, .. } => {
+                expr(init, &bound, out);
+                bound.insert(name.clone());
+            }
+            StmtKind::Assign { name, value, .. } => {
+                if !bound.contains(name) {
+                    out.insert(name.clone());
+                }
+                expr(value, &bound, out);
+            }
+            StmtKind::AssignIndex { object, index, value, .. } => {
+                expr(object, &bound, out);
+                expr(index, &bound, out);
+                expr(value, &bound, out);
+            }
+            StmtKind::ForIn { index, var, list, body } => {
+                expr(list, &bound, out);
+                let mut inner = bound.clone();
+                inner.insert(var.clone());
+                inner.extend(index.clone());
+                names_in(body, inner, out);
+            }
+            StmtKind::AssignField { object, value, .. } => {
+                expr(object, &bound, out);
+                expr(value, &bound, out);
+            }
+            StmtKind::AssignThrough { target, value, .. } => {
+                expr(target, &bound, out);
+                expr(value, &bound, out);
+            }
+            StmtKind::Expr(e) => expr(e, &bound, out),
+            StmtKind::If { cond, then, els } => {
+                expr(cond, &bound, out);
+                names_in(then, bound.clone(), out);
+                names_in(els, bound.clone(), out);
+            }
+            StmtKind::While { cond, body } => {
+                expr(cond, &bound, out);
+                names_in(body, bound.clone(), out);
+            }
+            StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::Unsafe(body) => names_in(body, bound.clone(), out),
+            StmtKind::For { var, start, end, body } => {
+                expr(start, &bound, out);
+                expr(end, &bound, out);
+                let mut inner = bound.clone();
+                inner.insert(var.clone());
+                names_in(body, inner, out);
+            }
+            StmtKind::Return(Some(e)) => expr(e, &bound, out),
+            StmtKind::Spawn(e) => expr(e, &bound, out),
+            StmtKind::Send { channel, value } => {
+                expr(channel, &bound, out);
+                expr(value, &bound, out);
+            }
+            StmtKind::Select { cases, default } => {
+                for case in cases {
+                    let mut inner = bound.clone();
+                    match &case.op {
+                        SelectOp::Receive { var, channel } => {
+                            expr(channel, &bound, out);
+                            inner.extend(var.clone());
+                        }
+                        SelectOp::Send { channel, value } => {
+                            expr(channel, &bound, out);
+                            expr(value, &bound, out);
+                        }
+                        SelectOp::Timeout(d) => expr(d, &bound, out),
+                    }
+                    names_in(&case.body, inner, out);
+                }
+                if let Some(b) = default {
+                    names_in(b, bound.clone(), out);
+                }
+            }
+            StmtKind::ReturnPair(a, b) => {
+                expr(a, &bound, out);
+                expr(b, &bound, out);
+            }
+            StmtKind::LetPair { value, error, init, .. } => {
+                expr(init, &bound, out);
+                bound.insert(value.clone());
+                bound.insert(error.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// No path continues after these statements.
+fn always_exits(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return(_) | StmtKind::ReturnPair(..) | StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::If { then, els, .. } => always_exits(then) && always_exits(els),
+        StmtKind::Block(b) | StmtKind::Unsafe(b) => always_exits(b),
+        _ => false,
+    })
+}
+
+fn has_return_pair(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::ReturnPair(..) => true,
+        StmtKind::Select { cases, default } => {
+            cases.iter().any(|c| has_return_pair(&c.body)) || default.as_ref().is_some_and(|b| has_return_pair(b))
+        }
+        StmtKind::If { then, els, .. } => has_return_pair(then) || has_return_pair(els),
+        StmtKind::While { body, .. }
+        | StmtKind::Loop { body }
+        | StmtKind::For { body, .. }
+        | StmtKind::ForIn { body, .. }
+        | StmtKind::Block(body)
+        | StmtKind::Unsafe(body) => has_return_pair(body),
+        _ => false,
+    })
+}
+
+/// Error variables known to be `nil` when `cond` is true (or false).
+fn known_nil<'e>(cond: &'e Expr, when: bool, out: &mut Vec<&'e str>) {
+    let var = |e: &'e Expr| match &e.kind {
+        ExprKind::Var(n) => Some(n.as_str()),
+        _ => None,
+    };
+    match &cond.kind {
+        ExprKind::Var(n) if !when => out.push(n),
+        ExprKind::Not(a) => known_nil(a, !when, out),
+        ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) if (*op == BinOp::Eq) == when => match (&a.kind, &b.kind) {
+            (ExprKind::Nil, _) => out.extend(var(b)),
+            (_, ExprKind::Nil) => out.extend(var(a)),
+            _ => {}
+        },
+        ExprKind::Binary(BinOp::And, a, b) if when => {
+            known_nil(a, true, out);
+            known_nil(b, true, out);
+        }
+        ExprKind::Binary(BinOp::Or, a, b) if !when => {
+            known_nil(a, false, out);
+            known_nil(b, false, out);
+        }
+        _ => {}
+    }
+}
+
+/// Variables known not to be `nil` when `cond` is true (or false).
+fn known_some<'e>(cond: &'e Expr, when: bool, out: &mut Vec<&'e str>) {
+    let var = |e: &'e Expr| match &e.kind {
+        ExprKind::Var(n) => Some(n.as_str()),
+        _ => None,
+    };
+    match &cond.kind {
+        ExprKind::Var(n) if when => out.push(n),
+        ExprKind::Not(a) => known_some(a, !when, out),
+        ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) if (*op == BinOp::Ne) == when => match (&a.kind, &b.kind) {
+            (ExprKind::Nil, _) => out.extend(var(b)),
+            (_, ExprKind::Nil) => out.extend(var(a)),
+            _ => {}
+        },
+        ExprKind::Binary(BinOp::And, a, b) if when => {
+            known_some(a, true, out);
+            known_some(b, true, out);
+        }
+        ExprKind::Binary(BinOp::Or, a, b) if !when => {
+            known_some(a, false, out);
+            known_some(b, false, out);
+        }
+        _ => {}
+    }
+}
+
+/// Names of variables that the block assigns to.
+fn assigned(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Assign { name, .. } => {
+                out.insert(name.clone());
+            }
+            StmtKind::Select { cases, default } => {
+                cases.iter().for_each(|c| assigned(&c.body, out));
+                default.iter().for_each(|b| assigned(b, out));
+            }
+            StmtKind::If { then, els, .. } => {
+                assigned(then, out);
+                assigned(els, out);
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Loop { body }
+            | StmtKind::For { body, .. }
+            | StmtKind::ForIn { body, .. }
+            | StmtKind::Block(body)
+            | StmtKind::Unsafe(body) => assigned(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Value that accompanies an error.
+fn zero(ty: Type, span: Span) -> TExpr {
+    let expr = |kind| TExpr { kind, ty, span };
+    match ty {
+        Type::Float | Type::F32 => expr(TKind::Float(0.0)),
+        Type::Bool => expr(TKind::Bool(false)),
+        Type::Str => expr(TKind::Str(String::new())),
+        Type::String => owned(TExpr { kind: TKind::Str(String::new()), ty: Type::Str, span }),
+        Type::Error | Type::Optional(_) => expr(TKind::Nil),
+        _ => expr(TKind::Int(0)),
+    }
+}
+
+/// All paths end in `return` (or in a loop with no exit).
+fn always_returns(stmts: &[Stmt]) -> bool {
+    fn breaks(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|s| match &s.kind {
+            StmtKind::Break => true,
+            StmtKind::If { then, els, .. } => breaks(then) || breaks(els),
+            StmtKind::Block(b) | StmtKind::Unsafe(b) => breaks(b),
+            StmtKind::Select { cases, default } => {
+                cases.iter().any(|c| breaks(&c.body)) || default.as_ref().is_some_and(|b| breaks(b))
+            }
+            _ => false,
+        })
+    }
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return(_) | StmtKind::ReturnPair(..) => true,
+        StmtKind::Select { cases, default } => {
+            cases.iter().all(|c| always_returns(&c.body)) && default.as_ref().is_none_or(|b| always_returns(b))
+        }
+        StmtKind::If { then, els, .. } => always_returns(then) && always_returns(els),
+        StmtKind::Block(b) | StmtKind::Unsafe(b) => always_returns(b),
+        StmtKind::Loop { body } => !breaks(body),
+        _ => false,
+    })
+}
+
+/// Return type: also `(T, error)`.
+fn return_type(t: &(String, Span), structs: &[&'static str]) -> R<Type> {
+    let Some(inner) = t.0.strip_prefix('(').and_then(|r| r.strip_suffix(",error)")) else {
+        return annotation(t, structs);
+    };
+    let value = annotation(&(inner.to_string(), t.1), structs)?;
+    if matches!(value, Type::Ref(..) | Type::Error) {
+        return fail(format!("a function cannot return ({}, error)", value.name()), t.1);
+    }
+    Ok(Type::Fallible(intern(value)))
+}
+
+fn annotation(t: &(String, Span), structs: &[&'static str]) -> R<Type> {
+    match named_type(&t.0, structs) {
+        Some(ty) => Ok(ty),
+        None => fail(
+            format!("unknown or unsupported type '{}' (int, i8..i64, u8..u64, float, float32, char, bool, str, String, &T, &mut T, *T, *mut T)", t.0),
+            t.1,
+        ),
+    }
+}
+
+/// Constant that adopts the type of the context: literals and signs on literals.
+fn is_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Nil => true,
+        ExprKind::Str(s) => s.chars().count() == 1,
+        ExprKind::Neg(a) => matches!(a.kind, ExprKind::Int(_) | ExprKind::Float(_)),
+        _ => false,
+    }
+}
+
+fn int_literal(v: i128, ty: Type, span: Span) -> R<TExpr> {
+    let (lo, hi) = match ty {
+        Type::Sized(k) => k.range(),
+        _ => (i64::MIN as i128, i64::MAX as i128),
+    };
+    if v < lo || v > hi {
+        return fail(format!("{v} does not fit in {} ({lo}..{hi})", ty.name()), span);
+    }
+    // `u64` holds the same 64 bits
+    Ok(TExpr { kind: TKind::Int(v as i64), ty, span })
+}
+
+/// Requires `e` to have type `want`. There are no implicit conversions.
+fn coerce(e: TExpr, want: Type, span: Span) -> R<TExpr> {
+    if e.ty == want || e.ty == Type::Unknown || want == Type::Unknown {
+        return Ok(e);
+    }
+    if want == Type::Str && e.ty == Type::String {
+        return Ok(borrow(e));
+    }
+    if let Type::Optional(inner) = want {
+        if e.ty == *inner || (*inner == Type::String && e.ty == Type::Str) {
+            let e = if e.ty == Type::Str { owned(e) } else { e };
+            return Ok(TExpr { kind: TKind::Some(Box::new(e)), ty: want, span });
+        }
+    }
+    // `&mut` works where `&` is expected; a reference works where a pointer is expected
+    let weaken = match (e.ty, want) {
+        (Type::Ref(m, a), Type::Ref(w, b) | Type::Ptr(w, b)) => a == b && (m || !w),
+        (Type::Ptr(m, a), Type::Ptr(w, b)) => a == b && (m || !w),
+        _ => false,
+    };
+    if weaken {
+        let mut e = e;
+        e.ty = want;
+        return Ok(e);
+    }
+    let mut d = Diagnostic::new(format!("type mismatch: expected {}, got {}", want.name(), e.ty.name()), span);
+    if (e.ty.is_number() || e.ty == Type::Char) && (want.is_number() || want == Type::Char) {
+        d = d.with_note(format!("there are no implicit number conversions: use {}(...)", want.name()));
+    }
+    if matches!(e.ty, Type::Optional(t) if *t == want || (t.is_text() && want.is_text())) {
+        d = d.with_note("it may be nil: check it with 'if x != nil' or give a value with '??'");
+    }
+    if want == Type::String && e.ty == Type::Str {
+        d = d.with_note("a 'str' is a view; make an owned copy with String(...)");
+    }
+    Err(d)
+}
+
+/// View of a text: a `String` variable is now read as `str`; a temporary
+/// stays `String`, so that whoever consumes it frees it.
+fn borrow(mut e: TExpr) -> TExpr {
+    if is_place(&e) {
+        e.ty = Type::Str;
+    }
+    e
+}
+
+/// The value belongs to something else (variable or reference target), it is not temporary.
+pub fn is_place(e: &TExpr) -> bool {
+    match &e.kind {
+        TKind::Some(inner) => !e.ty.is_boxed_optional() && is_place(inner),
+        k => matches!(k, TKind::Load(_) | TKind::Deref(_) | TKind::Field(..) | TKind::Index(..) | TKind::KeyAt(..)),
+    }
+}
+
+/// Owned copy of a text.
+fn owned(e: TExpr) -> TExpr {
+    let span = e.span;
+    TExpr { kind: TKind::Convert(Box::new(e)), ty: Type::String, span }
+}
+
+/// The object belongs to a global variable (used by functions).
+pub fn global_root(e: &TExpr) -> bool {
+    match &e.kind {
+        TKind::Load(Place::Global(_)) => true,
+        TKind::Field(o, _) | TKind::Index(o, _) => global_root(o),
+        _ => false,
+    }
+}
+
+/// An error is not ignored: the pair can only be received with `v, err` or `?`.
+fn not_fallible(t: &TExpr) -> R<()> {
+    if matches!(t.ty, Type::Fallible(_)) {
+        return fail("this call can fail: receive it with 'const v, err = ...' or propagate with '?'", t.span);
+    }
+    Ok(())
+}
+
+/// Variables of the scopes from `from` on, which cease to exist on leaving them.
+fn scoped(fr: &Frame, from: usize) -> Vec<Place> {
+    let mut v: Vec<Place> = fr.scopes[from..].iter().flat_map(|s| s.values()).map(|v| v.place).collect();
+    v.sort_by_key(|p| match *p {
+        Place::Local(i) => (0, i),
+        Place::Global(i) => (1, i),
+    });
+    v
+}
+
+impl<'a> Checker<'a> {
+    fn run(&mut self) -> R<TFunction> {
+        let prog = self.prog;
+        let mut fr = Frame { scopes: vec![HashMap::new()], ..Frame::default() };
+        let mut body = self.stmts(&mut fr, &prog.main)?;
+        body.push(TStmt::Drop { places: scoped(&fr, 0), end: true });
+        // functions with all parameters annotated are checked even without calls
+        for (i, f) in prog.functions.iter().enumerate() {
+            if f.params.iter().all(|p| p.ty.is_some()) {
+                let types = f.params.iter().map(|p| annotation(p.ty.as_ref().unwrap(), &self.names)).collect::<R<Vec<_>>>()?;
+                self.instantiate(i, types, f.span)?;
+            }
+        }
+        let (locals, boxed) = (fr.locals, fr.boxed);
+        Ok(TFunction { name: "main".into(), params: Vec::new(), ret: Type::Unit, locals, boxed, body })
+    }
+
+    fn instantiate(&mut self, idx: usize, args: Vec<Type>, span: Span) -> R<(usize, Type)> {
+        let key = (idx, args);
+        if let Some(&i) = self.instances.get(&key) {
+            return Ok((i, self.functions[i].ret));
+        }
+        self.depth += 1;
+        if self.depth > 100 || self.functions.len() > 2000 {
+            return fail("too many function instances: annotate the parameter types", span);
+        }
+        let f = &self.prog.functions[idx];
+        let declared = match &f.ret {
+            Some(t) => Some(return_type(t, &self.names)?),
+            None => None,
+        };
+        if let Some(Type::Ref(..)) = declared {
+            return fail("references cannot be returned", f.ret.as_ref().unwrap().1);
+        }
+        let fallible = matches!(declared, Some(Type::Fallible(_))) || (declared.is_none() && has_return_pair(&f.body));
+        let unknown = if fallible { Type::Fallible(intern(Type::Unknown)) } else { Type::Unknown };
+        let initial = declared.or_else(|| self.hints.get(&key).copied()).unwrap_or(unknown);
+        let id = self.functions.len();
+        self.instances.insert(key.clone(), id);
+        self.functions.push(TFunction {
+            name: f.name.clone(),
+            params: key.1.clone(),
+            ret: initial,
+            locals: Vec::new(),
+            boxed: HashSet::new(),
+            body: Vec::new(),
+        });
+
+        let mut fr = Frame {
+            scopes: vec![HashMap::new()],
+            in_function: true,
+            declared_ret: match declared {
+                Some(Type::Fallible(t)) => Some(*t),
+                t => t,
+            },
+            fallible,
+            ..Frame::default()
+        };
+        for (p, ty) in f.params.iter().zip(&key.1) {
+            let place = Place::Local(fr.locals.len());
+            fr.locals.push((p.name.clone(), *ty));
+            fr.scopes[0].insert(p.name.clone(), Var { place, ty: *ty, mutable: true, decl: None });
+        }
+        let mut body = self.stmts(&mut fr, &f.body)?;
+        body.push(TStmt::Drop { places: scoped(&fr, 0), end: true });
+
+        let mut ret = fr.declared_ret;
+        if ret.is_none() {
+            for &(t, at) in &fr.returns {
+                ret = Some(match (ret, t) {
+                    (None, t) => t,
+                    (Some(a), b) if a == b => a,
+                    (Some(a), b) if a.is_text() && b.is_text() => Type::String,
+                    (Some(a), Type::Unknown) => a,
+                    (Some(Type::Unknown), b) => b,
+                    (Some(Type::Optional(Type::Unknown)), b @ Type::Optional(_)) => b,
+                    (Some(a @ Type::Optional(_)), Type::Optional(Type::Unknown)) => a,
+                    (Some(Type::Optional(Type::Unknown)), b) => Type::Optional(intern(b)),
+                    (Some(a), Type::Optional(Type::Unknown)) => Type::Optional(intern(a)),
+                    (Some(a @ Type::Optional(t)), b) if *t == b || (*t == Type::String && b == Type::Str) => a,
+                    (Some(a), b @ Type::Optional(t)) if *t == a || (*t == Type::String && a == Type::Str) => b,
+                    (Some(a), b) => {
+                        return fail(format!("'{}' returns both {} and {}", f.name, a.name(), b.name()), at)
+                    }
+                });
+            }
+        }
+        if ret == Some(Type::Optional(&Type::Unknown)) {
+            return fail(format!("cannot infer what '{}' returns besides nil: annotate it", f.name), f.span);
+        }
+        if let Some(Type::Optional(t)) = ret {
+            if *t == Type::Str {
+                ret = Some(Type::Optional(&Type::String));
+            }
+        }
+        let value = ret.unwrap_or(Type::Unit);
+        if let Type::Ref(..) = value {
+            return fail("references cannot be returned", f.span);
+        }
+        let ret = if fallible { Type::Fallible(intern(value)) } else { value };
+        if ret != Type::Unit && !always_returns(&f.body) {
+            return fail(format!("'{}' does not return a value on every path", f.name), f.span);
+        }
+        convert_returns(&mut body, value, f.span)?;
+        let t = &mut self.functions[id];
+        t.ret = ret;
+        t.locals = fr.locals;
+        t.boxed = fr.boxed;
+        t.body = body;
+        self.depth -= 1;
+        Ok((id, ret))
+    }
+
+    fn stmts(&mut self, fr: &mut Frame, stmts: &[Stmt]) -> R<Vec<TStmt>> {
+        let mut out = Vec::new();
+        for (i, s) in stmts.iter().enumerate() {
+            self.stmt(fr, s, &mut out)?;
+            // receiving an error and never looking at it is the same as ignoring it
+            if let StmtKind::LetPair { error, .. } = &s.kind {
+                if error != "_" && !self.shared.contains(error) {
+                    let mut used = HashSet::new();
+                    names_in(&stmts[i + 1..], HashSet::new(), &mut used);
+                    if !used.contains(error) {
+                        return fail(format!("the error '{error}' is never used: check it, or write '_' to discard it"), s.span);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn block(&mut self, fr: &mut Frame, stmts: &[Stmt]) -> R<Vec<TStmt>> {
+        fr.scopes.push(HashMap::new());
+        let r = self.stmts(fr, stmts).map(|mut body| {
+            let places = scoped(fr, fr.scopes.len() - 1);
+            if !places.is_empty() {
+                body.push(TStmt::Drop { places, end: true });
+            }
+            body
+        });
+        fr.scopes.pop();
+        r
+    }
+
+    fn declare(&mut self, fr: &mut Frame, name: &str, ty: Type, mutable: bool, span: Span) -> R<Place> {
+        let top = !fr.in_function && fr.scopes.len() == 1;
+        if fr.scopes.last().unwrap().contains_key(name) || (top && self.prog.functions.iter().any(|f| f.name == name))
+        {
+            return fail(format!("'{name}' is already declared in this scope"), span);
+        }
+        let place = if top && self.shared.contains(name) {
+            self.globals.push(ty);
+            let place = Place::Global(self.globals.len() - 1);
+            self.global_names.insert(name.to_string(), Var { place, ty, mutable, decl: None });
+            place
+        } else {
+            fr.locals.push((name.to_string(), ty));
+            Place::Local(fr.locals.len() - 1)
+        };
+        fr.scopes.last_mut().unwrap().insert(name.to_string(), Var { place, ty, mutable, decl: None });
+        Ok(place)
+    }
+
+    fn lookup(&self, fr: &Frame, name: &str, span: Span) -> R<Var> {
+        for scope in fr.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                if let Place::Local(l) = v.place {
+                    if let Some(&(_, e)) = fr.unchecked.iter().find(|(value, _)| *value == l) {
+                        let error = &fr.locals[e].0;
+                        return fail(format!("'{name}' is only valid after checking '{error}'"), span);
+                    }
+                }
+                return Ok(*v);
+            }
+        }
+        if fr.in_function {
+            if let Some(v) = self.global_names.get(name) {
+                return Ok(*v);
+            }
+        }
+        if self.prog.functions.iter().any(|f| f.name == name) || is_builtin(name) {
+            return fail(format!("functions as values are not supported yet ('{name}')"), span);
+        }
+        fail(format!("undefined variable '{name}'"), span)
+    }
+
+    fn condition(&mut self, fr: &mut Frame, e: &Expr) -> R<TExpr> {
+        let t = self.value(fr, e)?;
+        if t.ty == Type::Optional(&Type::Bool) {
+            return fail("a 'bool?' is not a condition: compare with nil or use '??'", e.span);
+        }
+        if t.ty == Type::Error || matches!(t.ty, Type::Optional(_)) {
+            let span = t.span;
+            return Ok(TExpr { kind: TKind::IsSome(Box::new(t)), ty: Type::Bool, span });
+        }
+        coerce(t, Type::Bool, e.span)
+    }
+
+    /// The errors in `names` are now known to be `nil`: the values that accompany them are valid.
+    fn checked(&self, fr: &mut Frame, names: &[&str]) {
+        for n in names {
+            let found = fr.scopes.iter().rev().find_map(|s| s.get(*n));
+            if let Some(Var { place: Place::Local(e), .. }) = found {
+                let e = *e;
+                fr.unchecked.retain(|(_, error)| *error != e);
+            }
+        }
+    }
+
+    fn let_pair(
+        &mut self,
+        fr: &mut Frame,
+        names: (&str, &str),
+        mutable: bool,
+        init: &Expr,
+        span: Span,
+        out: &mut Vec<TStmt>,
+    ) -> R<()> {
+        let (value, error) = names;
+        if matches!(init.kind, ExprKind::Try(_)) {
+            return fail("'?' already takes the error: write 'const v = f()?'", init.span);
+        }
+        let call = self.expr(fr, init)?;
+        let Type::Fallible(ty) = call.ty else {
+            return fail("two names need a function that returns (T, error)", init.span);
+        };
+        let ty = *ty;
+        if ty == Type::Unit && value != "_" {
+            return fail("this function returns no value: write 'const _, err = ...'", span);
+        }
+        let mut discard = None;
+        let first = if ty == Type::Unit {
+            None
+        } else if value == "_" {
+            fr.locals.push(("$discard".into(), ty));
+            let place = Place::Local(fr.locals.len() - 1);
+            discard = Some(place);
+            Some(place)
+        } else {
+            Some(self.declare(fr, value, ty, mutable, span)?)
+        };
+        let second = if error == "_" {
+            fr.locals.push(("$error".into(), Type::Error));
+            let place = Place::Local(fr.locals.len() - 1);
+            out.push(TStmt::StorePair(first, place, call));
+            out.push(TStmt::Drop { places: vec![place], end: false });
+            place
+        } else {
+            let place = self.declare(fr, error, Type::Error, mutable, span)?;
+            out.push(TStmt::StorePair(first, place, call));
+            place
+        };
+        if let Some(p) = discard {
+            out.push(TStmt::Drop { places: vec![p], end: false });
+        }
+        if ty.is_compound() && !matches!(ty, Type::Optional(_)) && value != "_" {
+            match (first, second) {
+                (Some(Place::Local(v)), Place::Local(e)) if error != "_" => fr.unchecked.push((v, e)),
+                (Some(Place::Local(_)), Place::Local(_)) => {
+                    return fail(format!("'{value}' needs the error to be checked: name it instead of '_'"), span)
+                }
+                _ => return fail("a value that may fail cannot be a variable that functions use", span),
+            }
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, fr: &mut Frame, s: &Stmt, out: &mut Vec<TStmt>) -> R<()> {
+        match &s.kind {
+            StmtKind::Let { name, mutable, ty, init } => {
+                let want = ty.as_ref().map(|t| annotation(t, &self.names)).transpose()?;
+                let promote = want.is_none() && self.promoted.contains(&s.span);
+                let v = match want.or(promote.then_some(Type::String)) {
+                    Some(t) => self.value_as(fr, init, t)?,
+                    None => self.value(fr, init)?,
+                };
+                let mut v = v;
+                if want.is_none() && v.ty == Type::String && matches!(v.kind, TKind::Index(..) | TKind::Field(..)) {
+                    // a global may be replaced by a call: copy it instead of viewing it
+                    if global_root(&v) {
+                        v = owned(v);
+                    } else {
+                        v.ty = Type::Str;
+                    }
+                }
+                let vty = want.unwrap_or(v.ty);
+                let place = self.declare(fr, name, vty, *mutable, s.span)?;
+                if matches!((vty, place), (Type::Ref(..), Place::Global(_))) {
+                    return fail("a reference cannot be a variable that functions use", s.span);
+                }
+                if want.is_none() && *mutable {
+                    let var = fr.scopes.last_mut().unwrap().get_mut(name).unwrap();
+                    var.decl = Some(s.span);
+                    if let Some(g) = self.global_names.get_mut(name) {
+                        g.decl = Some(s.span);
+                    }
+                }
+                out.push(TStmt::Store(place, v));
+            }
+            StmtKind::Spawn(e) => {
+                let call = self.spawn(fr, e)?;
+                out.push(TStmt::Spawn(call));
+            }
+            StmtKind::Send { channel, value } => {
+                let (c, element) = self.channel(fr, channel)?;
+                let v = self.message(fr, value, element)?;
+                out.push(TStmt::Send(c, v));
+            }
+            StmtKind::Select { cases, default } => self.select(fr, cases, default.as_ref(), out)?,
+            StmtKind::LetPair { value, error, mutable, init } => {
+                self.let_pair(fr, (value, error), *mutable, init, s.span, out)?
+            }
+            StmtKind::ReturnPair(first, second) => {
+                if !fr.in_function {
+                    return fail("'main' returns no value", s.span);
+                }
+                if !fr.fallible {
+                    return fail("this function does not return (T, error)", s.span);
+                }
+                let v = match (&first.kind, fr.declared_ret) {
+                    (ExprKind::Nil, _) => None,
+                    (_, Some(want)) => Some(self.value_as(fr, first, want)?),
+                    (_, None) => Some(self.value(fr, first)?),
+                };
+                let err = self.value_as(fr, second, Type::Error)?;
+                if let Some(v) = &v {
+                    fr.returns.push((v.ty, s.span));
+                }
+                out.push(TStmt::ReturnPair(v, err, scoped(fr, 0)));
+            }
+            StmtKind::Assign { name, op, value } => {
+                let var = self.lookup(fr, name, s.span)?;
+                if let Place::Local(l) = var.place {
+                    if fr.unchecked.iter().any(|&(_, e)| e == l) {
+                        return fail(format!("cannot assign to '{name}' before checking it"), s.span);
+                    }
+                }
+                if !var.mutable {
+                    return fail(format!("cannot assign to the constant '{name}'"), s.span);
+                }
+                if var.ty.is_compound() && matches!(var.place, Place::Global(_)) {
+                    return fail("a struct or list that functions use cannot be replaced", s.span);
+                }
+                if let Type::Ref(..) = var.ty {
+                    return fail(format!("a reference cannot be reassigned; write *{name} to change the target"), s.span);
+                }
+                let may_promote = var.ty == Type::Str && var.decl.is_some();
+                let v = match op {
+                    Some(op) => {
+                        let lhs = self.value(fr, &Expr { kind: ExprKind::Var(name.clone()), span: s.span })?;
+                        let rhs = self.adopt(fr, value, lhs.ty)?;
+                        self.binary(*op, lhs, rhs, s.span)?
+                    }
+                    None if may_promote => self.value(fr, value)?,
+                    None => self.value_as(fr, value, var.ty)?,
+                };
+                // a new value that is not `T?` leaves the variable checked
+                if let (Type::Optional(_), Place::Local(l)) = (var.ty, var.place) {
+                    let some = !matches!(v.kind, TKind::Nil) && !matches!(v.ty, Type::Optional(_));
+                    let wrapped = matches!(v.kind, TKind::Some(_));
+                    if some || wrapped {
+                        fr.narrowed.insert(l);
+                    } else {
+                        fr.narrowed.remove(&l);
+                    }
+                }
+                if may_promote && v.ty == Type::String {
+                    let decl = var.decl.unwrap();
+                    if !self.promoted.contains(&decl) {
+                        self.promoted.push(decl);
+                    }
+                    out.push(TStmt::Assign(var.place, v));
+                } else {
+                    out.push(TStmt::Assign(var.place, coerce(v, var.ty, value.span)?));
+                }
+            }
+            StmtKind::AssignField { object, field, op, value } => {
+                self.writable(fr, object)?;
+                let obj = self.value(fr, object)?;
+                let (obj, id) = self.as_struct(obj, object.span)?;
+                let (index, want) = self.field(id, field, s.span)?;
+                let v = match op {
+                    Some(op) => {
+                        let lhs = TExpr { kind: TKind::Field(Box::new(obj.clone()), index), ty: want, span: s.span };
+                        let rhs = self.adopt(fr, value, want)?;
+                        self.binary(*op, lhs, rhs, s.span)?
+                    }
+                    None => self.value_as(fr, value, want)?,
+                };
+                out.push(TStmt::SetField(obj, index, coerce(v, want, value.span)?));
+            }
+            StmtKind::AssignIndex { object, index, op, value } => {
+                self.writable(fr, object)?;
+                let obj = self.value(fr, object)?;
+                let (obj, key, want) = self.as_indexable(obj, object.span)?;
+                let mut at = self.value_as(fr, index, key)?;
+                let v = match op {
+                    Some(op) => {
+                        // the index is evaluated only once; names and literals can be repeated
+                        let span = s.span;
+                        if !matches!(index.kind, ExprKind::Var(_) | ExprKind::Str(_) | ExprKind::Int(_)) {
+                            if at.ty == Type::String {
+                                return fail("bind the key to a variable first", index.span);
+                            }
+                            let ty = at.ty;
+                            let slot = Place::Local(fr.locals.len());
+                            fr.locals.push(("$idx".into(), ty));
+                            out.push(TStmt::Store(slot, at));
+                            at = TExpr { kind: TKind::Load(slot), ty, span };
+                        }
+                        let kind = TKind::Index(Box::new(obj.clone()), Box::new(at.clone()));
+                        let lhs = TExpr { kind, ty: want, span };
+                        let rhs = self.adopt(fr, value, want)?;
+                        self.binary(*op, lhs, rhs, span)?
+                    }
+                    None => self.value_as(fr, value, want)?,
+                };
+                out.push(TStmt::SetIndex(obj, at, coerce(v, want, value.span)?));
+            }
+            StmtKind::ForIn { index, var, list, body } => {
+                self.widen(fr, body);
+                let before = fr.narrowed.clone();
+                self.for_in(fr, index.as_deref(), var, list, body, s.span, out)?;
+                fr.narrowed = before;
+            }
+            StmtKind::AssignThrough { target, op, value } => {
+                let ptr = self.value(fr, target)?;
+                let to = self.pointee(fr, &ptr, true, target.span)?;
+                let v = match op {
+                    Some(op) => {
+                        if !matches!(ptr.kind, TKind::Load(_)) {
+                            return fail("compound assignment needs '*name'", target.span);
+                        }
+                        let lhs = TExpr { kind: TKind::Deref(Box::new(ptr.clone())), ty: to, span: s.span };
+                        let rhs = self.adopt(fr, value, to)?;
+                        self.binary(*op, lhs, rhs, s.span)?
+                    }
+                    None => self.value_as(fr, value, to)?,
+                };
+                out.push(TStmt::Poke(ptr, coerce(v, to, value.span)?));
+            }
+            StmtKind::Unsafe(b) => {
+                fr.unsafe_depth += 1;
+                let b = self.block(fr, b);
+                fr.unsafe_depth -= 1;
+                out.extend(b?);
+            }
+            StmtKind::Expr(e) => match &e.kind {
+                ExprKind::Call(n, args) if n == "close" && !self.prog.functions.iter().any(|f| f.name == "close") => {
+                    let [channel] = args.as_slice() else { return fail("'close' takes the channel", e.span) };
+                    let (c, _) = self.channel(fr, channel)?;
+                    out.push(TStmt::Expr(TExpr { kind: TKind::Close(Box::new(c)), ty: Type::Unit, span: e.span }));
+                }
+                ExprKind::Call(n, args) if n == "print" => {
+                    let args = args.iter().map(|a| self.value(fr, a)).collect::<R<Vec<_>>>()?;
+                    fn printable(t: Type) -> bool {
+                        match t {
+                            Type::Ref(..) | Type::Ptr(..) | Type::Struct(..) | Type::Chan(_) => false,
+                            Type::Map(_, v) => printable(*v),
+                            Type::Optional(t) => printable(*t),
+                            t => t.element().map_or(true, printable),
+                        }
+                    }
+                    let opaque = |a: &&TExpr| !printable(a.ty);
+                    if let Some(a) = args.iter().find(opaque) {
+                        return fail(format!("cannot print a {}: print its fields or '*r'", a.ty.name()), a.span);
+                    }
+                    out.push(TStmt::Print(args));
+                }
+                _ => {
+                    let t = self.expr(fr, e)?;
+                    not_fallible(&t)?;
+                    out.push(TStmt::Expr(t));
+                }
+            },
+            StmtKind::If { cond, then, els } => {
+                let c = self.condition(fr, cond)?;
+                let (mut yes, mut no) = (Vec::new(), Vec::new());
+                known_nil(cond, true, &mut yes);
+                known_nil(cond, false, &mut no);
+                let (mut some_yes, mut some_no) = (Vec::new(), Vec::new());
+                known_some(cond, true, &mut some_yes);
+                known_some(cond, false, &mut some_no);
+                let before = fr.unchecked.clone();
+                let narrowed = fr.narrowed.clone();
+                self.checked(fr, &yes);
+                self.narrow(fr, &some_yes);
+                let a = self.block(fr, then)?;
+                let after_then = std::mem::replace(&mut fr.narrowed, narrowed);
+                fr.unchecked = before.clone();
+                self.checked(fr, &no);
+                self.narrow(fr, &some_no);
+                let b = self.block(fr, els)?;
+                fr.unchecked = before;
+                // what is known after the `if` is what the branches that continue guarantee
+                if always_exits(els) {
+                    fr.narrowed = after_then;
+                } else if !always_exits(then) {
+                    fr.narrowed.retain(|l| after_then.contains(l));
+                }
+                if always_exits(then) {
+                    self.checked(fr, &no);
+                }
+                if always_exits(els) {
+                    self.checked(fr, &yes);
+                }
+                out.push(TStmt::If(c, a, b));
+            }
+            StmtKind::While { cond, body } => {
+                self.widen(fr, body);
+                let c = self.condition(fr, cond)?;
+                let before = fr.narrowed.clone();
+                let mut names = Vec::new();
+                known_some(cond, true, &mut names);
+                self.narrow(fr, &names);
+                fr.loops.push(fr.scopes.len());
+                let checked = self.block(fr, body)?;
+                fr.loops.pop();
+                fr.narrowed = before;
+                let body = checked;
+                out.push(TStmt::Loop { cond: Some(c), body, step: Vec::new() });
+            }
+            StmtKind::Loop { body } => {
+                self.widen(fr, body);
+                let before = fr.narrowed.clone();
+                fr.loops.push(fr.scopes.len());
+                let checked = self.block(fr, body)?;
+                fr.loops.pop();
+                fr.narrowed = before;
+                let body = checked;
+                out.push(TStmt::Loop { cond: None, body, step: Vec::new() });
+            }
+            StmtKind::For { var, start, end, body } => {
+                self.widen(fr, body);
+                let (a, b) = self.operands(fr, start, end)?;
+                let ity = if a.ty == Type::Unknown { b.ty } else { a.ty };
+                let ity = if ity == Type::Unknown { Type::Int } else { ity };
+                if !ity.is_int() {
+                    return fail(format!("a range needs integers, got {}", ity.name()), start.span);
+                }
+                let a = coerce(a, ity, start.span)?;
+                let b = coerce(b, ity, end.span)?;
+                // the counter and the limit are hidden: assigning to `var` does not change the iteration
+                let hidden = |fr: &mut Frame, n: &str| {
+                    fr.locals.push((n.to_string(), ity));
+                    Place::Local(fr.locals.len() - 1)
+                };
+                let counter = hidden(fr, "$for");
+                let limit = hidden(fr, "$end");
+                out.push(TStmt::Store(counter, a));
+                out.push(TStmt::Store(limit, b));
+                let span = s.span;
+                let load = |p| TExpr { kind: TKind::Load(p), ty: ity, span };
+                let cond = TExpr {
+                    kind: TKind::Binary(BinOp::Lt, Box::new(load(counter)), Box::new(load(limit))),
+                    ty: Type::Bool,
+                    span,
+                };
+                let one = TExpr { kind: TKind::Int(1), ty: ity, span };
+                let next = TExpr {
+                    kind: TKind::Binary(BinOp::Add, Box::new(load(counter)), Box::new(one)),
+                    ty: ity,
+                    span,
+                };
+                fr.scopes.push(HashMap::new());
+                let mut inner = Vec::new();
+                if var != "_" {
+                    fr.locals.push((var.clone(), ity));
+                    let place = Place::Local(fr.locals.len() - 1);
+                    fr.scopes.last_mut().unwrap().insert(var.clone(), Var { place, ty: ity, mutable: false, decl: None });
+                    inner.push(TStmt::Store(place, load(counter)));
+                }
+                // the loop variable belongs to each iteration
+                fr.loops.push(fr.scopes.len() - 1);
+                let end = scoped(fr, fr.scopes.len() - 1);
+                let rest = self.block(fr, body);
+                fr.loops.pop();
+                fr.scopes.pop();
+                inner.extend(rest?);
+                if !end.is_empty() {
+                    inner.push(TStmt::Drop { places: end, end: true });
+                }
+                out.push(TStmt::Loop { cond: Some(cond), body: inner, step: vec![TStmt::Store(counter, next)] });
+            }
+            StmtKind::Block(b) => {
+                let b = self.block(fr, b)?;
+                out.extend(b);
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                let Some(&depth) = fr.loops.last() else {
+                    return fail("'break' and 'continue' are only valid inside a loop", s.span);
+                };
+                let places = scoped(fr, depth);
+                if !places.is_empty() {
+                    out.push(TStmt::Drop { places, end: false });
+                }
+                out.push(if matches!(s.kind, StmtKind::Break) { TStmt::Break } else { TStmt::Continue });
+            }
+            StmtKind::Return(e) => {
+                if !fr.in_function {
+                    // the only statements outside a function are the body of `main`
+                    if let Some(e) = e {
+                        return fail("'main' returns no value", e.span);
+                    }
+                    out.push(TStmt::Return(None, scoped(fr, 0)));
+                    return Ok(());
+                }
+                if fr.fallible {
+                    return fail("this function returns (T, error): write 'return value, nil'", s.span);
+                }
+                let v = match (e, fr.declared_ret) {
+                    (Some(e), Some(want)) => Some(self.value_as(fr, e, want)?),
+                    // `return nil` without an annotated type: the function returns `T?`
+                    (Some(e), None) if matches!(e.kind, ExprKind::Nil) => {
+                        let ty = Type::Optional(&Type::Unknown);
+                        Some(TExpr { kind: TKind::Nil, ty, span: e.span })
+                    }
+                    (Some(e), None) => Some(self.value(fr, e)?),
+                    (None, _) => None,
+                };
+                let t = v.as_ref().map_or(Type::Unit, |v| v.ty);
+                if let Some(want) = fr.declared_ret {
+                    if t == Type::Unit {
+                        return fail(format!("expected a return value of type {}", want.name()), s.span);
+                    }
+                    out.push(TStmt::Return(v.map(|v| coerce(v, want, s.span)).transpose()?, scoped(fr, 0)));
+                } else {
+                    out.push(TStmt::Return(v, scoped(fr, 0)));
+                }
+                fr.returns.push((t, s.span));
+            }
+        }
+        Ok(())
+    }
+
+    /// Expression whose type is required by the context: literals adopt it.
+    fn value_as(&mut self, fr: &mut Frame, e: &Expr, want: Type) -> R<TExpr> {
+        use BinOp::*;
+        if let Type::Optional(inner) = want {
+            match &e.kind {
+                ExprKind::Nil => return Ok(TExpr { kind: TKind::Nil, ty: want, span: e.span }),
+                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Neg(_) => {
+                    let v = self.value_as(fr, e, *inner)?;
+                    return coerce(v, want, e.span);
+                }
+                ExprKind::Ternary(..) => {}
+                _ => {
+                    let v = self.value(fr, e)?;
+                    return coerce(v, want, e.span);
+                }
+            }
+        }
+        match &e.kind {
+            ExprKind::MakeChan(None, capacity) if matches!(want, Type::Chan(_)) => {
+                self.make_chan(fr, want, capacity.as_deref(), e.span)
+            }
+            ExprKind::Int(v) if want.is_int() => int_literal(*v as i128, want, e.span),
+            ExprKind::Neg(a) if want.is_int() && matches!(a.kind, ExprKind::Int(_)) => {
+                let ExprKind::Int(v) = a.kind else { unreachable!() };
+                int_literal(-(v as i128), want, e.span)
+            }
+            ExprKind::Float(v) if want == Type::F32 => Ok(TExpr { kind: TKind::Float(*v as f32 as f64), ty: want, span: e.span }),
+            ExprKind::Neg(a) if want == Type::F32 && matches!(a.kind, ExprKind::Float(_)) => {
+                let ExprKind::Float(v) = a.kind else { unreachable!() };
+                Ok(TExpr { kind: TKind::Float(-v as f32 as f64), ty: want, span: e.span })
+            }
+            // as in Fogu there is no character literal: a one-character string serves
+            ExprKind::Str(s) if want == Type::Char && s.chars().count() == 1 => {
+                let c = s.chars().next().unwrap() as i64;
+                Ok(TExpr { kind: TKind::Int(c), ty: Type::Char, span: e.span })
+            }
+            ExprKind::List(items) if want.element().is_some() => {
+                let elem = want.element().unwrap();
+                if let Type::Array(_, n) = want {
+                    if items.len() != n as usize {
+                        return fail(format!("expected {n} elements, got {}", items.len()), e.span);
+                    }
+                }
+                let items = items.iter().map(|i| self.value_as(fr, i, elem)).collect::<R<Vec<_>>>()?;
+                Ok(TExpr { kind: TKind::ListNew(items), ty: want, span: e.span })
+            }
+            ExprKind::Map(entries) if matches!(want, Type::Map(..)) => {
+                let Type::Map(k, v) = want else { unreachable!() };
+                let key = if *k == Type::String { Type::Str } else { *k };
+                let mut items = Vec::new();
+                for (a, b) in entries {
+                    items.push((self.value_as(fr, a, key)?, self.value_as(fr, b, *v)?));
+                }
+                Ok(TExpr { kind: TKind::MapNew(items), ty: want, span: e.span })
+            }
+            ExprKind::Nil if matches!(want, Type::Ptr(..)) => Ok(TExpr { kind: TKind::Int(0), ty: want, span: e.span }),
+            ExprKind::Str(_) if want == Type::String => Ok(owned(self.value(fr, e)?)),
+            ExprKind::Nil if want == Type::Error => Ok(TExpr { kind: TKind::Nil, ty: want, span: e.span }),
+            ExprKind::Binary(op @ (Add | Sub | Mul | Div | Rem | Pow), a, b) if want.is_number() => {
+                let a = self.value_as(fr, a, want)?;
+                let b = self.value_as(fr, b, want)?;
+                self.binary(*op, a, b, e.span)
+            }
+            ExprKind::Ternary(c, a, b) => {
+                let c = self.condition(fr, c)?;
+                let a = self.value_as(fr, a, want)?;
+                let b = self.value_as(fr, b, want)?;
+                let ty = if a.ty == Type::String || b.ty == Type::String { Type::String } else { want };
+                // a `String` result has to be owned on both sides
+                let own = |v: TExpr| if ty == Type::String && v.ty == Type::Str { owned(v) } else { v };
+                let (a, b) = (own(a), own(b));
+                Ok(TExpr { kind: TKind::Ternary(Box::new(c), Box::new(a), Box::new(b)), ty, span: e.span })
+            }
+            _ => {
+                let v = self.value(fr, e)?;
+                coerce(v, want, e.span)
+            }
+        }
+    }
+
+    /// Two operands: a literal adopts the type of the other side.
+    fn operands(&mut self, fr: &mut Frame, a: &Expr, b: &Expr) -> R<(TExpr, TExpr)> {
+        if is_literal(a) && !is_literal(b) {
+            let y = self.value(fr, b)?;
+            let x = self.adopt(fr, a, y.ty)?;
+            return Ok((x, y));
+        }
+        let x = self.value(fr, a)?;
+        let y = if is_literal(b) { self.adopt(fr, b, x.ty)? } else { self.value(fr, b)? };
+        Ok((x, y))
+    }
+
+    /// The literal `e` as `ty`, if it is a constant of that kind; otherwise with its own type.
+    fn adopt(&mut self, fr: &mut Frame, e: &Expr, ty: Type) -> R<TExpr> {
+        let number = matches!(e.kind, ExprKind::Int(_))
+            || matches!(&e.kind, ExprKind::Neg(a) if matches!(a.kind, ExprKind::Int(_)));
+        let float = matches!(e.kind, ExprKind::Float(_) | ExprKind::Neg(_)) && !number;
+        let text = matches!(e.kind, ExprKind::Str(_));
+        let nil = matches!(e.kind, ExprKind::Nil) && matches!(ty, Type::Ptr(..) | Type::Error | Type::Optional(_));
+        if nil || (number && ty.is_int()) || (float && ty == Type::F32) || (text && ty == Type::Char) {
+            self.value_as(fr, e, ty)
+        } else {
+            self.value(fr, e)
+        }
+    }
+
+    /// Expression that has to produce a value.
+    /// Like `value`, but an already checked variable keeps the type `T?`.
+    fn raw(&mut self, fr: &mut Frame, e: &Expr) -> R<TExpr> {
+        let narrowed = std::mem::take(&mut fr.narrowed);
+        let r = self.value(fr, e);
+        fr.narrowed = narrowed;
+        r
+    }
+
+    /// From now on the variables in `names` are known not to be `nil`.
+    fn narrow(&self, fr: &mut Frame, names: &[&str]) {
+        for n in names {
+            let found = fr.scopes.iter().rev().find_map(|s| s.get(*n));
+            if let Some(Var { place: Place::Local(l), ty, .. }) = found {
+                if matches!(ty.inner_ref(), Type::Optional(_)) {
+                    fr.narrowed.insert(*l);
+                }
+            }
+        }
+    }
+
+    /// Before a loop (and after it) nothing is known about the variables it changes.
+    fn widen(&self, fr: &mut Frame, body: &[Stmt]) {
+        let mut names = HashSet::new();
+        assigned(body, &mut names);
+        for n in &names {
+            if let Some(Var { place: Place::Local(l), .. }) = fr.scopes.iter().rev().find_map(|s| s.get(n.as_str())) {
+                fr.narrowed.remove(l);
+            }
+        }
+    }
+
+    fn make_chan(&mut self, fr: &mut Frame, ty: Type, capacity: Option<&Expr>, span: Span) -> R<TExpr> {
+        let capacity = match capacity {
+            Some(e) => self.value_as(fr, e, Type::Int)?,
+            None => TExpr { kind: TKind::Int(0), ty: Type::Int, span },
+        };
+        Ok(TExpr { kind: TKind::MakeChan(Box::new(capacity)), ty, span })
+    }
+
+    /// The channel and the type of its values.
+    fn channel(&mut self, fr: &mut Frame, e: &Expr) -> R<(TExpr, Type)> {
+        let c = self.value(fr, e)?;
+        match c.ty {
+            Type::Chan(t) => Ok((c, *t)),
+            t => fail(format!("expected a channel, got {}", t.name()), e.span),
+        }
+    }
+
+    /// What is sent: never `nil`, which is the sign of a closed channel.
+    fn message(&mut self, fr: &mut Frame, e: &Expr, element: Type) -> R<TExpr> {
+        let v = self.value_as(fr, e, element)?;
+        let span = v.span;
+        Ok(TExpr { kind: TKind::Some(Box::new(v)), ty: Type::Optional(intern(element)), span })
+    }
+
+    /// Duration in nanoseconds; an integer counts milliseconds, as in Fogu.
+    fn duration(&mut self, fr: &mut Frame, e: &Expr) -> R<TExpr> {
+        let span = e.span;
+        if let ExprKind::Duration(ns) = e.kind {
+            let ns = i64::try_from(ns).map_err(|_| Diagnostic::new("duration is too long", span))?;
+            return Ok(TExpr { kind: TKind::Int(ns), ty: Type::Int, span });
+        }
+        let ms = self.value_as(fr, e, Type::Int)?;
+        let million = TExpr { kind: TKind::Int(1_000_000), ty: Type::Int, span };
+        Ok(TExpr { kind: TKind::Binary(BinOp::Mul, Box::new(ms), Box::new(million)), ty: Type::Int, span })
+    }
+
+    fn spawn(&mut self, fr: &mut Frame, e: &Expr) -> R<TExpr> {
+        let ExprKind::Call(name, args) = &e.kind else {
+            return fail("'be' launches a function call: be f(...)", e.span);
+        };
+        let Some(idx) = self.prog.functions.iter().position(|f| f.name == *name) else {
+            return fail(format!("'be' needs a function of the program, not '{name}'"), e.span);
+        };
+        let f = self.prog.functions[idx].clone();
+        if f.params.len() != args.len() {
+            return fail(format!("'{name}' takes {} argument(s), got {}", f.params.len(), args.len()), e.span);
+        }
+        // a task does not borrow: it receives copies or becomes the owner of the values
+        let mut values = Vec::new();
+        let mut types = Vec::new();
+        for (p, a) in f.params.iter().zip(args) {
+            let v = match &p.ty {
+                Some(t) => {
+                    let want = annotation(t, &self.names)?;
+                    if matches!(want, Type::Ref(..) | Type::Str | Type::Ptr(..)) {
+                        return fail(format!("a task cannot take {}: it would borrow from its creator", want.name()), a.span);
+                    }
+                    self.value_as(fr, a, want)?
+                }
+                None => {
+                    let v = self.value(fr, a)?;
+                    if v.ty == Type::Str { owned(v) } else { v }
+                }
+            };
+            if matches!(v.ty, Type::Ref(..) | Type::Ptr(..)) {
+                return fail(format!("a task cannot take {}: it would borrow from its creator", v.ty.name()), a.span);
+            }
+            types.push(v.ty);
+            values.push(v);
+        }
+        let (id, ret) = self.instantiate(idx, types, e.span)?;
+        if matches!(ret, Type::Fallible(_)) {
+            return fail(format!("the error of '{name}' would be lost: handle it in the task and send the result on a channel"), e.span);
+        }
+        Ok(TExpr { kind: TKind::Call(id, values), ty: ret, span: e.span })
+    }
+
+    fn select(
+        &mut self,
+        fr: &mut Frame,
+        cases: &[SelectCase],
+        default: Option<&Vec<Stmt>>,
+        out: &mut Vec<TStmt>,
+    ) -> R<()> {
+        for case in cases {
+            self.widen(fr, &case.body);
+        }
+        if let Some(body) = default {
+            self.widen(fr, body);
+        }
+        let (narrowed, unchecked) = (fr.narrowed.clone(), fr.unchecked.clone());
+        let mut typed = Vec::new();
+        for case in cases {
+            let span = case.span;
+            fr.scopes.push(HashMap::new());
+            let op = match &case.op {
+                SelectOp::Receive { var, channel } => {
+                    let (c, element) = self.channel(fr, channel)?;
+                    let ty = Type::Optional(intern(element));
+                    let name = var.as_deref().filter(|n| *n != "_").unwrap_or("$received");
+                    fr.locals.push((name.to_string(), ty));
+                    let place = Place::Local(fr.locals.len() - 1);
+                    fr.scopes.last_mut().unwrap().insert(name.to_string(), Var { place, ty, mutable: false, decl: None });
+                    TOp::Receive(c, place)
+                }
+                SelectOp::Send { channel, value } => {
+                    let (c, element) = self.channel(fr, channel)?;
+                    TOp::Send(c, self.message(fr, value, element)?)
+                }
+                SelectOp::Timeout(d) => TOp::Timeout(self.duration(fr, d)?),
+            };
+            let body = self.stmts(fr, &case.body).map(|mut body| {
+                let places = scoped(fr, fr.scopes.len() - 1);
+                if !places.is_empty() {
+                    body.push(TStmt::Drop { places, end: true });
+                }
+                (body, span)
+            });
+            fr.scopes.pop();
+            typed.push(TCase { op, body: body?.0 });
+            fr.narrowed = narrowed.clone();
+            fr.unchecked = unchecked.clone();
+        }
+        let default = default.map(|b| self.block(fr, b)).transpose()?;
+        fr.narrowed = narrowed;
+        fr.unchecked = unchecked;
+        out.push(TStmt::Select { cases: typed, default });
+        Ok(())
+    }
+
+    fn coalesce(&mut self, fr: &mut Frame, a: &Expr, b: &Expr, span: Span) -> R<TExpr> {
+        let x = self.raw(fr, a)?;
+        let Type::Optional(inner) = x.ty else {
+            return fail(format!("'??' needs a value that may be nil on the left, got {}", x.ty.name()), a.span);
+        };
+        let inner = *inner;
+        let literal = matches!(
+            b.kind,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Neg(_)
+        );
+        let y = if literal || matches!(b.kind, ExprKind::Nil) {
+            self.value_as(fr, b, if matches!(b.kind, ExprKind::Nil) { x.ty } else { inner })?
+        } else {
+            self.value(fr, b)?
+        };
+        let ty = if y.ty == x.ty { x.ty } else { inner };
+        let y = coerce(y, ty, b.span)?;
+        // text from a variable is copied: the result always has the same owner
+        let text = |v: TExpr| match v.ty.inner() {
+            Type::String if is_place(&v) && v.ty == Type::String => owned(v),
+            Type::String if is_place(&v) => TExpr { span, ty: v.ty, kind: TKind::CloneOpt(Box::new(v)) },
+            _ => v,
+        };
+        let (x, y) = (text(x), text(y));
+        Ok(TExpr { kind: TKind::Coalesce(Box::new(x), Box::new(y)), ty, span })
+    }
+
+    fn value(&mut self, fr: &mut Frame, e: &Expr) -> R<TExpr> {
+        let t = self.expr(fr, e)?;
+        // a channel is shared: each read is one more reference
+        if matches!(t.ty, Type::Chan(_)) && is_place(&t) {
+            let (ty, span) = (t.ty, t.span);
+            return Ok(TExpr { kind: TKind::CloneOpt(Box::new(t)), ty, span });
+        }
+        // a copyable `T?` is read as a copy; the text of a global too
+        if let Type::Optional(inner) = t.ty {
+            if is_place(&t) && (!inner.is_owned() || (*inner == Type::String && global_root(&t))) {
+                let (ty, span) = (t.ty, t.span);
+                return Ok(TExpr { kind: TKind::CloneOpt(Box::new(t)), ty, span });
+            }
+        }
+        if t.ty == Type::Unit {
+            return fail("this call returns no value", e.span);
+        }
+        not_fallible(&t)?;
+        Ok(t)
+    }
+
+    fn binary(&mut self, op: BinOp, a: TExpr, b: TExpr, span: Span) -> R<TExpr> {
+        use BinOp::*;
+        use Type::*;
+        let mismatch = || {
+            fail(
+                format!("operator '{}' not applicable between '{}' and '{}'", op.symbol(), a.ty.name(), b.ty.name()),
+                span,
+            )
+        };
+        if matches!(a.ty, Optional(_)) || matches!(b.ty, Optional(_)) {
+            let other = match (&a.kind, &b.kind) {
+                (TKind::Nil, _) => b,
+                (_, TKind::Nil) => a,
+                _ => return fail("a value that may be nil can only be compared with nil: check it or use '??'", span),
+            };
+            if !matches!(op, Eq | Ne) {
+                return fail("a value that may be nil can only be compared with nil: check it or use '??'", span);
+            }
+            let some = TExpr { kind: TKind::IsSome(Box::new(other)), ty: Bool, span };
+            return Ok(match op {
+                Ne => some,
+                _ => TExpr { kind: TKind::Not(Box::new(some)), ty: Bool, span },
+            });
+        }
+        if a.ty == Error || b.ty == Error {
+            let other = match (&a.kind, &b.kind) {
+                (TKind::Nil, _) => b,
+                (_, TKind::Nil) => a,
+                _ => return fail("an error can only be compared with nil", span),
+            };
+            if !matches!(op, Eq | Ne) || other.ty != Error {
+                return fail("an error can only be compared with nil", span);
+            }
+            let some = TExpr { kind: TKind::IsSome(Box::new(other)), ty: Bool, span };
+            return Ok(match op {
+                Ne => some,
+                _ => TExpr { kind: TKind::Not(Box::new(some)), ty: Bool, span },
+            });
+        }
+        if matches!(a.ty, Type::Chan(_)) || matches!(b.ty, Type::Chan(_)) {
+            return mismatch();
+        }
+        if matches!(a.ty, Type::Ref(..)) || matches!(b.ty, Type::Ref(..)) {
+            return mismatch_refs(op, a.ty, b.ty, span);
+        }
+        if let (Type::Ptr(_, x), Type::Ptr(_, y)) = (a.ty, b.ty) {
+            if x == y && matches!(op, Eq | Ne) {
+                return Ok(TExpr { kind: TKind::Binary(op, Box::new(a), Box::new(b)), ty: Bool, span });
+            }
+        }
+        if matches!(a.ty, Type::Ptr(..)) || matches!(b.ty, Type::Ptr(..)) {
+            return fail(format!("operator '{}' not applicable between '{}' and '{}'", op.symbol(), a.ty.name(), b.ty.name()), span);
+        }
+        if a.ty.is_text() && b.ty.is_text() {
+            let ty = match op {
+                Add => Type::String,
+                Eq | Ne | Lt | Le | Gt | Ge => Bool,
+                _ => return mismatch(),
+            };
+            return Ok(TExpr { kind: TKind::Binary(op, Box::new(a), Box::new(b)), ty, span });
+        }
+        let common = match (a.ty, b.ty) {
+            (x, y) if x == y => x,
+            (Unknown, y) => y,
+            (x, Unknown) => x,
+            (x, y) if (x.is_number() || x == Char) && (y.is_number() || y == Char) => {
+                return Err(Diagnostic::new(
+                    format!("operator '{}' not applicable between '{}' and '{}'", op.symbol(), x.name(), y.name()),
+                    span,
+                )
+                .with_note("there are no implicit number conversions: convert one side, e.g. int(x) or u8(x)"));
+            }
+            _ => return mismatch(),
+        };
+        let (ok, result) = match op {
+            Add => (common.is_number() || common.is_text(), if common.is_text() { String } else { common }),
+            Sub | Mul | Div | Rem | Pow => (common.is_number(), common),
+            Lt | Le | Gt | Ge => (common.is_number() || common.is_text() || common == Char, Bool),
+            Eq | Ne => (!common.is_compound(), Bool),
+            And | Or => (common == Bool, Bool),
+            Coalesce => unreachable!("'??' is checked apart"),
+        };
+        if !ok && common != Unknown {
+            return mismatch();
+        }
+        let a = coerce(a, common, span)?;
+        let b = coerce(b, common, span)?;
+        Ok(TExpr { kind: TKind::Binary(op, Box::new(a), Box::new(b)), ty: result, span })
+    }
+
+    /// Type pointed to by `p`; writing requires `mut`, and pointers require `unsafe`.
+    fn pointee(&mut self, fr: &Frame, p: &TExpr, write: bool, span: Span) -> R<Type> {
+        let (mutable, to, raw) = match p.ty {
+            Type::Ref(m, t) => (m, *t, false),
+            Type::Ptr(m, t) => (m, *t, true),
+            Type::Unknown => return Ok(Type::Unknown),
+            t => return fail(format!("'*' needs a reference or a pointer, got {}", t.name()), span),
+        };
+        if raw && fr.unsafe_depth == 0 {
+            return fail("dereferencing a raw pointer is only allowed inside 'unsafe { }'", span);
+        }
+        if write && !mutable {
+            return fail(format!("cannot assign through {}", p.ty.name()), span);
+        }
+        Ok(to)
+    }
+
+    /// Object of a field or method access; a reference is followed.
+    fn as_struct(&self, e: TExpr, span: Span) -> R<(TExpr, u32)> {
+        match e.ty {
+            Type::Struct(id, _) if is_place(&e) => Ok((e, id)),
+            Type::Struct(..) => fail("bind the new struct to a variable before using it", span),
+            Type::Optional(_) => fail("this value may be nil: check it with 'if x != nil' first", span),
+            Type::Ref(_, t) => match *t {
+                Type::Struct(id, _) => {
+                    let ty = *t;
+                    Ok((TExpr { kind: TKind::Deref(Box::new(e)), ty, span }, id))
+                }
+                other => fail(format!("{} has no fields or methods", other.name()), span),
+            },
+            t => fail(format!("{} has no fields or methods yet", t.name()), span),
+        }
+    }
+
+    /// List or array (following a reference) and the type of the elements.
+    fn as_list(&self, e: TExpr, span: Span) -> R<(TExpr, Type)> {
+        let e = match e.ty {
+            Type::Ref(_, t) if t.element().is_some() => {
+                let ty = *t;
+                TExpr { kind: TKind::Deref(Box::new(e)), ty, span }
+            }
+            _ => e,
+        };
+        match e.ty.element() {
+            Some(t) if is_place(&e) => Ok((e, t)),
+            Some(_) => fail("bind the new list to a variable before using it", span),
+            None => fail(format!("{} cannot be indexed", e.ty.name()), span),
+        }
+    }
+
+    /// List, array or map: the object, the type required of the index and that of the values.
+    fn as_indexable(&self, e: TExpr, span: Span) -> R<(TExpr, Type, Type)> {
+        let target = match e.ty {
+            Type::Ref(_, t) => *t,
+            t => t,
+        };
+        if let Type::Map(k, v) = target {
+            let e = self.follow(e);
+            if !is_place(&e) {
+                return fail("bind the new map to a variable before using it", span);
+            }
+            // a lookup only borrows the key
+            let key = if *k == Type::String { Type::Str } else { *k };
+            return Ok((e, key, *v));
+        }
+        let (e, t) = self.as_list(e, span)?;
+        Ok((e, Type::Int, t))
+    }
+
+    /// Follows a reference.
+    fn follow(&self, e: TExpr) -> TExpr {
+        match e.ty {
+            Type::Ref(_, t) => {
+                let span = e.span;
+                TExpr { kind: TKind::Deref(Box::new(e)), ty: *t, span }
+            }
+            _ => e,
+        }
+    }
+
+    fn map_method(&mut self, fr: &mut Frame, object: &Expr, obj: TExpr, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
+        let ty = obj.ty;
+        let (obj, key, value) = self.as_indexable(obj, object.span)?;
+        let Type::Map(k, _) = obj.ty else { unreachable!() };
+        let want = match name {
+            "get" => 2,
+            "has" | "remove" => 1,
+            "keys" | "values" | "len" => 0,
+            _ => return fail(format!("{} has no method '{name}'", obj.ty.name()), span),
+        };
+        if args.len() != want {
+            let hint = if name == "get" { " (the key and a default value)" } else { "" };
+            return fail(format!("'{name}' takes {want} argument(s){hint}, got {}", args.len()), span);
+        }
+        if name == "remove" {
+            if matches!(ty, Type::Ref(false, _)) {
+                return fail("cannot 'remove' through a read-only reference", span);
+            }
+            if !matches!(ty, Type::Ref(..)) {
+                self.writable(fr, object)?;
+            }
+        }
+        if (value.is_compound() || matches!(value, Type::Optional(_))) && matches!(name, "get" | "values") {
+            return fail(format!("'{name}' cannot copy a {}: use m[key] with '&'", value.name()), span);
+        }
+        let obj = Box::new(obj);
+        let (kind, ret) = match name {
+            "len" => (TKind::Len(obj), Type::Int),
+            "has" => (TKind::Contains(obj, Box::new(self.value_as(fr, &args[0], key)?)), Type::Bool),
+            "remove" => (TKind::Remove(obj, Box::new(self.value_as(fr, &args[0], key)?)), Type::Bool),
+            "keys" => (TKind::Keys(obj), Type::List(k)),
+            "values" => (TKind::Values(obj), Type::List(intern(value))),
+            _ => {
+                let at = self.value_as(fr, &args[0], key)?;
+                let want = if value == Type::String { Type::Str } else { value };
+                let other = self.value_as(fr, &args[1], want)?;
+                (TKind::MapGet(obj, Box::new(at), Box::new(other)), value)
+            }
+        };
+        Ok(TExpr { kind, ty: ret, span })
+    }
+
+    fn list_method(&mut self, fr: &mut Frame, object: &Expr, obj: TExpr, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
+        let ty = obj.ty;
+        let (obj, elem) = self.as_list(obj, object.span)?;
+        let want = match name {
+            "push" | "contains" => 1,
+            "pop" | "len" => 0,
+            _ => return fail(format!("{} has no method '{name}'", obj.ty.name()), span),
+        };
+        if args.len() != want {
+            return fail(format!("'{name}' takes {want} argument(s), got {}", args.len()), span);
+        }
+        if name == "contains" && matches!(elem, Type::Optional(_)) {
+            return fail("'contains' does not take a list of values that may be nil", span);
+        }
+        if matches!(name, "push" | "pop") {
+            if matches!(obj.ty, Type::Array(..)) {
+                return fail("an array has a fixed length: use a list to push or pop", span);
+            }
+            if matches!(ty, Type::Ref(false, _)) {
+                return fail(format!("cannot '{name}' through a read-only reference"), span);
+            }
+            if !matches!(ty, Type::Ref(..)) {
+                self.writable(fr, object)?;
+            }
+        }
+        let obj = Box::new(obj);
+        let (kind, ret) = match name {
+            "push" => (TKind::Push(obj, Box::new(self.value_as(fr, &args[0], elem)?)), Type::Unit),
+            "pop" => (TKind::Pop(obj), elem),
+            "len" => (TKind::Len(obj), Type::Int),
+            _ => {
+                if elem.is_compound() {
+                    return fail("'contains' works on numbers, bool, char and text", span);
+                }
+                let v = if elem == Type::String {
+                    let v = self.value(fr, &args[0])?;
+                    coerce(v, Type::Str, args[0].span)?
+                } else {
+                    self.value_as(fr, &args[0], elem)?
+                };
+                (TKind::Contains(obj, Box::new(v)), Type::Bool)
+            }
+        };
+        Ok(TExpr { kind, ty: ret, span })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_in(
+        &mut self,
+        fr: &mut Frame,
+        index: Option<&str>,
+        var: &str,
+        list: &Expr,
+        body: &[Stmt],
+        span: Span,
+        out: &mut Vec<TStmt>,
+    ) -> R<()> {
+        fr.scopes.push(HashMap::new());
+        let r = self.for_in_scoped(fr, index, var, list, body, span, out);
+        fr.scopes.pop();
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_in_scoped(
+        &mut self,
+        fr: &mut Frame,
+        index: Option<&str>,
+        var: &str,
+        list: &Expr,
+        body: &[Stmt],
+        span: Span,
+        out: &mut Vec<TStmt>,
+    ) -> R<()> {
+        let mut l = self.value(fr, list)?;
+        if let Type::Chan(element) = l.ty {
+            if index.is_some() {
+                return fail("'for' over a channel has a single variable", span);
+            }
+            return self.for_channel(fr, var, l, *element, body, span, out);
+        }
+        // a temporary list lives in a hidden local until the end of the loop
+        let mut temporary = None;
+        if !matches!(l.ty, Type::Ref(..)) && !is_place(&l) && l.ty.element().is_some() {
+            let ty = l.ty;
+            let place = Place::Local(fr.locals.len());
+            fr.locals.push(("$list".into(), ty));
+            fr.scopes.last_mut().unwrap().insert("$list".into(), Var { place, ty, mutable: false, decl: None });
+            out.push(TStmt::Store(place, l));
+            l = TExpr { kind: TKind::Load(place), ty, span };
+            temporary = Some(place);
+        }
+        let is_map = matches!(l.ty, Type::Map(..)) || matches!(l.ty, Type::Ref(_, t) if matches!(*t, Type::Map(..)));
+        let (l, key, elem) = self.as_indexable(l, list.span)?;
+        let int = |kind| TExpr { kind, ty: Type::Int, span };
+        let counter = Place::Local(fr.locals.len());
+        fr.locals.push(("$for".into(), Type::Int));
+        out.push(TStmt::Store(counter, int(TKind::Int(0))));
+        let len = int(TKind::Len(Box::new(l.clone())));
+        let cond = TExpr {
+            kind: TKind::Binary(BinOp::Lt, Box::new(int(TKind::Load(counter))), Box::new(len)),
+            ty: Type::Bool,
+            span,
+        };
+        let next = int(TKind::Binary(BinOp::Add, Box::new(int(TKind::Load(counter))), Box::new(int(TKind::Int(1)))));
+
+        fr.scopes.push(HashMap::new());
+        let mut inner = Vec::new();
+        let bind = |fr: &mut Frame, name: &str, value: TExpr, inner: &mut Vec<TStmt>| {
+            if name != "_" {
+                let ty = value.ty;
+                let place = Place::Local(fr.locals.len());
+                fr.locals.push((name.to_string(), ty));
+                fr.scopes.last_mut().unwrap().insert(name.to_string(), Var { place, ty, mutable: false, decl: None });
+                inner.push(TStmt::Store(place, value));
+            }
+        };
+        // in a map `for k` walks the keys and `for k, v` the values too
+        let at_key =
+            TExpr { kind: TKind::KeyAt(Box::new(l.clone()), Box::new(int(TKind::Load(counter)))), ty: key, span };
+        let (var, index) = match (is_map, index) {
+            (false, i) => (var, i),
+            (true, Some(k)) => (var, Some(k)),
+            (true, None) => ("_", Some(var)),
+        };
+        if let Some(i) = index {
+            let first = match is_map {
+                false => int(TKind::Load(counter)),
+                true if key == Type::Str && global_root(&l) => owned(at_key.clone()),
+                true => at_key.clone(),
+            };
+            bind(fr, i, first, &mut inner);
+        }
+        if var != "_" {
+            let position = if is_map { at_key } else { int(TKind::Load(counter)) };
+            let at = TExpr { kind: TKind::Index(Box::new(l.clone()), Box::new(position)), ty: elem, span };
+            // owned elements are viewed, neither copied nor removed
+            let item = if elem == Type::String {
+                if global_root(&l) {
+                    owned(at)
+                } else {
+                    TExpr { ty: Type::Str, ..at }
+                }
+            } else if elem.is_boxed_optional() || matches!(elem, Type::Chan(_)) {
+                TExpr { kind: TKind::CloneOpt(Box::new(at)), ty: elem, span }
+            } else if elem.is_owned() {
+                self.address_of(fr, at, false)?
+            } else {
+                at
+            };
+            bind(fr, var, item, &mut inner);
+        }
+        fr.loops.push(fr.scopes.len() - 1);
+        let end = scoped(fr, fr.scopes.len() - 1);
+        let rest = self.block(fr, body);
+        fr.loops.pop();
+        fr.scopes.pop();
+        inner.extend(rest?);
+        if !end.is_empty() {
+            inner.push(TStmt::Drop { places: end, end: true });
+        }
+        out.push(TStmt::Loop { cond: Some(cond), body: inner, step: vec![TStmt::Store(counter, next)] });
+        if let Some(p) = temporary {
+            out.push(TStmt::Drop { places: vec![p], end: true });
+        }
+        Ok(())
+    }
+
+    /// `for v in ch`: receives until the channel closes.
+    #[allow(clippy::too_many_arguments)]
+    fn for_channel(
+        &mut self,
+        fr: &mut Frame,
+        var: &str,
+        channel: TExpr,
+        element: Type,
+        body: &[Stmt],
+        span: Span,
+        out: &mut Vec<TStmt>,
+    ) -> R<()> {
+        let ty = channel.ty;
+        let held = Place::Local(fr.locals.len());
+        fr.locals.push(("$chan".into(), ty));
+        fr.scopes.last_mut().unwrap().insert("$chan".into(), Var { place: held, ty, mutable: false, decl: None });
+        out.push(TStmt::Store(held, channel));
+
+        fr.scopes.push(HashMap::new());
+        let item_ty = Type::Optional(intern(element));
+        let name = if var == "_" { "$item" } else { var };
+        let slot = fr.locals.len();
+        fr.locals.push((name.to_string(), item_ty));
+        let item = Place::Local(slot);
+        fr.scopes.last_mut().unwrap().insert(name.to_string(), Var { place: item, ty: item_ty, mutable: false, decl: None });
+        fr.narrowed.insert(slot);
+        let load = |p, ty| TExpr { kind: TKind::Load(p), ty, span };
+        let receive = TExpr { kind: TKind::Recv(Box::new(load(held, ty))), ty: item_ty, span };
+        let some = TExpr { kind: TKind::IsSome(Box::new(load(item, item_ty))), ty: Type::Bool, span };
+        let closed = TExpr { kind: TKind::Not(Box::new(some)), ty: Type::Bool, span };
+        let mut inner = vec![TStmt::Store(item, receive), TStmt::If(closed, vec![TStmt::Break], Vec::new())];
+        fr.loops.push(fr.scopes.len() - 1);
+        let end = scoped(fr, fr.scopes.len() - 1);
+        let rest = self.block(fr, body);
+        fr.loops.pop();
+        fr.scopes.pop();
+        inner.extend(rest?);
+        inner.push(TStmt::Drop { places: end, end: true });
+        out.push(TStmt::Loop { cond: None, body: inner, step: Vec::new() });
+        out.push(TStmt::Drop { places: vec![held], end: true });
+        Ok(())
+    }
+
+    fn field(&self, id: u32, name: &str, span: Span) -> R<(usize, Type)> {
+        let st = &self.structs[id as usize];
+        match st.fields.iter().position(|f| f.0 == name) {
+            Some(i) => Ok((i, st.fields[i].1)),
+            None => fail(format!("'{}' has no field '{name}'", st.name), span),
+        }
+    }
+
+    /// `e` can be changed: the root is a `let` or a `&mut` reference.
+    fn writable(&self, fr: &Frame, e: &Expr) -> R<()> {
+        match &e.kind {
+            ExprKind::Var(n) => {
+                let var = self.lookup(fr, n, e.span)?;
+                match var.ty {
+                    Type::Ref(true, _) => Ok(()),
+                    Type::Ref(false, _) => fail(format!("cannot change a struct through '{n}', which is read-only"), e.span),
+                    _ if !var.mutable => fail(format!("cannot change the constant '{n}'"), e.span),
+                    _ => Ok(()),
+                }
+            }
+            ExprKind::Field(o, _) | ExprKind::Index(o, _) => self.writable(fr, o),
+            ExprKind::Deref(_) => Ok(()),
+            _ => fail("this value cannot be changed", e.span),
+        }
+    }
+
+    /// Address of the variable or field that holds a struct.
+    fn address_of(&mut self, fr: &mut Frame, e: TExpr, mutable: bool) -> R<TExpr> {
+        let ty = Type::Ref(mutable, intern(e.ty));
+        let span = e.span;
+        let kind = match e.kind {
+            TKind::Load(Place::Local(l)) => {
+                fr.boxed.insert(l);
+                TKind::AddrOf(Place::Local(l))
+            }
+            TKind::Field(o, i) if !global_root(&o) => TKind::FieldAddr(o, i),
+            TKind::Index(o, i) if !global_root(&o) => TKind::IndexAddr(o, i),
+            TKind::Field(..) | TKind::Index(..) => return fail("cannot borrow from a value that functions use", span),
+            TKind::Deref(r) => {
+                let mut r = *r;
+                r.ty = ty;
+                return Ok(r);
+            }
+            TKind::Load(Place::Global(_)) => return fail("cannot borrow a struct or list that functions use", span),
+            kind => TKind::TempRef(Box::new(TExpr { kind, ty: e.ty, span })),
+        };
+        Ok(TExpr { kind, ty, span })
+    }
+
+    fn new_struct(&mut self, fr: &mut Frame, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
+        let Some(Type::Struct(id, sname)) = named_type(name, &self.names) else {
+            return fail(format!("'{name}' is not a struct"), span);
+        };
+        let st = self.structs[id as usize].clone();
+        let mut inits = Vec::new();
+        for (_, ty, default) in &st.fields {
+            let zero = |kind| TExpr { kind, ty: *ty, span };
+            inits.push(match default {
+                Some(d) => {
+                    self.depth += 1;
+                    if self.depth > 100 {
+                        return fail("default values are nested too deeply", span);
+                    }
+                    let v = self.value_as(fr, d, *ty)?;
+                    self.depth -= 1;
+                    v
+                }
+                None => match ty {
+                    Type::String => owned(TExpr { kind: TKind::Str(String::new()), ty: Type::Str, span }),
+                    Type::Bool => zero(TKind::Bool(false)),
+                    Type::Float | Type::F32 => zero(TKind::Float(0.0)),
+                    Type::Optional(_) | Type::Error => zero(TKind::Nil),
+                    _ => zero(TKind::Int(0)),
+                },
+            });
+        }
+        let ty = Type::Struct(id, sname);
+        let ctor = match st.ctor {
+            Some(f) => {
+                // the first argument (`self`) is filled in by the lowering
+                let this = TExpr { kind: TKind::Int(0), ty: Type::Ref(true, intern(ty)), span };
+                let call = self.user_call(fr, f, Some(this), args, span)?;
+                let TKind::Call(func, mut vals) = call.kind else { unreachable!() };
+                vals.remove(0);
+                Some((func, vals))
+            }
+            None if args.is_empty() => None,
+            None => return fail(format!("struct '{name}' has no constructor, but {} argument(s) were passed", args.len()), span),
+        };
+        Ok(TExpr { kind: TKind::New(inits, ctor), ty, span })
+    }
+
+    fn method_call(&mut self, fr: &mut Frame, object: &Expr, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
+        let obj = self.value(fr, object)?;
+        let target = match obj.ty {
+            Type::Ref(_, t) => *t,
+            t => t,
+        };
+        if target.element().is_some() {
+            return self.list_method(fr, object, obj, name, args, span);
+        }
+        if matches!(target, Type::Map(..)) {
+            return self.map_method(fr, object, obj, name, args, span);
+        }
+        let through_ref = matches!(obj.ty, Type::Ref(..));
+        let receiver = obj.clone();
+        let (obj, id) = self.as_struct(obj, object.span)?;
+        let st = &self.structs[id as usize];
+        let Some(&(f, mutable)) = st.methods.get(name) else {
+            return fail(format!("'{}' has no method '{name}'", st.name), span);
+        };
+        let this = if through_ref {
+            if mutable && !matches!(receiver.ty, Type::Ref(true, _)) {
+                return fail(format!("'{name}' changes the struct, but the reference is read-only"), span);
+            }
+            let mut r = receiver;
+            if !mutable {
+                r.ty = Type::Ref(false, intern(obj.ty));
+            }
+            r
+        } else {
+            if mutable {
+                self.writable(fr, object)?;
+            }
+            self.address_of(fr, obj, mutable)?
+        };
+        self.user_call(fr, f, Some(this), args, span)
+    }
+
+    /// Call to a user function or method; `self` is the receiver, already prepared.
+    fn user_call(&mut self, fr: &mut Frame, idx: usize, this: Option<TExpr>, args: &[Expr], span: Span) -> R<TExpr> {
+        let f = self.prog.functions[idx].clone();
+        let skip = usize::from(this.is_some());
+        if f.params.len() - skip != args.len() {
+            return fail(format!("'{}' takes {} argument(s), got {}", f.name, f.params.len() - skip, args.len()), span);
+        }
+        let mut vals: Vec<TExpr> = this.into_iter().collect();
+        for (p, a) in f.params.iter().skip(skip).zip(args) {
+            vals.push(match &p.ty {
+                Some(t) => {
+                    let want = annotation(t, &self.names)?;
+                    self.value_as(fr, a, want)?
+                }
+                None => self.value(fr, a)?,
+            });
+        }
+        // a parameter without annotation borrows: it receives `str` or `&Name`, never becomes the owner
+        let mut types = Vec::new();
+        for (k, (p, v)) in f.params.iter().zip(&mut vals).enumerate() {
+            if k >= skip && p.ty.is_none() && v.ty == Type::String {
+                if is_place(v) {
+                    v.ty = Type::Str;
+                }
+                types.push(Type::Str);
+            } else if k >= skip && p.ty.is_none() && (v.ty.is_compound() || v.ty == Type::Error || matches!(v.ty, Type::Optional(t) if t.is_owned())) {
+                *v = self.address_of(fr, v.clone(), false)?;
+                types.push(v.ty);
+            } else if let Some(t) = &p.ty {
+                types.push(annotation(t, &self.names)?);
+            } else {
+                types.push(v.ty);
+            }
+        }
+        let (id, ret) = self.instantiate(idx, types, span)?;
+        Ok(TExpr { kind: TKind::Call(id, vals), ty: ret, span })
+    }
+
+    fn reference(&mut self, fr: &mut Frame, mutable: bool, inner: &Expr, span: Span) -> R<TExpr> {
+        match &inner.kind {
+            ExprKind::Var(name) => {
+                let var = self.lookup(fr, name, inner.span)?;
+                if matches!(var.ty, Type::Ref(..) | Type::Str) {
+                    let hint = if var.ty == Type::Str { "; declare it as 'String'" } else { "" };
+                    return fail(format!("cannot take a reference to a {}{hint}", var.ty.name()), span);
+                }
+                if mutable && !var.mutable {
+                    return fail(format!("cannot borrow the constant '{name}' as mutable"), span);
+                }
+                let Place::Local(local) = var.place else {
+                    return fail(format!("cannot take a reference to '{name}', which functions use"), span);
+                };
+                fr.boxed.insert(local);
+                Ok(TExpr { kind: TKind::AddrOf(var.place), ty: Type::Ref(mutable, intern(var.ty)), span })
+            }
+            ExprKind::Field(object, field) => {
+                if mutable {
+                    self.writable(fr, object)?;
+                }
+                let obj = self.value(fr, object)?;
+                let (obj, id) = self.as_struct(obj, object.span)?;
+                let (index, ty) = self.field(id, field, span)?;
+                Ok(TExpr { kind: TKind::FieldAddr(Box::new(obj), index), ty: Type::Ref(mutable, intern(ty)), span })
+            }
+            ExprKind::Index(..) => {
+                if mutable {
+                    self.writable(fr, inner)?;
+                }
+                let part = self.value(fr, inner)?;
+                self.address_of(fr, part, mutable)
+            }
+            // `&*r`: new borrow of the same target
+            ExprKind::Deref(p) => {
+                let mut p = self.value(fr, p)?;
+                let to = self.pointee(fr, &p, mutable, span)?;
+                p.ty = Type::Ref(mutable, intern(to));
+                Ok(p)
+            }
+            _ => fail("'&' needs a variable", span),
+        }
+    }
+
+    fn expr(&mut self, fr: &mut Frame, e: &Expr) -> R<TExpr> {
+        let span = e.span;
+        let t = |kind, ty| Ok(TExpr { kind, ty, span });
+        match &e.kind {
+            ExprKind::Ref(mutable, inner) => self.reference(fr, *mutable, inner, e.span),
+            ExprKind::New(name, args) => self.new_struct(fr, name, args, e.span),
+            ExprKind::List(items) => {
+                if items.is_empty() {
+                    return fail("an empty list needs a type, e.g. let l: list<int> = []", e.span);
+                }
+                // with a `nil` among the elements, the list is of `T?`
+                let nil = items.iter().any(|i| matches!(i.kind, ExprKind::Nil));
+                let Some(first) = items.iter().find(|i| !matches!(i.kind, ExprKind::Nil)) else {
+                    return fail("a list of 'nil' needs a type, e.g. let l: list<int?> = [nil]", e.span);
+                };
+                let first = self.value(fr, first)?;
+                let elem = if first.ty == Type::Str { Type::String } else { first.ty };
+                let elem = if nil && !matches!(elem, Type::Optional(_)) { Type::Optional(intern(elem)) } else { elem };
+                if matches!(elem, Type::Ref(..)) {
+                    return fail("a list cannot hold references", e.span);
+                }
+                let ty = Type::List(intern(elem));
+                self.value_as(fr, e, ty)
+            }
+            ExprKind::Map(entries) => {
+                let Some((k, _)) = entries.first() else {
+                    return fail("an empty map needs a type, e.g. let m: map<str, int> = {}", e.span);
+                };
+                let k = self.value(fr, k)?.ty;
+                let nil = entries.iter().any(|(_, v)| matches!(v.kind, ExprKind::Nil));
+                let Some((_, v)) = entries.iter().find(|(_, v)| !matches!(v.kind, ExprKind::Nil)) else {
+                    return fail("a map of 'nil' needs a type, e.g. let m: map<str, int?> = {a: nil}", e.span);
+                };
+                let v = self.value(fr, v)?.ty;
+                let text = |t| if t == Type::Str { Type::String } else { t };
+                let (k, v) = (text(k), text(v));
+                let v = if nil && !matches!(v, Type::Optional(_)) { Type::Optional(intern(v)) } else { v };
+                if !(k == Type::String || k == Type::Char || k == Type::Bool || k.is_int()) {
+                    return fail(format!("a map key cannot be {}", k.name()), e.span);
+                }
+                if matches!(v, Type::Ref(..)) {
+                    return fail("a map cannot hold references", e.span);
+                }
+                let ty = Type::Map(intern(k), intern(v));
+                self.value_as(fr, e, ty)
+            }
+            ExprKind::Index(object, index) => {
+                let obj = self.value(fr, object)?;
+                let (obj, key, elem) = self.as_indexable(obj, object.span)?;
+                let at = self.value_as(fr, index, key)?;
+                t(TKind::Index(Box::new(obj), Box::new(at)), elem)
+            }
+            ExprKind::MethodCall(object, name, args) => self.method_call(fr, object, name, args, e.span),
+            ExprKind::Field(object, field) => {
+                let obj = self.value(fr, object)?;
+                if obj.ty == Type::Error {
+                    if field != "message" {
+                        return fail("an error only has '.message'", e.span);
+                    }
+                    return t(TKind::ErrorMessage(Box::new(obj)), Type::Str);
+                }
+                let (obj, id) = self.as_struct(obj, object.span)?;
+                let (index, ty) = self.field(id, field, e.span)?;
+                t(TKind::Field(Box::new(obj), index), ty)
+            }
+            ExprKind::Deref(p) => {
+                let p = self.value(fr, p)?;
+                let to = self.pointee(fr, &p, false, e.span)?;
+                t(TKind::Deref(Box::new(p)), to)
+            }
+            ExprKind::Nil => fail("'nil' needs a pointer type, e.g. let p: *u8 = nil", e.span),
+            ExprKind::Int(v) => match i64::try_from(*v) {
+                Ok(v) => t(TKind::Int(v), Type::Int),
+                Err(_) => fail("integer literal is too large", e.span),
+            },
+            ExprKind::Float(v) => t(TKind::Float(*v), Type::Float),
+            ExprKind::Str(s) => t(TKind::Str(s.clone()), Type::Str),
+            ExprKind::Bool(b) => t(TKind::Bool(*b), Type::Bool),
+            ExprKind::Var(n) => {
+                let v = self.lookup(fr, n, e.span)?;
+                if v.ty == Type::Error && matches!(v.place, Place::Global(_)) {
+                    return fail("an error cannot be a variable that functions use", e.span);
+                }
+                // a borrowed error or `T?` (untyped parameter) is used like the value itself
+                let r = match v.ty {
+                    Type::Ref(_, to) if matches!(*to, Type::Error | Type::Optional(_)) => {
+                        let load = TExpr { kind: TKind::Load(v.place), ty: v.ty, span };
+                        TExpr { kind: TKind::Deref(Box::new(load)), ty: *to, span }
+                    }
+                    _ => TExpr { kind: TKind::Load(v.place), ty: v.ty, span },
+                };
+                match (r.ty, v.place) {
+                    (Type::Optional(inner), Place::Local(l)) if fr.narrowed.contains(&l) => Ok(if inner.is_owned() {
+                        TExpr { ty: *inner, ..r }
+                    } else {
+                        TExpr { kind: TKind::Unwrap(Box::new(r)), ty: *inner, span }
+                    }),
+                    _ => Ok(r),
+                }
+            }
+            ExprKind::Recv(channel) => {
+                let (ch, element) = self.channel(fr, channel)?;
+                t(TKind::Recv(Box::new(ch)), Type::Optional(intern(element)))
+            }
+            ExprKind::MakeChan(Some(element), capacity) => {
+                let ty = annotation(&(format!("chan<{}>", element.0), element.1), &self.names)?;
+                self.make_chan(fr, ty, capacity.as_deref(), span)
+            }
+            ExprKind::MakeChan(None, _) => {
+                fail("a channel needs a type: chan<int>() or const c: chan<int> = chan()", e.span)
+            }
+            ExprKind::Duration(_) => fail("a duration is only used in 'timeout(...)' for now", e.span),
+            ExprKind::Try(inner) => {
+                if fr.in_function && !fr.fallible {
+                    return fail("'?' needs a function that returns (T, error)", e.span);
+                }
+                let call = self.expr(fr, inner)?;
+                let Type::Fallible(ty) = call.ty else {
+                    return fail("'?' needs a call that returns (T, error)", e.span);
+                };
+                let ty = *ty;
+                t(TKind::Try(Box::new(call), scoped(fr, 0)), ty)
+            }
+            ExprKind::Template(parts) => {
+                let mut acc: Option<TExpr> = None;
+                for p in parts {
+                    let v = self.value(fr, p)?;
+                    let v = if v.ty.is_text() {
+                        v
+                    } else {
+                        TExpr { kind: TKind::Convert(Box::new(v)), ty: Type::String, span }
+                    };
+                    acc = Some(match acc {
+                        None => v,
+                        Some(a) => {
+                            TExpr { kind: TKind::Binary(BinOp::Add, Box::new(a), Box::new(v)), ty: Type::String, span }
+                        }
+                    });
+                }
+                Ok(match acc {
+                    None => TExpr { kind: TKind::Str(String::new()), ty: Type::Str, span },
+                    // a template with a single variable is a copy, not the variable itself
+                    Some(v) if is_place(&v) => owned(v),
+                    Some(v) => v,
+                })
+            }
+            ExprKind::Neg(a) => {
+                if let ExprKind::Int(v) = a.kind {
+                    if v == 1u64 << 63 {
+                        return t(TKind::Int(i64::MIN), Type::Int);
+                    }
+                }
+                let a = self.value(fr, a)?;
+                let signed = !matches!(a.ty, Type::Sized(IntKind::U8 | IntKind::U16 | IntKind::U32 | IntKind::U64));
+                if !(a.ty.is_number() && signed || a.ty == Type::Unknown) {
+                    return fail(format!("operator '-' not applicable to '{}'", a.ty.name()), e.span);
+                }
+                let ty = a.ty;
+                t(TKind::Neg(Box::new(a)), ty)
+            }
+            ExprKind::Not(a) => {
+                let a = self.condition(fr, a)?;
+                t(TKind::Not(Box::new(a)), Type::Bool)
+            }
+            ExprKind::Binary(BinOp::Coalesce, a, b) => self.coalesce(fr, a, b, span),
+            // the right side of `&&` and `||` already knows what the left one checked
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                let x = self.condition(fr, a)?;
+                let before = fr.narrowed.clone();
+                let mut names = Vec::new();
+                known_some(a, *op == BinOp::And, &mut names);
+                self.narrow(fr, &names);
+                let y = self.condition(fr, b)?;
+                fr.narrowed = before;
+                t(TKind::Binary(*op, Box::new(x), Box::new(y)), Type::Bool)
+            }
+            ExprKind::Binary(op, a, b) => {
+                let nil = matches!(a.kind, ExprKind::Nil) || matches!(b.kind, ExprKind::Nil);
+                let (a, b) = if nil {
+                    let narrowed = std::mem::take(&mut fr.narrowed);
+                    let r = self.operands(fr, a, b);
+                    fr.narrowed = narrowed;
+                    r?
+                } else {
+                    self.operands(fr, a, b)?
+                };
+                if let (Type::Ptr(..), BinOp::Add | BinOp::Sub) = (a.ty, op) {
+                    if fr.unsafe_depth == 0 {
+                        return fail("pointer arithmetic is only allowed inside 'unsafe { }'", e.span);
+                    }
+                    let mut n = coerce(b, Type::Int, e.span)?;
+                    if *op == BinOp::Sub {
+                        n = TExpr { kind: TKind::Neg(Box::new(n)), ty: Type::Int, span };
+                    }
+                    let ty = a.ty;
+                    return t(TKind::Offset(Box::new(a), Box::new(n)), ty);
+                }
+                self.binary(*op, a, b, e.span)
+            }
+            ExprKind::Ternary(cond, a, b) => {
+                let c = self.condition(fr, cond)?;
+                let before = fr.narrowed.clone();
+                let (mut yes, mut no) = (Vec::new(), Vec::new());
+                known_some(cond, true, &mut yes);
+                known_some(cond, false, &mut no);
+                self.narrow(fr, &yes);
+                self.narrow(fr, &no);
+                if !yes.is_empty() && !no.is_empty() {
+                    return fail("'?:' cannot check two values for nil: use 'if'", e.span);
+                }
+                let (a, b) = if yes.is_empty() && no.is_empty() {
+                    self.operands(fr, a, b)?
+                } else {
+                    // each branch sees only what the condition guarantees it
+                    fr.narrowed = before.clone();
+                    self.narrow(fr, &yes);
+                    let x = self.value(fr, a)?;
+                    fr.narrowed = before.clone();
+                    self.narrow(fr, &no);
+                    let y = if is_literal(b) { self.adopt(fr, b, x.ty)? } else { self.value(fr, b)? };
+                    (x, y)
+                };
+                fr.narrowed = before;
+                if matches!(a.ty, Type::Ref(..)) || matches!(b.ty, Type::Ref(..)) {
+                    return fail("references cannot be chosen with '?:'", e.span);
+                }
+                if a.ty.is_compound() || b.ty.is_compound() {
+                    return fail("structs and lists cannot be chosen with '?:' yet", e.span);
+                }
+                let ty = match (a.ty, b.ty) {
+                    (x, y) if x == y => x,
+                    (x, y) if x.is_text() && y.is_text() => Type::String,
+                    (Type::Unknown, y) => y,
+                    (x, Type::Unknown) => x,
+                    _ => return fail("both branches of '?:' must have the same type", e.span),
+                };
+                let text = |v: TExpr| if ty == Type::String && v.ty == Type::Str { Ok(owned(v)) } else { coerce(v, ty, span) };
+                let a = text(a)?;
+                let b = text(b)?;
+                t(TKind::Ternary(Box::new(c), Box::new(a), Box::new(b)), ty)
+            }
+            ExprKind::Call(name, args) => self.call(fr, name, args, e.span),
+        }
+    }
+
+    fn call(&mut self, fr: &mut Frame, name: &str, args: &[Expr], span: Span) -> R<TExpr> {
+        if is_builtin(name) {
+            if name == "print" {
+                return fail("'print' returns no value", span);
+            }
+            if args.len() != 1 {
+                return fail(format!("'{name}' takes exactly one argument"), span);
+            }
+            let arg = &args[0];
+            if name == "error" {
+                let message = self.value_as(fr, arg, Type::Str)?;
+                let kind = TKind::MakeError(Box::new(owned(message)));
+                return Ok(TExpr { kind, ty: Type::Error, span });
+            }
+            let target = type_from_name(name);
+            if target == Some(Type::Error) {
+                return fail("'error' takes a message", span);
+            }
+            // `u64(18446744073709551615)`: the literal only fits in the target type
+            let a = match (target, &arg.kind) {
+                (Some(t @ Type::Sized(IntKind::U64)), ExprKind::Int(_)) => self.value_as(fr, arg, t)?,
+                _ => self.value(fr, arg)?,
+            };
+            let from = a.ty;
+            if let (Type::Ptr(_, to), Some(Type::Str | Type::String)) = (from, target) {
+                if *to != Type::Sized(IntKind::U8) || fr.unsafe_depth == 0 {
+                    return fail("only a '*u8' can become text, inside 'unsafe { }'", span);
+                }
+                return Ok(TExpr { kind: TKind::Convert(Box::new(a)), ty: Type::String, span });
+            }
+            if matches!(from, Type::Optional(_)) && name != "typeof" {
+                return fail(format!("'{name}' does not take {}: check for nil or use '??'", from.name()), span);
+            }
+            if matches!(from, Type::Chan(_)) && name != "typeof" {
+                if name == "len" {
+                    return Ok(TExpr { kind: TKind::Len(Box::new(a)), ty: Type::Int, span });
+                }
+                return fail(format!("'{name}' does not take {}", from.name()), span);
+            }
+            if (matches!(from, Type::Ref(..) | Type::Ptr(..)) || from.is_compound()) && name != "typeof" {
+                if name == "len" && (from.element().is_some() || matches!(from, Type::Map(..))) {
+                    let (list, _, _) = self.as_indexable(a, arg.span)?;
+                    return Ok(TExpr { kind: TKind::Len(Box::new(list)), ty: Type::Int, span });
+                }
+                if let ("len", Type::Ref(_, t)) = (name, from) {
+                    if t.element().is_some() || matches!(*t, Type::Map(..)) {
+                        let (list, _, _) = self.as_indexable(a, arg.span)?;
+                        return Ok(TExpr { kind: TKind::Len(Box::new(list)), ty: Type::Int, span });
+                    }
+                }
+                return fail(format!("'{name}' does not take {}", from.name()), span);
+            }
+            return match (name, target) {
+                ("len", _) if from == Type::Error => fail("'len' does not take error", span),
+                (_, Some(to)) if from == Type::Error && !to.is_text() => {
+                    fail(format!("cannot convert error to {}", to.name()), span)
+                }
+                ("len", _) => {
+                    let a = coerce(a, Type::Str, arg.span)?;
+                    Ok(TExpr { kind: TKind::Len(Box::new(a)), ty: Type::Int, span })
+                }
+                ("typeof", _) => Ok(TExpr { kind: TKind::Str(super::modules::demangle(&from.name())), ty: Type::Str, span }),
+                (_, Some(to)) => {
+                    let ok = match to {
+                        Type::Char => from.is_int() || from == Type::Char,
+                        Type::Str | Type::String => true,
+                        Type::Float | Type::F32 => from != Type::Char,
+                        _ => true,
+                    };
+                    if !ok && from != Type::Unknown {
+                        return fail(format!("cannot convert {} to {}", from.name(), to.name()), span);
+                    }
+                    Ok(match to {
+                        // `str(x)` of a text is a view; of anything else it is new text, hence `String`
+                        Type::Str if from.is_text() => borrow(a),
+                        Type::Str | Type::String => owned(a),
+                        _ if from == to => a,
+                        _ => TExpr { kind: TKind::Convert(Box::new(a)), ty: to, span },
+                    })
+                }
+                _ => fail(format!("unknown builtin '{name}'"), span),
+            };
+        }
+        if let Some(i) = self.externs.iter().position(|f| f.name == name) {
+            if fr.unsafe_depth == 0 {
+                return fail(format!("'{name}' is a C function: call it inside 'unsafe {{ }}'"), span);
+            }
+            let f = self.externs[i].clone();
+            if f.params.len() != args.len() {
+                return fail(format!("'{name}' takes {} argument(s), got {}", f.params.len(), args.len()), span);
+            }
+            let vals = args.iter().zip(&f.params).map(|(a, &t)| self.value_as(fr, a, t)).collect::<R<Vec<_>>>()?;
+            return Ok(TExpr { kind: TKind::Extern(i, vals), ty: f.ret, span });
+        }
+        let Some(idx) = self.prog.functions.iter().position(|f| f.name == name) else {
+            if name == "main" {
+                return fail("'main' cannot be called: the program starts there", span);
+            }
+            return fail(format!("undefined function '{name}'"), span);
+        };
+        self.user_call(fr, idx, None, args, span)
+    }
+}
+
+/// References do not take part in operators: the target is compared.
+fn mismatch_refs(op: BinOp, a: Type, b: Type, span: Span) -> R<TExpr> {
+    Err(Diagnostic::new(
+        format!("operator '{}' not applicable between '{}' and '{}'", op.symbol(), a.name(), b.name()),
+        span,
+    )
+    .with_note("use *r to read the value behind a reference"))
+}
+
+/// Adjusts the `return`s to the inferred return type.
+fn convert_returns(stmts: &mut [TStmt], ret: Type, span: Span) -> R<()> {
+    for s in stmts {
+        match s {
+            // the `nil` of an inferred `return` adopts the final type
+            TStmt::Return(Some(v), _) if matches!(v.kind, TKind::Nil) && matches!(ret, Type::Optional(_)) => v.ty = ret,
+            TStmt::Return(Some(v), _) => {
+                let dummy = TExpr { kind: TKind::Bool(false), ty: Type::Bool, span };
+                let taken = std::mem::replace(v, dummy);
+                *v = if ret == Type::String && taken.ty == Type::Str { owned(taken) } else { coerce(taken, ret, span)? };
+            }
+            TStmt::Return(None, _) if ret != Type::Unit => return fail("missing return value", span),
+            TStmt::ReturnPair(Some(v), _, _) => {
+                let dummy = TExpr { kind: TKind::Bool(false), ty: Type::Bool, span };
+                let taken = std::mem::replace(v, dummy);
+                *v = if ret == Type::String && taken.ty == Type::Str { owned(taken) } else { coerce(taken, ret, span)? };
+            }
+            TStmt::ReturnPair(v @ None, _, _) if ret != Type::Unit => *v = Some(zero(ret, span)),
+            TStmt::If(_, a, b) => {
+                convert_returns(a, ret, span)?;
+                convert_returns(b, ret, span)?;
+            }
+            TStmt::Loop { body, .. } => convert_returns(body, ret, span)?,
+            TStmt::Select { cases, default } => {
+                for case in cases {
+                    convert_returns(&mut case.body, ret, span)?;
+                }
+                if let Some(b) = default {
+                    convert_returns(b, ret, span)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

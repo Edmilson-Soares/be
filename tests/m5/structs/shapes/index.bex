@@ -1,0 +1,4 @@
+export * from "./point"
+export * from "./greet"
+export { default as Point } from "./point"
+export { default as hello } from "./greet"

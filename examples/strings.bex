@@ -1,0 +1,14 @@
+// Text is UTF-8: escapes, length in characters, and `String`, which owns its text.
+// expect-exit: 0
+// expect-out: a\b "q" naïve
+// expect-out: second line
+// expect-out: 5
+// expect-out: naïve!
+fn main() {
+    print("a\\b \"q\" naïve\nsecond line")
+    const word = "naïve"
+    print(len(word))
+    let text = String(word)
+    text += "!"
+    print(text)
+}

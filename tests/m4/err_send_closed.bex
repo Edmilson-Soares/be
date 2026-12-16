@@ -1,0 +1,5 @@
+fn main() {
+    const c = chan<int>(1)
+    close(c)
+    c <- 1
+}

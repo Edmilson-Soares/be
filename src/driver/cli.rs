@@ -1,0 +1,262 @@
+//! Command-line interface.
+
+use super::*;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+/// No release yet: the milestones are in docs/.
+const VERSION: &str = "0.5.0-dev";
+
+const USAGE: &str = "\
+be - experimental compiler (Rust + Inkwell + LLVM)
+
+USAGE:
+    be new   <name>                         create a project in a new folder
+    be init                                 create a project in this folder
+    be check <file.bex>                     type-check only
+    be build <file.bex> [-o out] [options]  compile to a native executable
+    be run   <file.bex> [options]           build, run, exit with the program's exit code
+    be jit   <file.bex> [options]           run main() through the LLVM JIT
+    be --version                            print the version
+
+Inside a project (a folder with be.toml) the file can be omitted: `be run`, `be build`, `be check`.
+A program starts in `fn main()`.
+
+OPTIONS:
+    -O0 | -O1 | -O2 | -O3      LLVM optimisation level (default -O0)
+    --emit <what>              tokens | ast | be-ir | llvm-ir | asm | obj | exe (default exe)
+    --stats                    print BÊ IR / LLVM IR metrics, pass statistics and phase times (stderr)
+PASSES (default: BÊ optimiser + SSA, i.e. fold/forward/DCE, then pruned mem2reg):
+    --gvn                      also run global value numbering (optional)
+    --sccp                     also run sparse conditional constant propagation (optional)
+    --no-ssa                   keep variables in slots (diagnostics / comparison, not recommended)
+    --no-opt                   no BÊ passes at all (implies --no-ssa): lowering goes straight to LLVM
+    --be-opt, --ssa           explicit forms of the default; they override --no-opt / --no-ssa
+                               (--gvn and --sccp need SSA)
+    -o <path>                  output file (text outputs go to stdout without it)
+";
+
+struct Opts {
+    cmd: String,
+    input: PathBuf,
+    output: Option<PathBuf>,
+    opt: u8,
+    emit: String,
+    passes: Passes,
+    stats: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<Opts, String> {
+    let mut it = args.iter();
+    let cmd = it.next().ok_or("missing command")?.clone();
+    if !["check", "build", "run", "jit"].contains(&cmd.as_str()) {
+        return Err(format!("unknown command `{cmd}`"));
+    }
+    let (mut input, mut output, mut opt, mut emit) = (None, None, 0u8, "exe".to_string());
+    let (mut be_opt, mut ssa, mut gvn, mut sccp, mut stats) = (false, false, false, false, false);
+    let (mut no_opt, mut no_ssa) = (false, false);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-O0" => opt = 0,
+            "-O1" => opt = 1,
+            "-O2" => opt = 2,
+            "-O3" => opt = 3,
+            "--be-opt" => be_opt = true,
+            "--ssa" => ssa = true,
+            "--gvn" => gvn = true,
+            "--sccp" => sccp = true,
+            "--no-ssa" => no_ssa = true,
+            "--no-opt" => no_opt = true,
+            "--stats" => stats = true,
+            "-o" => output = Some(PathBuf::from(it.next().ok_or("`-o` needs a path")?)),
+            "--emit" => emit = it.next().ok_or("`--emit` needs a value")?.clone(),
+            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
+            s => input = Some(PathBuf::from(s)),
+        }
+    }
+    let input = match input {
+        Some(path) => path,
+        None => {
+            let here = std::env::current_dir().map_err(|e| e.to_string())?;
+            let project = project::find(&here)?.ok_or("missing input file, and this is not a project (no be.toml)")?;
+            if cmd == "build" && emit == "exe" && output.is_none() {
+                std::fs::create_dir_all(project.root.join("build")).map_err(|e| e.to_string())?;
+                output = Some(project.executable());
+            }
+            // shorter paths in the messages
+            project.entry.strip_prefix(&here).map(PathBuf::from).unwrap_or(project.entry)
+        }
+    };
+    if (be_opt && no_opt) || (ssa && no_ssa) {
+        return Err("contradictory pass options (--be-opt/--ssa versus --no-opt/--no-ssa)".into());
+    }
+    let passes = Passes {
+        opt: be_opt || !no_opt,
+        ssa: ssa || (!no_ssa && !no_opt),
+        gvn,
+        sccp,
+    };
+    Ok(Opts { cmd, input, output, opt, emit, passes, stats })
+}
+
+pub fn run(args: Vec<String>) -> ExitCode {
+    if args.first().is_some_and(|a| a == "-V" || a == "--version") {
+        println!("be {VERSION}");
+        return ExitCode::SUCCESS;
+    }
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args[0] == "new" || args[0] == "init" {
+        let result = match (args[0].as_str(), &args[1..]) {
+            ("new", [name]) => project::create(name),
+            ("init", []) => project::init(),
+            ("new", _) => Err("usage: be new <name>".into()),
+            _ => Err("usage: be init (in the folder of the project)".into()),
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("be: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let opts = match parse_args(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("be: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match execute(&opts) {
+        Ok(code) => ExitCode::from(code),
+        Err(msg) => {
+            eprint!("{msg}");
+            if !msg.ends_with('\n') {
+                eprintln!();
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn emit_text(opts: &Opts, text: String) -> Result<u8, String> {
+    match &opts.output {
+        Some(p) => std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => print!("{text}"),
+    }
+    Ok(0)
+}
+
+fn execute(opts: &Opts) -> Result<u8, String> {
+    let file = opts.input.display().to_string();
+    let src = std::fs::read_to_string(&opts.input).map_err(|e| format!("{file}: {e}"))?;
+    let name = file.clone();
+
+    // the entry file only: nothing is checked and the imports are not read
+    if opts.emit == "tokens" || opts.emit == "ast" {
+        let text = crate::frontend::on_large_stack(|| {
+            let tokens = crate::frontend::lexer::lex(&src)?;
+            if opts.emit == "tokens" {
+                return Ok(format!("{tokens:#?}\n"));
+            }
+            crate::frontend::parser::parse(tokens).map(|program| format!("{program:#?}\n"))
+        });
+        return emit_text(opts, text.map_err(|d: crate::diag::Diagnostic| d.render(&name, &src))?);
+    }
+    let t0 = std::time::Instant::now();
+    let (mut module, nfunctions) = crate::frontend::compile(&src, &name)?;
+    let t_front = t0.elapsed();
+    let before = crate::ir::metrics::Metrics::of(&module);
+    let mut t_opt = None;
+    let mut report = PassReport::default();
+    if opts.passes != Passes::NONE {
+        let t = std::time::Instant::now();
+        report = run_passes(&mut module, &opts.passes)?;
+        t_opt = Some(t.elapsed());
+    }
+    if opts.stats {
+        eprintln!("[stats] be-ir lowered  : {before}");
+        if let (Some(st), Some(m)) = (&report.opt_slots, &report.after_opt) {
+            eprintln!("[stats] be-opt passes  : {st:?}");
+            eprintln!("[stats] be-ir optimised: {m}");
+        }
+        if let (Some(st), Some(m)) = (&report.ssa, &report.after_ssa) {
+            eprintln!("[stats] ssa (mem2reg)   : {st:?}");
+            eprintln!("[stats] be-ir ssa      : {m}");
+        }
+        if let Some(st) = &report.opt_ssa {
+            eprintln!("[stats] be-opt on ssa  : {st:?}");
+        }
+        if let (Some(st), Some(m)) = (&report.sccp, &report.after_sccp) {
+            eprintln!("[stats] sccp            : {st:?}");
+            eprintln!("[stats] be-ir sccp     : {m}");
+        }
+        if let (Some(st), Some(m)) = (&report.gvn, &report.after_gvn) {
+            eprintln!("[stats] gvn             : {st:?}");
+            eprintln!("[stats] be-ir gvn      : {m}");
+        }
+        if opts.passes != Passes::NONE {
+            eprintln!("[stats] be-ir final    : {}", crate::ir::metrics::Metrics::of(&module));
+        }
+        let t = std::time::Instant::now();
+        let lm = with_llvm(&module, opts.opt, |m, _| Ok(llvm::llvm_metrics(m)))?;
+        let t_llvm = t.elapsed();
+        eprintln!("[stats] llvm-ir -O{}     : {lm}", opts.opt);
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        eprintln!(
+            "[stats] time (ms)       : frontend={:.2} be-passes={} llvm(gen+passes)={:.2}",
+            ms(t_front),
+            t_opt.map_or("-".to_string(), |d| format!("{:.2}", ms(d))),
+            ms(t_llvm)
+        );
+    }
+
+    match (opts.cmd.as_str(), opts.emit.as_str()) {
+        ("check", _) => {
+            eprintln!("ok: {nfunctions} function(s) checked");
+            Ok(0)
+        }
+        (_, "be-ir") => emit_text(opts, module.to_string()),
+        (_, "llvm-ir") => emit_text(opts, llvm_ir_text(&module, opts.opt)?),
+        (_, "asm") | (_, "obj") => {
+            let ext = if opts.emit == "asm" { "s" } else { "o" };
+            let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension(ext));
+            with_llvm(&module, opts.opt, |m, mc| {
+                if ext == "s" { llvm::write_asm(m, mc, &out) } else { llvm::write_object(m, mc, &out) }
+            })?;
+            eprintln!("wrote {}", out.display());
+            Ok(0)
+        }
+        ("jit", _) => {
+            let code = with_llvm(&module, opts.opt, |m, _| llvm::jit_main(m, opts.opt))?;
+            eprintln!("[be] jit: main returned {code}");
+            Ok((code & 0xff) as u8)
+        }
+        ("build", "exe") => {
+            let out = opts.output.clone().unwrap_or_else(|| opts.input.with_extension(""));
+            build_executable(&module, opts.opt, &out)?;
+            eprintln!("wrote {}", out.display());
+            Ok(0)
+        }
+        ("run", "exe") => {
+            let dir = std::env::temp_dir().join(format!("be-run-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let exe = dir.join("a.out");
+            let built = build_executable(&module, opts.opt, &exe);
+            let status = built.and_then(|_| Command::new(&exe).status().map_err(|e| e.to_string()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let status = status?;
+            match status.code() {
+                Some(c) => {
+                    eprintln!("[be] exit code: {c}");
+                    Ok(c as u8)
+                }
+                None => Err("program terminated by a signal".into()),
+            }
+        }
+        (cmd, emit) => Err(format!("unsupported combination: `{cmd}` with `--emit {emit}`")),
+    }
+}

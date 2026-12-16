@@ -1,0 +1,4 @@
+fn main() {
+    const e = error("x")
+    print(e == "x")
+}

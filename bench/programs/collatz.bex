@@ -1,0 +1,27 @@
+// Largest number of Collatz steps below N (nested loops, branches, rem/div by a constant).
+fn steps(start: int): int {
+    let n = start
+    let count = 0
+    while n != 1 {
+        if n % 2 == 0 {
+            n = n / 2
+        } else {
+            n = 3 * n + 1
+        }
+        count += 1
+    }
+    return count
+}
+
+fn run(limit: int): int {
+    let best = 0
+    for i in 1..limit {
+        const s = steps(i)
+        if s > best { best = s }
+    }
+    return best
+}
+
+fn main() {
+    print(run(@N@))
+}

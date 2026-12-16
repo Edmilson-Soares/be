@@ -1,0 +1,304 @@
+//! The examples and the bench programs in every configuration, and the command line.
+
+use super::*;
+
+/// Small N for the programs in `bench/programs`: the tests do not measure performance.
+const SMALL_N: [(&str, &str); 6] = [
+    ("collatz", "2000"),
+    ("primes", "5000"),
+    ("gcd_sum", "60"),
+    ("state_machine", "2000"),
+    ("redundancy", "2000"),
+    ("nested_sum", "25"),
+];
+
+struct Program {
+    name: String,
+    src: String,
+    /// From the `// expect-out:` and `// expect-exit:` comments of the examples.
+    expected: Option<(String, i32)>,
+}
+
+fn programs() -> Vec<Program> {
+    let mut all: Vec<Program> = std::fs::read_dir(root().join("examples"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "bex"))
+        .map(|p| {
+            let src = std::fs::read_to_string(&p).unwrap();
+            let header = |key: &str| -> Vec<String> {
+                let start = format!("// {key}: ");
+                src.lines().filter_map(|l| l.strip_prefix(&start)).map(str::to_string).collect()
+            };
+            let out: String = header("expect-out").iter().map(|l| format!("{l}\n")).collect();
+            let exit = header("expect-exit").first().map_or(0, |e| e.trim().parse().unwrap());
+            let name = format!("example_{}", p.file_stem().unwrap().to_string_lossy());
+            assert!(!out.is_empty(), "{name} has no `// expect-out:`");
+            Program { name, expected: Some((out, exit)), src }
+        })
+        .collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    assert!(all.len() >= 15, "{} examples", all.len());
+    for (name, n) in SMALL_N {
+        let src = std::fs::read_to_string(root().join(format!("bench/programs/{name}.bex"))).unwrap();
+        assert!(src.contains("@N@"), "{name}");
+        all.push(Program { name: format!("bench_{name}"), src: src.replace("@N@", n), expected: None });
+    }
+    all
+}
+
+#[test]
+fn programs_give_the_expected_result_in_every_configuration() {
+    let dir = Scratch::new("programs");
+    let mut native = Native::new("programs");
+    let mut runs = Vec::new();
+    for p in programs() {
+        let file = dir.write(&format!("{}.bex", p.name), &p.src);
+        // the programs without a declared result are compared with the first configuration, without passes
+        let mut expected = p.expected;
+        for c in &CONFIGS {
+            let o = be("jit", c.flags, &file);
+            let got = (stdout(&o), o.status.code().unwrap());
+            let expected = expected.get_or_insert_with(|| {
+                assert!(got.1 == 0 && !got.0.is_empty(), "{}: {}", p.name, stderr(&o));
+                got.clone()
+            });
+            assert_eq!(&got, expected, "{}: jit {:?}\n{}", p.name, c.flags, stderr(&o));
+            runs.push((native.add(&p.src, c), format!("{}: native {:?}", p.name, c.flags), expected.clone()));
+        }
+    }
+    let exe = native.link();
+    for (n, what, expected) in runs {
+        let o = exe.run(n);
+        assert_eq!((stdout(&o), o.status.code().unwrap()), expected, "{what}\n{}", stderr(&o));
+    }
+}
+
+#[test]
+fn every_program_emits_ir_and_objects() {
+    let dir = Scratch::new("emit");
+    for p in programs() {
+        let m = compile(&p.src, &Passes::default());
+        assert!(m.to_string().contains("main"), "{}", p.name);
+        assert!(be::driver::llvm_ir_text(&m, 0).unwrap().contains("define "), "{}", p.name);
+        for level in [0, 3] {
+            let object = dir.path(&format!("{}_{level}.o", p.name));
+            be::driver::with_llvm(&m, level, |m, machine| be::codegen::llvm::write_object(m, machine, &object))
+                .unwrap_or_else(|e| panic!("{} -O{level}: {e}", p.name));
+            assert!(std::fs::metadata(&object).unwrap().len() > 0, "{} -O{level}", p.name);
+        }
+    }
+}
+
+// -------------------------------------------------------------- command line
+
+/// `be <args>`.
+fn cli(args: &[&str]) -> Output {
+    Command::new(BE).args(args).output().unwrap()
+}
+
+pub fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or_else(|| panic!("ended by a signal: {o:?}"))
+}
+
+const COUNT: &str = "fn double(x: int): int { return x * 2 }
+
+fn main() {
+    let i = 0
+    loop {
+        i += 1
+        if i == 6 { break }
+    }
+    print(double(i))
+}
+";
+
+const FAILS: &str = "fn main() {
+    let zero = 0
+    print(\"before\")
+    print(1 / zero)
+}
+";
+
+#[test]
+fn version_and_help() {
+    for flag in ["--version", "-V"] {
+        let o = cli(&[flag]);
+        assert_eq!(code(&o), 0);
+        let version = stdout(&o);
+        let number = version.trim_end().strip_prefix("be ").unwrap_or_else(|| panic!("{version}"));
+        assert!(number.starts_with(|c: char| c.is_ascii_digit()) && number.contains('.'), "{version}");
+    }
+    for args in [&["--help"][..], &["-h"], &[]] {
+        let o = cli(args);
+        assert_eq!(code(&o), 0);
+        for word in ["USAGE", "be check", "be build", "be run", "be jit", "--emit", "--gvn"] {
+            assert!(stdout(&o).contains(word), "{args:?}: {word}");
+        }
+    }
+}
+
+#[test]
+fn check_and_jit() {
+    let dir = Scratch::new("cli_jit");
+    let ok = dir.write("ok.bex", COUNT);
+    let o = be("check", &[], &ok);
+    assert_eq!(code(&o), 0);
+    assert!(stdout(&o).is_empty() && stderr(&o).contains("ok: 1 function(s) checked"), "{}", stderr(&o));
+    let o = be("jit", &[], &ok);
+    assert_eq!((stdout(&o).as_str(), code(&o)), ("12\n", 0));
+    assert!(stderr(&o).contains("main returned 0"), "{}", stderr(&o));
+    // `check` does not run the program
+    let fails = dir.write("fails.bex", FAILS);
+    let o = be("check", &[], &fails);
+    assert!(code(&o) == 0 && stdout(&o).is_empty(), "{}", stderr(&o));
+    assert_result(&be("jit", &[], &fails), "before\n", Some("division by zero"), || "jit".into());
+}
+
+#[test]
+fn build_and_run_give_native_programs() {
+    let dir = Scratch::new("cli_native");
+    let ok = dir.write("ok.bex", COUNT);
+    let o = be("run", &[], &ok);
+    assert_eq!((stdout(&o).as_str(), code(&o)), ("12\n", 0), "{}", stderr(&o));
+    assert!(stderr(&o).contains("exit code: 0"), "{}", stderr(&o));
+    // the exit code and the messages of the program are those of `be run`
+    let fails = dir.write("fails.bex", FAILS);
+    assert_result(&be("run", &["-O2"], &fails), "before\n", Some("division by zero"), || "run".into());
+    // without `-o`, the executable is next to the source and nothing else is left there
+    let o = be("build", &[], &ok);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_result(&Command::new(dir.path("ok")).output().unwrap(), "12\n", None, || "build".into());
+    let named = dir.path("named");
+    let o = be("build", &["-O3", "-o", named.to_str().unwrap()], &fails);
+    assert!(code(&o) == 0 && stderr(&o).contains("wrote"), "{}", stderr(&o));
+    assert_result(&Command::new(&named).output().unwrap(), "before\n", Some("division by zero"), || "build -o".into());
+    let mut files: Vec<String> = std::fs::read_dir(dir.path("."))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["fails.bex", "named", "ok", "ok.bex"]);
+}
+
+#[test]
+fn emit_writes_each_phase() {
+    let dir = Scratch::new("cli_emit");
+    let f = dir.write("p.bex", COUNT);
+    for (what, has) in [
+        ("tokens", &["Ident(", "\"double\"", "Punct("][..]),
+        ("ast", &["Program", "Loop", "Break", "\"double\""][..]),
+        ("be-ir", &["double$", "ret"][..]),
+        ("llvm-ir", &["define ", "i32 @main()"][..]),
+    ] {
+        let o = be("build", &["--emit", what], &f);
+        assert_eq!(code(&o), 0, "{what}: {}", stderr(&o));
+        for text in has {
+            assert!(stdout(&o).contains(text), "{what}: `{text}`\n{}", stdout(&o));
+        }
+        // with `-o`, the same text goes to a file
+        let out = dir.path(&format!("{what}.txt"));
+        let to_file = be("build", &["--emit", what, "-o", out.to_str().unwrap()], &f);
+        assert!(code(&to_file) == 0 && to_file.stdout.is_empty(), "{what}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), stdout(&o), "{what}");
+    }
+    // the passes are visible in the IR: variables in memory without them, phis with them
+    let slots = stdout(&be("build", &["--emit", "be-ir", "--no-opt"], &f));
+    let ssa = stdout(&be("build", &["--emit", "be-ir"], &f));
+    assert!(slots.contains("slot") && !slots.contains("phi"), "{slots}");
+    assert!(ssa.contains("phi") && !ssa.contains("slot"), "{ssa}");
+    for (what, extension) in [("asm", "s"), ("obj", "o")] {
+        for level in ["-O0", "-O1", "-O2", "-O3"] {
+            let o = be("build", &["--emit", what, level], &f);
+            assert_eq!(code(&o), 0, "{what} {level}: {}", stderr(&o));
+            let out = dir.path(&format!("p.{extension}"));
+            assert!(std::fs::metadata(&out).unwrap().len() > 0, "{what} {level}");
+            std::fs::remove_file(out).unwrap();
+        }
+    }
+    // tokens and AST do not depend on the program being correct, only on what comes before
+    let wrong = dir.write("wrong.bex", "fn main() { let a = nothing }");
+    assert_eq!(code(&be("build", &["--emit", "ast"], &wrong)), 0);
+    assert_eq!(code(&be("build", &["--emit", "be-ir"], &wrong)), 1);
+    let broken = dir.write("broken.bex", "fn main( {");
+    assert_eq!(code(&be("build", &["--emit", "tokens"], &broken)), 0);
+    assert_eq!(code(&be("build", &["--emit", "ast"], &broken)), 1);
+}
+
+#[test]
+fn stats_go_to_stderr() {
+    let dir = Scratch::new("cli_stats");
+    let f = dir.write("p.bex", COUNT);
+    let o = be("jit", &["--stats", "--gvn", "--sccp"], &f);
+    assert_eq!((stdout(&o).as_str(), code(&o)), ("12\n", 0));
+    for text in ["be-ir lowered", "be-opt passes", "ssa (mem2reg)", "sccp", "gvn", "be-ir final", "llvm-ir -O0", "time (ms)"] {
+        assert!(stderr(&o).contains(text), "{text}\n{}", stderr(&o));
+    }
+}
+
+#[test]
+fn errors_in_the_program_have_exit_code_1_and_a_position() {
+    let dir = Scratch::new("cli_errors");
+    for (name, src, message, at) in [
+        ("lexer", "fn main() {\n    print(\"a)\n}\n", "unterminated string", "2:11"),
+        ("parser", "fn main() {\n    let = 1\n}\n", "expected a name", "2:9"),
+        ("check", "fn main() {\n    const k = 1\n    k += 1\n}\n", "cannot assign to the constant 'k'", "3:5"),
+        ("type", "fn main() {\n    const é = 1 const b: bool = é\n}\n", "type mismatch: expected bool, got int", "2:33"),
+    ] {
+        let f = dir.write(&format!("{name}.bex"), src);
+        for cmd in ["check", "build", "run", "jit"] {
+            let o = be(cmd, &[], &f);
+            let e = stderr(&o);
+            assert_eq!(code(&o), 1, "{cmd} {name}: {e}");
+            assert!(o.stdout.is_empty(), "{cmd} {name}");
+            assert!(e.starts_with(&format!("error: {message}")), "{cmd} {name}: {e}");
+            assert!(e.contains(&format!("{}:{at}\n", f.display())), "{cmd} {name}: {e}");
+            assert!(e.contains("aborting due to 1 error"), "{cmd} {name}: {e}");
+        }
+        assert!(!dir.path(name).exists(), "no executable is written");
+    }
+    for cmd in ["check", "run"] {
+        let o = cli(&[cmd, "/nonexistent/x.bex"]);
+        assert_eq!(code(&o), 1);
+        assert!(stderr(&o).contains("/nonexistent/x.bex"), "{}", stderr(&o));
+    }
+}
+
+#[test]
+fn invalid_options_and_combinations() {
+    let dir = Scratch::new("cli_options");
+    let file = dir.write("p.bex", COUNT);
+    let f = file.to_str().unwrap();
+    // usage errors: code 2, and the options are shown
+    for (args, message) in [
+        (&["jit", "--no-opt", "--be-opt", f][..], "contradictory pass options"),
+        (&["jit", "--no-ssa", "--ssa", f][..], "contradictory pass options"),
+        (&["jit", "--bogus", f][..], "unknown option `--bogus`"),
+        (&["jit", "--v04", f][..], "unknown option `--v04`"),
+        (&["jit", "-O4", f][..], "unknown option `-O4`"),
+        (&["jit"][..], "missing input file"),
+        (&["dance", f][..], "unknown command `dance`"),
+        (&["jit", f, "-o"][..], "`-o` needs a path"),
+        (&["jit", f, "--emit"][..], "`--emit` needs a value"),
+    ] {
+        let o = cli(args);
+        assert_eq!(code(&o), 2, "{args:?}");
+        assert!(stderr(&o).contains(message) && stderr(&o).contains("USAGE"), "{args:?}: {}", stderr(&o));
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+    for (args, message) in [
+        (&["jit", "--no-ssa", "--gvn", f][..], "`--gvn` and `--sccp` require SSA"),
+        (&["jit", "--no-opt", "--sccp", f][..], "`--gvn` and `--sccp` require SSA"),
+        (&["build", "--emit", "poem", f][..], "unsupported combination: `build` with `--emit poem`"),
+    ] {
+        let o = cli(args);
+        assert_eq!(code(&o), 1, "{args:?}");
+        assert!(stderr(&o).contains(message), "{args:?}: {}", stderr(&o));
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+    // the order does not matter, and SSA does not need the optimiser
+    for args in [&["jit", f, "-O2"][..], &["jit", "-O2", f, "--gvn"], &["jit", "--no-opt", f, "--ssa", "--sccp"]] {
+        let o = cli(args);
+        assert_eq!((stdout(&o).as_str(), code(&o)), ("12\n", 0), "{args:?}: {}", stderr(&o));
+    }
+}

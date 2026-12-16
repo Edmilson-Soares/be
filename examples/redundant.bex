@@ -1,0 +1,19 @@
+// Repeated computations: in the same block, in a block that always runs after
+// another one, and with the operands swapped (`a + b` and `b + a`).
+// area(3, 2): 5 * 5 + 5 * 2 + 5 * 5 = 60
+// expect-exit: 0
+// expect-out: 60
+fn area(a: int, b: int): int {
+    const s = (a + b) * (b + a)
+    let r = 0
+    if a > b {
+        r = (a + b) * 2
+    } else {
+        r = (a + b) * 3
+    }
+    return s + r + (a + b) * (a + b)
+}
+
+fn main() {
+    print(area(3, 2))
+}

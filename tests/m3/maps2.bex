@@ -1,0 +1,44 @@
+struct Tag { name = "t"; hits = 0 }
+struct Index {
+    by_name: map<str, Tag> = {}
+    words: map<str, list<str>> = {}
+    fn add(n: String) { let t = new Tag(); t.name = String(n); self.by_name[n] = t }
+    fn hit(n) { self.by_name[n].hits += 1 }
+}
+fn total(m) { let t = 0 for k, v in m { t += v } return t }
+fn put(m: &mut map<str, int>) { m["z"] = 26 }
+
+fn main() {
+    let ix = new Index()
+    ix.add("a" + "b")
+    ix.add("cd")
+    ix.hit("ab")
+    ix.hit("ab")
+    ix.add("cd")
+    print(ix.by_name["ab"].hits, ix.by_name["cd"].hits, len(ix.by_name), ix.by_name.has("zz"))
+    ix.words["k"] = ["one"]
+    ix.words["k"].push("two")
+    ix.words["k"] = ["three", "four"]
+    print(ix.words)
+    let m: map<str, str> = {a: "A", b: "B" + "!"}
+    m["a"] = "other" + "!"
+    print(m)
+    print(m.remove("a"), m.remove("zz"))
+    print(m, m.get("b", "-"), m.get("zz", "-" + "-"))
+    let d = m["b"]
+    print(d, typeof(m), m.keys())
+    let e = d + "?"
+    m["c"] = e
+    let counts: map<char, int> = {}
+    let text: list<char> = ['a', 'b', 'a', 'a']
+    for c in text { counts[c] = counts.get(c, 0) + 1 }
+    print(counts, m)
+    let big: map<int, int> = {}
+    for i in 0..200 { big[i * 7] = i }
+    for i in 0..100 { big.remove(i * 7) }
+    print(len(big), big.has(0), big[700], big.get(693, -1))
+    let n = {a: 1}
+    put(&mut n)
+    let moved = n
+    print(total(moved), total({q: 5}), moved)
+}

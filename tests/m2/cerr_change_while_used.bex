@@ -1,0 +1,7 @@
+fn f(x: &mut String): int { *x += "y" return 1 }
+
+fn main() {
+    let a = String("x")
+    let r = &mut a
+    print(*r, f(r))
+}

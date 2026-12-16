@@ -1,0 +1,20 @@
+fn main() {
+    for i in 0..5 {
+        if i == 2 { continue }
+        if i == 4 { break }
+        print("i =", i)
+    }
+    let total = 0
+    for _ in 0..3 { total += 1 }
+    for i in 0..4 {
+        for j in i..4 { total += i * j }
+    }
+    let n = 0
+    loop {
+        n += 1
+        if n == 10 { break }
+    }
+    for i in 5..0 { print("never", i) }
+    for i in 0..3 { let x = i * 2 print(x) }
+    print(total, n)
+}

@@ -1,0 +1,5 @@
+fn f() { if true { return 1, nil } return nil, error("x") }
+
+fn main() {
+    print(1 + f())
+}

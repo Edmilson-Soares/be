@@ -1,0 +1,6 @@
+fn main() {
+    const c = chan<String>(1)
+    const s = "a" + "b"
+    c <- s
+    print(s)
+}

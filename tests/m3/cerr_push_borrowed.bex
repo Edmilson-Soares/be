@@ -1,0 +1,6 @@
+fn main() {
+    let l = ["a"]
+    let v: str = l[0]
+    l.push("b")
+    print(v)
+}

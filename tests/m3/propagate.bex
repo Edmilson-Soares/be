@@ -1,0 +1,66 @@
+struct Tag { name: String = "t" + "!" }
+struct User {
+    name: String = "u" + "?"
+    tags: list<String> = ["a" + "b"]
+    meta: map<String, Tag> = {}
+    fn rename(n: String) { const v = check(n)? self.name = v return nil, nil }
+}
+fn check(s: String) { if len(s) == 0 { return nil, error("empty " + "name") } return s, nil }
+fn fail(): (int, error) { return nil, error("no" + "!") }
+fn failText(): (String, error) { return "partial" + "!", error("bad") }
+fn failList() { if true { return nil, error("list") } return ["x"], nil }
+fn make(n: String) { let u = new User() u.name = check(n)? return u, nil }
+fn take(a: String, b: int) { print(a, b) return 1 }
+fn peek(a, b) { print(len(a), b) return 1 }
+struct P { a: String = "" new(s: String, n: int) { self.a = s } }
+
+// temporaries alive at the moment the error propagates
+fn t1() { print("a" + "b", fail()?) return 0, nil }
+fn t2() { let x = "k" + "v" take(x, fail()?) return 0, nil }
+fn t3() { const l = ["p" + "q", failText()?] return len(l), nil }
+fn t4() { const m = {a: "1" + "2", b: failText()?} return len(m), nil }
+fn t5() { const s = ("l" + "r") + failText()? return len(s), nil }
+fn t6() { peek(["z" + "z"], fail()?) return 0, nil }
+fn t7() { const p = new P("c" + "d", fail()?) return 0, nil }
+fn t8() { let l: list<String> = ["m" + "n"] l[fail()?] = "new" + "er" return 0, nil }
+fn t9() { let u = new User() u.meta["k" + "1"] = new Tag() u.tags.push(failText()?) return 0, nil }
+fn t10() { for i in 0..3 { let s = "loop" + str(i) if i == 2 { const v = fail()? print(v) } } return 0, nil }
+fn t11() { for x in ["e" + "f", "g" + "h"] { const v = failList()? print(x, v) } return 0, nil }
+fn t12() { const x = true ? "y" + failText()? : "n" return len(x), nil }
+fn t13() { const u = make("")? print(u.name) return 0, nil }
+fn t14() { let s = "keep" + "!" s += failText()? return len(s), nil }
+fn t15() { let u = new User() u.rename("")? return 0, nil }
+fn t16() { let e = error("old" + "!") print(e, fail()?) return 0, nil }
+fn run(n: int) {
+    if n == 1 { return t1()?, nil }
+    if n == 2 { return t2()?, nil }
+    if n == 3 { return t3()?, nil }
+    if n == 4 { return t4()?, nil }
+    if n == 5 { return t5()?, nil }
+    if n == 6 { return t6()?, nil }
+    if n == 7 { return t7()?, nil }
+    if n == 8 { return t8()?, nil }
+    if n == 9 { return t9()?, nil }
+    if n == 10 { return t10()?, nil }
+    if n == 11 { return t11()?, nil }
+    if n == 12 { return t12()?, nil }
+    if n == 13 { return t13()?, nil }
+    if n == 14 { return t14()?, nil }
+    if n == 15 { return t15()?, nil }
+    return t16()?, nil
+}
+
+fn main() {
+    for n in 1..17 {
+        const v, err = run(n)
+        print(n, v, err)
+    }
+    const u, ue = make("bob" + "")
+    if ue { print(ue) } else { print(u.name, u.tags) }
+    const g, ge = make("")
+    if !ge { print(g.name) }
+    const l, le = failList()
+    if le != nil { print("no list") } else { print(l) }
+    const l2, le2 = failList()
+    if le2 == nil { print(l2) }
+}

@@ -1,0 +1,11 @@
+moved text
+end true
+end false
+B A
+0 s
+1 s0
+2 s01
+3 s012
+x
+x
+Result: BÊ Value: 42 p pp

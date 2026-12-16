@@ -1,0 +1,5 @@
+import { g } from "./broken"
+
+fn main() {
+    print(g())
+}

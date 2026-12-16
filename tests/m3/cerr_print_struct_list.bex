@@ -1,0 +1,5 @@
+struct P { n = 0 }
+
+fn main() {
+    print([new P()])
+}

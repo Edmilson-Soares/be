@@ -1,0 +1,3 @@
+extern fn exit(c: i32)
+
+fn main() {}

@@ -1,0 +1,6 @@
+fn main() {
+    let a = String("x")
+    let f = true
+    if f { let b = a }
+    print(a)
+}

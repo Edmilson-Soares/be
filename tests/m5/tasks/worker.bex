@@ -1,0 +1,4 @@
+export fn produce(out: chan<String>, n: int) {
+    for i in 0..n { out <- "item" + str(i) }
+    close(out)
+}

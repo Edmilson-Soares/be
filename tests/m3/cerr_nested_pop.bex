@@ -1,0 +1,6 @@
+fn f(x: list<int>): int { return 1 }
+
+fn main() {
+    let l = [[1]]
+    l[0].push(f(l.pop()))
+}

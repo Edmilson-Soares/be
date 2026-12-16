@@ -1,0 +1,23 @@
+let made = 0
+fn make(n: int) { made += 1 return "msg" + str(n) }
+
+fn main() {
+    const full = chan<String>(1)
+    full <- "x" + ""
+    const room = chan<String>(1)
+    for i in 0..3 {
+        select {
+            case full <- make(i): print("sent")
+            case <-timeout(1ms): print("timeout", i)
+        }
+    }
+    print(made)
+    for i in 0..3 {
+        let message = "owned" + str(i)
+        select {
+            case room <- message: print("sent", i)
+            default: print("busy", i)
+        }
+    }
+    print(<-room, <-full)
+}

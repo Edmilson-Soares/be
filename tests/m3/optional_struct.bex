@@ -1,0 +1,58 @@
+struct Node {
+    name: String = "n" + "?"
+    next: Node? = nil
+    tag: String? = nil
+    hits: int? = nil
+}
+fn chain(n: int) {
+    let head = new Node()
+    head.name = "n" + str(n)
+    if n > 0 { head.next = chain(n - 1) }
+    return head
+}
+fn length(node: &Node?) {
+    if node == nil { return 0 }
+    return 1 + length(&node.next)
+}
+fn lookup(i: int): (Node?, error) {
+    if i < 0 { return nil, error("bad") }
+    if i == 0 { return nil, nil }
+    return new Node(), nil
+}
+fn make(i: int) { if i > 0 { return new Node() } return nil }
+fn fails(): (int, error) { return nil, error("no" + "!") }
+fn leak() {
+    let a: int? = 1
+    let b: String? = "x" + "y"
+    print(a, b ?? "z", fails()?)
+    return 0, nil
+}
+
+fn main() {
+    let h = chain(3)
+    print(length(&h.next), h.next == nil, h.tag, h.tag ?? "-", h.hits ?? 0)
+    h.tag = "t" + "g"
+    h.hits = 2
+    print(h.tag, h.hits, h.tag ?? "-")
+    h.tag = nil
+    let user: Node? = nil
+    if user == nil { user = new Node() }
+    user.name = "bob" + ""
+    print(user.name)
+    user = nil
+    print(user == nil)
+    for i in -1..2 {
+        const found, err = lookup(i)
+        if err { print(err) continue }
+        if found { print("found", found.name) } else { print("missing") }
+    }
+    const x = make(1) ?? new Node()
+    const y = make(0) ?? new Node()
+    print(x.name, y.name)
+    let stack: list<Node?> = [new Node(), nil]
+    const top = stack.pop()
+    const under = stack.pop()
+    print(top == nil, under == nil)
+    const _, le = leak()
+    print(le)
+}

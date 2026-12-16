@@ -1,0 +1,6 @@
+init base
+init left
+init right
+init main
+start
+left of base right of base

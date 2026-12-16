@@ -1,0 +1,21 @@
+// A constant that goes around a loop: `x` is always 1, so `x == 1` is always true
+// and the `y = 3` branch never runs.
+fn work(n: int): int {
+    let x = 1
+    let sum = 0
+    for i in 0..n {
+        let y = 0
+        if x == 1 {
+            y = 2
+        } else {
+            y = 3
+        }
+        x = y - 1
+        sum += x * 3 + i % 7
+    }
+    return sum
+}
+
+fn main() {
+    print(work(100000000))
+}

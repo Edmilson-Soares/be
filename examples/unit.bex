@@ -1,0 +1,16 @@
+// A function that returns no value, and `return` to leave it early.
+// expect-exit: 0
+// expect-out: zero
+// expect-out: non-zero
+fn say(n: int) {
+    if n == 0 {
+        print("zero")
+        return
+    }
+    print("non-zero")
+}
+
+fn main() {
+    say(0)
+    say(5)
+}

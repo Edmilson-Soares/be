@@ -1,0 +1,19 @@
+// Run-time benchmark: the body of `area` has repeated computations and is called many times.
+fn area(a: int, b: int): int {
+    const s = (a + b) * (b + a)
+    let r = 0
+    if a > b {
+        r = (a + b) * 2
+    } else {
+        r = (a + b) * 3
+    }
+    return s + r + (a + b) * (a + b)
+}
+
+fn main() {
+    let sum = 0
+    for i in 0..50000000 {
+        sum = (sum + area(i % 100, 3)) % 1000003
+    }
+    print(sum)
+}

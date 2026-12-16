@@ -1,0 +1,6 @@
+struct P { name = "x" }
+
+fn main() {
+    let a = new P()
+    let s: String = a.name
+}

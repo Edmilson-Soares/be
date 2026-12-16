@@ -1,0 +1,5 @@
+export default fn hello(name: str) { return "hello " + name }
+export fn checked(n: int): (int, error) {
+    if n < 0 { return 0, error("negative: " + str(n)) }
+    return n, nil
+}

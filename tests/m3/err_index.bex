@@ -1,0 +1,5 @@
+fn main() {
+    let l = [1]
+    let i = 5
+    print(l[i])
+}

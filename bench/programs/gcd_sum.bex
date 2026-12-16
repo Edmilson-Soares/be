@@ -1,0 +1,23 @@
+// Sum of gcd(i, j) for i, j in [1, N] (nested loops with a call, variables reassigned in a loop, rem).
+fn gcd(x: int, y: int): int {
+    let a = x
+    let b = y
+    while b != 0 {
+        const t = a % b
+        a = b
+        b = t
+    }
+    return a
+}
+
+fn run(limit: int): int {
+    let sum = 0
+    for i in 1..limit + 1 {
+        for j in 1..limit + 1 { sum += gcd(i, j) }
+    }
+    return sum
+}
+
+fn main() {
+    print(run(@N@))
+}

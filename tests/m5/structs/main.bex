@@ -1,0 +1,24 @@
+import { Point, origin, hello, checked } from "./shapes/index"
+import P from "./shapes/point"
+import greet from "./shapes/greet"
+import * as shapes from "./shapes/index"
+fn total(p: shapes.Point): int { return p.sum() }
+fn run(n: int): (int, error) {
+    const x = shapes.checked(n)?
+    return x + 1, nil
+}
+
+fn main() {
+    const a = new Point(1, 2)
+    const b = new P(3, 4)
+    const c = new shapes.Point(5, 6)
+    let all: list<Point> = [a]
+    all.push(b)
+    all.push(c)
+    for p in all { print(p.sum()) }
+    print(total(origin()), greet("x"), hello("y"), shapes.hello("z"))
+    const v, err = checked(-1)
+    if err != nil { print(err) } else { print(v) }
+    const w, e2 = run(4)
+    if e2 == nil { print(w) }
+}

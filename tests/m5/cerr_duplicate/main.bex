@@ -1,0 +1,4 @@
+import { f } from "./lib"
+fn f() { return 2 }
+
+fn main() {}

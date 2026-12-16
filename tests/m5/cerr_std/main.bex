@@ -1,0 +1,3 @@
+import std from "be:std"
+
+fn main() {}

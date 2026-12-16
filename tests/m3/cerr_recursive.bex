@@ -1,0 +1,3 @@
+struct P { next: P = new P() }
+
+fn main() {}

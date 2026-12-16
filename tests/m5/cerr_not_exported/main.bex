@@ -1,0 +1,5 @@
+import { hidden } from "./lib"
+
+fn main() {
+    print(hidden())
+}
