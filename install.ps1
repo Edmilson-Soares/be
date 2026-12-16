@@ -40,7 +40,15 @@ if (-not $version) {
         # the API answers a limited number of times to each network; the feed has no limit
         $feed = (Invoke-WebRequest "https://github.com/$repo/releases.atom" -UseBasicParsing).Content
         if ($feed -is [byte[]]) { $feed = [Text.Encoding]::UTF8.GetString($feed) }
-        if ($feed -match '/releases/tag/v([^"]+)"') { $version = $Matches[1] }
+        # it also has the tags whose files are not there yet: the newest one with files
+        foreach ($found in [regex]::Matches($feed, '/releases/tag/v([0-9A-Za-z.-]+)"') | Select-Object -First 5) {
+            $v = $found.Groups[1].Value
+            try {
+                Invoke-WebRequest "https://github.com/$repo/releases/download/v$v/SHA256SUMS" -UseBasicParsing | Out-Null
+                $version = $v
+                break
+            } catch { }
+        }
     }
     if (-not $version) { throw "there is no release yet" }
 }
