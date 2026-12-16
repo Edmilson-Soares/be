@@ -23,7 +23,7 @@ The language is in development. What exists today is described by milestone:
 | `docs/M3.md` | structs, lists, maps, errors, optionals |
 | `docs/M4.md` | tasks, channels, `select` |
 | `docs/M5.md` | `main` and modules |
-| `docs/STDLIB.md` | the standard modules: `be:math`, `be:test` |
+| `docs/STDLIB.md` | the standard modules: `be:math`, `be:io`, `be:time`, `be:test` |
 | `docs/PACKAGES.md` | projects, `be add` and libraries from git |
 
 Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
