@@ -42,5 +42,12 @@ jobs:
           cd dist
           cat *.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
+          # also the executables alone, such as be-linux-x86_64 and be-windows-x86_64.exe
+          mkdir alone
+          for platform in linux-x86_64 linux-arm64 macos-x86_64 macos-arm64; do
+            tar -xzOf "be-${TAG#v}-$platform.tar.gz" "be-${TAG#v}-$platform/be" > "alone/be-$platform"
+          done
+          unzip -p "be-${TAG#v}-windows-x86_64.zip" '*be.exe' > alone/be-windows-x86_64.exe
+          (cd alone && sha256sum *) >> SHA256SUMS
           case "$TAG" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
-          gh release create "$TAG" *.tar.gz *.zip *.vsix SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "BÊ ${TAG#v}" --generate-notes --verify-tag $kind
+          gh release create "$TAG" *.tar.gz *.zip *.vsix alone/* SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "BÊ ${TAG#v}" --generate-notes --verify-tag $kind
