@@ -45,7 +45,10 @@ for n in 2 3 4 8 32; do
   done
 done
 for i in 1 2 3 4 5; do
-  BE_CORES=4 $be jit "$dir/shared.bex" 2>&1 | cmp -s - "$dir/shared.out" || { echo "FAIL shared (BE_CORES=4)"; fail=1; }
+  BE_CORES=4 $be jit "$dir/shared.bex" >"$tmp/out" 2>"$tmp/err"; got=$?
+  if [ $got != 0 ] || ! cmp -s "$tmp/out" "$dir/shared.out"; then
+    echo "FAIL shared (BE_CORES=4): exit $got"; diff "$dir/shared.out" "$tmp/out" | head -5; head -5 "$tmp/err"; fail=1
+  fi
 done
 for name in err_deadlock err_deadlock_tasks err_send_closed err_select_closed err_close_blocked; do
   BE_CORES=4 $be jit "$dir/$name.bex" >"$tmp/out" 2>"$tmp/err"; got=$?
