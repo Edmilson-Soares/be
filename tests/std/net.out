@@ -1,0 +1,24 @@
+true true
+echo one
+echo two
+echo olá
+
+end
+false
+error: the connection is closed
+30
+error: timed out
+error: the connection is closed
+2621440
+stopped: the connection is closed
+true
+error: "": is not an address: use host:port
+error: localhost: is not an address: use host:port
+error: 127.0.0.1:99999: is not an address: use host:port
+error: 127.0.0.1:x: is not an address: use host:port
+error: ::1:80: is not an address: use host:port
+error: :80: is not an address: use host:port
+hello udp true
+error: timed out
+true [127.0.0.1]
+true

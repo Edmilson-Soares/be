@@ -113,6 +113,60 @@ A value is read with the path to it: `user.tags[0]`, `[-1]` for the last one, `[
 
 Fogu gives maps and lists (`data.name`), which need values of any type. Keys keep their order, and `1e999` is an error instead of `null`.
 
+## `be:net`
+
+```
+import { tcpListen, tcpConnect, Stream } from "be:net"
+
+fn handle(conn: Stream) {
+    while true {
+        const line, err = conn.readLine()
+        if err { break }
+        if line == nil { break }                    // the other side ended
+        const _, failed = conn.write("echo " + line + "\n")
+        if failed { break }
+    }
+    conn.close()
+}
+
+fn main() {
+    const server = tcpListen("127.0.0.1:8080")?
+    while true {
+        const conn = server.accept()?
+        be handle(conn)
+    }
+}
+```
+
+What has to wait gives the turn to the other tasks: one task per connection is the normal way. All tasks run on one thread. A program that only waits for the network is not a deadlock.
+
+Addresses are `"host:port"`, with brackets for IPv6 (`"[::1]:8080"`). To listen, port 0 is any free one, and `":8080"` is every IPv4 address of the machine.
+
+| | |
+|---|---|
+| `tcpListen(address)` | `(Listener, error)` |
+| `listener.accept()` | `(Stream, error)`, the next connection |
+| `tcpConnect(address)` `tcpConnectWithin(address, ms)` | `(Stream, error)`; the limit is for each address of the host |
+| `s.read()` | `(String?, error)`: what arrived, as soon as there is some; `nil` at the end |
+| `s.readLine()` | `(String?, error)`, without `\n` or `\r\n`; at most 16 MB |
+| `s.readBytes(n)` `s.readAll()` | `(String, error)`: exactly `n` bytes, or until the end |
+| `s.write(text)` | returns when the system has accepted all of it |
+| `s.finish()` | nothing more will be written; reading goes on |
+| `s.addr()` `s.peer()` `s.isOpen()` | the own address and the one of the other side |
+| `udpBind(address)` | `(Udp, error)` |
+| `u.sendTo(address, text)` `u.receive()` | `receive` gives a `Packet` with `text` and `sender` |
+| `resolve(host)` | `(list<String>, error)`: the IP addresses |
+| `x.setTimeout(ms)` | for each wait of the next operations, which then fail with `timed out`; 0 is no limit |
+| `x.close()` | a task that waits on it receives an error |
+| `x.share()` | the same connection or listener, for another task: one reads and the other writes |
+
+- Nothing closes by itself: a connection stays open until `close()`, or until the program ends. To use it after that is an error, and never reaches another connection.
+- The data is text: a zero byte is an error. `read` never divides a UTF-8 character.
+
+### Differences from Fogu
+
+There are no bytes and no TLS yet, so binary protocols cannot be read. The shared handle is explicit (`share()`).
+
 ## `be:time`
 
 | | |
