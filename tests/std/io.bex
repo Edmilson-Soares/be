@@ -37,6 +37,18 @@ fn main() {
     print(io.real("a/b/..")? == io.join(io.real(".")?, "a"), io.absolute("x/../y") == io.join(io.cwd(), "y"))
     io.chdir(before)?
     print(io.cwd() == before, io.isAbsolute(before))
+    const safe = io.join(dir, "safe.txt")
+    io.writeAtomic(safe, "old")?
+    io.writeAtomic(safe, "new text")?
+    io.fsync(safe)?
+    io.fsync(dir)?
+    const left = io.list(dir)?
+    print(io.readText(safe)?, left)
+    const _, noFile = io.fsync(io.join(dir, "missing"))
+    const _, noFolder = io.writeAtomic(io.join(dir, "no/safe.txt"), "x")
+    const _, aFolder = io.writeAtomic(dir, "x")
+    print(noFile != nil, noFolder != nil, aFolder != nil)
+    io.remove(safe)?
     io.removeAll(dir)?
     print(io.exists(dir))
 
