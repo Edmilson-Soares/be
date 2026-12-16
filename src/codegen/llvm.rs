@@ -422,7 +422,6 @@ fn windows_symbols() {
     use std::ffi::c_void;
     extern "C" {
         fn __chkstk();
-        fn _strdup();
         fn memcpy(to: *mut c_void, from: *const c_void, n: usize) -> *mut c_void;
         fn memmove(to: *mut c_void, from: *const c_void, n: usize) -> *mut c_void;
         fn memset(to: *mut c_void, value: i32, n: usize) -> *mut c_void;
@@ -434,13 +433,31 @@ fn windows_symbols() {
         (c"memcpy", memcpy as *const ()),
         (c"memmove", memmove as *const ()),
         (c"memset", memset as *const ()),
-        (c"strdup", _strdup as *const ()),
     ];
     for (name, address) in symbols {
         unsafe { inkwell::llvm_sys::support::LLVMAddSymbol(name.as_ptr(), address as *mut _) };
     }
-    // the functions of C that programs declare with `extern fn`
-    unsafe { inkwell::llvm_sys::support::LLVMLoadLibraryPermanently(c"ucrtbase.dll".as_ptr()) };
+}
+
+/// A function of the C library that programs declare with `extern fn`. All come from the same one: the
+/// process has several, and what one allocates another cannot free. POSIX names have a `_` there.
+#[cfg(windows)]
+fn c_function(name: &str) -> Option<usize> {
+    use std::ffi::{c_char, c_void, CString};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    let library = unsafe { LoadLibraryA(c"ucrtbase.dll".as_ptr()) };
+    if library.is_null() {
+        return None;
+    }
+    [name.to_string(), format!("_{name}")].into_iter().find_map(|n| {
+        let n = CString::new(n).ok()?;
+        let address = unsafe { GetProcAddress(library, n.as_ptr()) };
+        (!address.is_null()).then_some(address as usize)
+    })
 }
 
 /// Runs `main` directly through the LLVM Execution Engine.
@@ -454,10 +471,26 @@ pub fn jit_main(module: &Module<'_>, opt: u8) -> Result<i32, String> {
             ee.add_global_mapping(&f, addr);
         }
     }
-    unsafe {
+    #[cfg(windows)]
+    for f in module.get_functions().filter(|f| f.count_basic_blocks() == 0) {
+        let name = f.get_name().to_string_lossy();
+        if !name.starts_with("be_") && !name.starts_with("llvm.") {
+            if let Some(address) = c_function(&name) {
+                ee.add_global_mapping(&f, address);
+            }
+        }
+    }
+    let code = unsafe {
         let main = ee
             .get_function::<unsafe extern "C" fn() -> i32>("main")
             .map_err(|e| format!("JIT: {e}"))?;
-        Ok(main.call())
+        main.call()
+    };
+    // that library has its own buffers for what the program wrote with its functions
+    #[cfg(windows)]
+    if let Some(address) = c_function("fflush") {
+        let flush: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32 = unsafe { std::mem::transmute(address) };
+        unsafe { flush(std::ptr::null_mut()) };
     }
+    Ok(code)
 }

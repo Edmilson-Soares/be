@@ -9,7 +9,8 @@ fn at(dir: &Path, args: &[&str]) -> Output {
 
 /// The output without the times, which change.
 fn clean(o: &Output) -> String {
-    let text = stdout(o);
+    // only the names of the files have this separator here
+    let text = if cfg!(windows) { stdout(o).replace("tests\\", "tests/") } else { stdout(o) };
     let line = |l: &str| l.rsplit_once([' ', '(']).filter(|_| l.ends_with(" ms)") || l.ends_with(" ms]")).map_or(l.to_string(), |_| l[..l.rfind(['(', '[']).unwrap()].trim_end().to_string());
     text.lines().map(line).collect::<Vec<_>>().join("\n")
 }
