@@ -37,7 +37,7 @@ The types of the language live in `check.rs`. By the time a program is in BÊ IR
 
 ## Runtime
 
-`crates/be-std` is compiled twice: as a Rust library linked into the compiler, for `be jit`, and as a static library for each target, for `be build`. `scripts/std.sh` makes the second one and packs it into `prebuilt/std.pack`, which the compiler carries; the linker then takes only the functions that the program uses. `be build` and `be run` still need a C compiler (`cc`), but only to link.
+`crates/be-std` is compiled twice: as a Rust library linked into the compiler, for `be run` (JIT), and as a static library for each target, for `be build`. `scripts/std.sh` makes the second one and packs it into `prebuilt/std.pack`, which the compiler carries; the linker then takes only the functions that the program uses. `be build` and `be run` still need a C compiler (`cc`), but only to link.
 
 A program also leaves behind what it does not use of the standard modules written in BÊ: `modules.rs` follows the names from the program and drops the other declarations, with their top-level variables. `s.upper()` and the other methods of text and lists are functions of `std/prelude.bex`, which is loaded only if one of those names appears.
 

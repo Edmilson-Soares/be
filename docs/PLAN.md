@@ -117,7 +117,19 @@ Ownership: a channel **moves** the value; an `emit` **lends it** to the listener
 
 ## Tools
 
-`be run | build | check | fmt | test`, and a VS Code extension (`editors/vscode`). `fmt` does not exist yet.
+`be run | build | build run | check | fmt | test`, and a VS Code extension (`editors/vscode`). `fmt` does not exist yet.
+
+### Running and compiling
+
+| Task | State |
+|---|---|
+| one `be` with the compiler and the runtime: `be run` in memory, with the JIT; `be build`; `be build run` | **done** in 0.5.0-beta.3 |
+| LLVM through [Inkwell](https://github.com/TheDan64/inkwell), the only interface of `src/codegen` | **done** |
+| `llvm-sys` directly | only for what Inkwell does not give, in a function of its own that says why, and from the one that Inkwell exports (`inkwell::llvm_sys`), so that there is a single version. Today it is one call: `LLVMAddSymbol`, for the JIT on Windows |
+| keep the object code of `be run` between runs, by the hash of the sources, the options and the version | next: measure first, with a program of several modules |
+| compile each function when it is called for the first time (ORC, lazy) | after that, if the start of large programs needs it; here `llvm-sys` may be necessary |
+| the short forms of the CLI of Fogu: `be app.bex args`, `be .`, `be -e`, `be -p`, `#!/usr/bin/env be` | **done** in 0.5.0-beta.3 |
+| the others: `--watch` (run again when a file changes), scripts in `be.toml` (`be dev`), `.env`, `be doc`, a REPL | in this order, after `be:http`: a server is what most needs `--watch` |
 
 ## Architecture of what is missing
 
@@ -134,7 +146,7 @@ Request: as in Go, the executable of `be` and the programs that it makes need no
 | macOS programs | only `libSystem`, which is part of the system (Go does the same) |
 | Windows programs | only DLLs of the system |
 | `be build` without a C compiler | `be` brings the runtime and the modules already compiled for each target, the C library (musl, MinGW-w64) and a linker (`lld`, part of LLVM). Any system then builds for all |
-| `be` on Linux | today it needs glibc 2.35; static, as its programs. `be jit` with `[link]` loads a library, which a static program cannot do: there it builds and runs an executable |
+| `be` on Linux | today it needs glibc 2.35; static, as its programs. `be run` with `[link]` loads a library, which a static program cannot do: there it builds and runs an executable |
 
 A C compiler will only be needed for the C files of `[link]`.
 

@@ -1,6 +1,6 @@
 //! `[link]` in `be.toml`: libraries of other languages, for the functions declared with `extern fn`.
 //!
-//! What is compiled stays in `build/native/<target>/<package>/<name>/` of the project that is being
+//! What is compiled stays in `build/.native/<target>/<package>/<name>/` of the project that is being
 //! built, also for its packages: the store of packages never changes.
 
 use super::packages;
@@ -31,7 +31,8 @@ pub fn libraries(input: &Path, compiler: &Toolchain, target: Option<&Target>, re
     let input = super::canonicalize(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let Some(project) = project::find(input.parent().unwrap_or(&input))? else { return Ok(Vec::new()) };
     let name = target.map(|t| t.name).or(compiler.triple).unwrap_or("host");
-    let folder = project.root.join("build/native").join(name);
+    // no project has this name: its executable is also in `build`
+    let folder = project.root.join("build/.native").join(name);
     let mut args = Vec::new();
     let build = |owner: &Project, downloaded: bool, args: &mut Vec<String>| {
         for (name, source) in &owner.link {

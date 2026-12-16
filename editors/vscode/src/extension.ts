@@ -166,13 +166,13 @@ async function runTests(uri?: vscode.Uri, name?: string): Promise<void> {
 }
 
 /** The project when the file is its entry or one of its modules; a file with its own main runs alone. */
-async function program(command: 'run' | 'build', uri?: vscode.Uri): Promise<void> {
+async function program(command: 'run' | 'build' | 'build run', uri?: vscode.Uri): Promise<void> {
   const file = (uri ?? vscode.window.activeTextEditor?.document.uri)?.fsPath
   if (!file) return
   await vscode.workspace.saveAll(false)
   const root = core.projectOf(file)
   const alone = !root || (core.entryOf(root) !== file && core.hasMain(readFileSync(file, 'utf8')))
-  await terminal(command, alone ? [command, file] : [command], alone ? dirname(file) : root)
+  await terminal(command, [...command.split(' '), ...(alone ? [file] : [])], alone ? dirname(file) : root)
 }
 
 function currentProject(): string | undefined {
@@ -317,6 +317,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void loadStandard().then(checkAll)
     }),
     vscode.commands.registerCommand('be.run', (uri?: vscode.Uri) => program('run', uri)),
+    vscode.commands.registerCommand('be.buildRun', (uri?: vscode.Uri) => program('build run', uri)),
     vscode.commands.registerCommand('be.build', (uri?: vscode.Uri) => program('build', uri)),
     vscode.commands.registerCommand('be.test', () => runTests()),
     vscode.commands.registerCommand('be.testOne', runTests),

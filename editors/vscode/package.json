@@ -58,6 +58,7 @@
     "commands": [
       { "command": "be.run", "title": "Run", "category": "BÊ", "icon": "$(play)" },
       { "command": "be.build", "title": "Build Executable", "category": "BÊ" },
+      { "command": "be.buildRun", "title": "Build Executable and Run", "category": "BÊ" },
       { "command": "be.test", "title": "Run All Tests", "category": "BÊ" },
       { "command": "be.newProject", "title": "New Project...", "category": "BÊ" },
       { "command": "be.addPackage", "title": "Add Package...", "category": "BÊ" },
@@ -67,7 +68,8 @@
       "editor/title/run": [{ "command": "be.run", "when": "resourceLangId == be && resourceScheme == file", "group": "navigation" }],
       "commandPalette": [
         { "command": "be.run", "when": "resourceLangId == be" },
-        { "command": "be.build", "when": "resourceLangId == be" }
+        { "command": "be.build", "when": "resourceLangId == be" },
+        { "command": "be.buildRun", "when": "resourceLangId == be" }
       ]
     }
   },

@@ -25,10 +25,13 @@ fn a_new_project_runs_and_builds() {
 
     // the project is found from any of its folders
     for here in [root.clone(), root.join("src")] {
-        for args in [&["run"][..], &["jit", "-O2"]] {
+        for args in [&["build", "run"][..], &["run"], &["jit", "-O2"]] {
             let o = at(&here, args);
             assert_eq!((stdout(&o).as_str(), code(&o)), ("Hello from hello!\n", 0), "{args:?}: {}", stderr(&o));
         }
+    }
+    for (here, folder) in [(root.clone(), "."), (dir.path(""), "./hello")] {
+        assert_eq!(stdout(&at(&here, &[folder])), "Hello from hello!\n", "{folder}");
     }
     assert_eq!(code(&at(&root, &["check"])), 0);
     assert_eq!(code(&at(&root.join("src"), &["build"])), 0);

@@ -11,10 +11,10 @@ fail=0; n=0
 for f in examples/*.bex; do
     exp=$(sed -n 's|^// expect-exit: *||p' "$f" | head -1)
     sed -n 's|^// expect-out: ||p' "$f" >"$tmp/exp"
-    for mode in jit run; do
+    for mode in run "build run"; do
         n=$((n+1))
         set +e
-        "$be" "$mode" "$f" -O2 >"$tmp/out" 2>/dev/null
+        "$be" $mode "$f" -O2 >"$tmp/out" 2>/dev/null
         code=$?
         set -e
         [ -n "$exp" ] && [ "$code" -ne "$exp" ] && { echo "FAIL $mode $f: exit $code, expected $exp"; fail=1; }

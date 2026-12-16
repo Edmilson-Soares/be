@@ -56,6 +56,10 @@ fn tokens(src: &str, base: usize, depth: usize) -> Result<Vec<Token>, Diagnostic
     if src.starts_with('\u{FEFF}') {
         i = 3;
     }
+    // `#!/usr/bin/env be`: the system reads this line, of a file that runs by itself
+    if src[i..].starts_with("#!") {
+        i = src.find('\n').unwrap_or(src.len());
+    }
     while i < src.len() {
         let rest = &src[i..];
         let c = rest.chars().next().unwrap();

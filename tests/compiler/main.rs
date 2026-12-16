@@ -81,7 +81,7 @@ impl Drop for Scratch {
 
 /// `be <cmd> <flags> <file>`.
 pub fn be(cmd: &str, flags: &[&str], file: &Path) -> Output {
-    Command::new(BE).arg(cmd).args(flags).arg(file).output().unwrap()
+    Command::new(BE).args(cmd.split(' ')).args(flags).arg(file).output().unwrap()
 }
 
 pub fn stdout(o: &Output) -> String {

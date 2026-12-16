@@ -4,7 +4,7 @@ Support for `.bex` files:
 
 - highlighting, also in the code blocks of Markdown (` ```be `);
 - errors while typing, from `be check`;
-- **Run** above `fn main`, in the title of the editor and in the command palette; **Run Test** above each test of a `*.test.bex` file; also *Run All Tests*, *Build Executable*, *New Project*, *Add Package* and *Install Packages*;
+- **Run** above `fn main`, in the title of the editor and in the command palette; **Run Test** above each test of a `*.test.bex` file; also *Run All Tests*, *Build Executable*, *Build Executable and Run*, *New Project*, *Add Package* and *Install Packages*;
 - types: what can come after a dot, also in `std.io.fs.`, `f()?.` and `text.split(",")[0].`; the type of a variable, the declaration and the comment of a function, and its arguments while they are written;
 - go to definition, also inside the standard modules; outline and snippets.
 

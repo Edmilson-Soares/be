@@ -10,8 +10,8 @@ for f in "$dir"/*.bex; do
   name=$(basename "$f" .bex)
   case $name in
     cerr_*) modes="check" ;;
-    err_*) modes="jit:-O0 run:-O2" ;;
-    *) modes="jit:-O0 jit:-O2 run:-O0 run:-O2 run:--gvn:--sccp:-O2 run:--no-opt:-O0" ;;
+    err_*) modes="jit:-O0 build:run:-O2" ;;
+    *) modes="jit:-O0 jit:-O2 build:run:-O0 build:run:-O2 build:run:--gvn:--sccp:-O2 build:run:--no-opt:-O0" ;;
   esac
   for mode in $modes; do
     BE_MEMCHECK=1 $be $(echo "$mode" | tr : ' ') "$f" </dev/null >"$tmp/out" 2>"$tmp/err"; got=$?
