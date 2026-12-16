@@ -1,7 +1,7 @@
 # Installs BE on Windows: downloads the compiler of the latest release, checks it, and adds it to your PATH.
 #
 #   powershell -c "iex (irm https://raw.githubusercontent.com/Edmilson-Soares/be/main/install.ps1)"
-#   $env:BE_VERSION = "0.5.0-beta.2"; iex (irm https://raw.githubusercontent.com/Edmilson-Soares/be/main/install.ps1)
+#   $env:BE_VERSION = "0.5.0-beta.3"; iex (irm https://raw.githubusercontent.com/Edmilson-Soares/be/main/install.ps1)
 #   .\install.ps1 -Dir D:\tools\be      another folder (the default is %USERPROFILE%\.be\bin)
 #   .\install.ps1 -NoPath               does not change the PATH
 #   .\install.ps1 -Uninstall
