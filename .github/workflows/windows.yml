@@ -17,6 +17,7 @@ jobs:
       run:
         shell: bash
     env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc # explicit, or llvm-sys looks for static system libraries
       CC: clang-cl # the runtime uses functions that Microsoft's compiler does not have
     steps:
       - uses: actions/checkout@v7
@@ -47,15 +48,15 @@ jobs:
         run: |
           gcc -dumpmachine; clang -dumpmachine
           status=0
-          BE_CC=gcc scripts/smoke.sh target/release/be.exe || status=1
-          BE_CC=clang scripts/smoke.sh target/release/be.exe || status=1
+          BE_CC=gcc scripts/smoke.sh target/x86_64-pc-windows-msvc/release/be.exe || status=1
+          BE_CC=clang scripts/smoke.sh target/x86_64-pc-windows-msvc/release/be.exe || status=1
           exit $status
 
       - name: Test
         run: cargo test --release --locked --no-fail-fast
 
       - name: Test the standard modules
-        run: BE=$PWD/target/release/be.exe sh tests/std/run.sh
+        run: BE=$PWD/target/x86_64-pc-windows-msvc/release/be.exe sh tests/std/run.sh
 
       - name: Package
         run: scripts/package.sh windows-x86_64
