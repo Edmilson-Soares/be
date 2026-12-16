@@ -44,7 +44,7 @@ Still missing: final logo, registration of the extension in editors, domains.
 
 The brand rule is to communicate only what is implemented. Today:
 
-- the runtime is written in **C** (`runtime/be_rt.c`), not in Rust; it is the compiler that is in Rust;
+- the runtime was written in C (`runtime/be_rt.c`) at the time; it is now in Rust (`crates/be-std`), as the compiler is;
 - `be fmt` does not exist;
 - "Superior Performance", in the proposed image, has no comparative measurement to support it.
 

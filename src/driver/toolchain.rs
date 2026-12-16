@@ -104,7 +104,7 @@ impl Toolchain {
     }
 
     /// The name that Rust gives to what is compiled for: the one of the files of `prebuilt`.
-    pub(super) fn prebuilt(&self) -> &'static str {
+    pub fn prebuilt(&self) -> &'static str {
         match (self.target, self.triple) {
             (Some(target), _) => target.name,
             (None, Some(triple)) => triple, // Windows
@@ -112,20 +112,21 @@ impl Toolchain {
         }
     }
 
-    /// `runtime`: C sources and libraries; `native`: the arguments for the libraries of `[link]`.
+    /// `runtime`: the files of `prebuilt`; `native`: the arguments for the libraries of `[link]`.
     pub(super) fn link_with(&self, object: &Path, runtime: &[PathBuf], native: &[String], out: &Path) -> Result<(), String> {
         let msvc = self.triple.is_some_and(|t| t.ends_with("msvc"));
         let mut command = Command::new(&self.command);
         command.args(&self.arguments).arg(object);
         command.args(native);
         if !runtime.is_empty() {
-            command.arg("-O2").args(runtime);
+            command.args(runtime);
             // what the library of Rust needs
             command.args(match self.system {
                 System::MacOs => &[][..],
                 System::Linux if self.is_static => &[],
                 System::Linux if self.command == "zig" => &["-pthread", "-ldl", "-lunwind"],
                 System::Linux => &["-pthread", "-ldl", "-static-libgcc"],
+                System::Windows if self.command == "zig" => &["-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lunwind"],
                 System::Windows => &["-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp"],
             });
             // without the parts that the program does not use, nor the debug information of Rust

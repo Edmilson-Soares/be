@@ -1,15 +1,12 @@
 //! `be:math`.
 
 use crate::global::Global;
-use std::ffi::c_char;
-
-extern "C" {
-    fn be_die_error(message: *const c_char);
-}
+use crate::runtime::output::die;
+use crate::runtime::text::{bytes, Str};
 
 #[no_mangle]
-pub unsafe extern "C" fn be_math_fail(message: *const c_char) {
-    unsafe { be_die_error(message) }
+pub unsafe extern "C" fn be_math_fail(message: Str) {
+    die(bytes(message))
 }
 
 /// From the C library of the system: some of those of Rust have other last digits.

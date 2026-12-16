@@ -9,7 +9,7 @@
                       |
   src/codegen     LLVM 19 via Inkwell
                       |
-        JIT  or  object + runtime/ -> native executable
+        JIT  or  object + library of crates/be-std -> native executable
 ```
 
 | Path | Role |
@@ -20,7 +20,7 @@
 | `src/driver/` | the command line (`cli.rs`) and the order of the phases (`mod.rs`) |
 | `src/types/` | the few types BÊ IR knows: `i32`, `i64`, `f64`, `bool`, `str`, unit |
 | `src/diag.rs` | error messages with file, line and column |
-| `runtime/be_rt.c` | the runtime, in C: printing, text, lists, maps, structs, errors, tasks and channels |
+| `crates/be-std` | in Rust: the runtime (`runtime/`: printing, text, lists, maps, errors, tasks and channels) and the native side of `be:*` (`base/`, `system/`, `network/`). It is linked into the compiler, for the JIT, and goes compiled for each target inside the compiler (`prebuilt/std.pack`, made by `scripts/std.sh`), for `be build` |
 
 ## Frontend
 
@@ -31,7 +31,7 @@
 | `check.rs` | types: inference, specialization of functions by argument type, errors and optionals; produces the typed program |
 | `own.rs` | ownership: moves, borrows and views |
 | `lower.rs` | typed program to BÊ IR, including where each value is freed |
-| `runtime.rs` | the boundary with `runtime/be_rt.c` |
+| `runtime.rs` | the boundary with `crates/be-std` |
 
 The types of the language live in `check.rs`. By the time a program is in BÊ IR, sized integers are `i64` values with range checks, and structs, lists and maps are addresses handled by the runtime.
 

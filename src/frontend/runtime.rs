@@ -1,8 +1,6 @@
-//! Boundary with the runtime and the native side of `be:*`: addresses for the JIT, and the source of what is in C.
+//! Boundary with `crates/be-std`, the runtime and the native side of `be:*`: its addresses, for the JIT.
 
 use be_std as _; // linked for its functions
-
-pub const SOURCE: &str = include_str!("../../runtime/be_rt.c");
 
 macro_rules! symbols {
     ($($name:ident),* $(,)?) => {
@@ -62,13 +60,8 @@ symbols!(
 
 /// Runs `f`, a program in this process: these are the arguments that `be:io` gives it.
 pub fn with_program_args<R>(args: &[String], f: impl FnOnce() -> R) -> R {
-    extern "C" {
-        fn be_io_program_args(count: i64, args: *const *const std::ffi::c_char);
-    }
-    let args: Vec<_> = args.iter().filter_map(|a| std::ffi::CString::new(a.as_str()).ok()).collect();
-    let pointers: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
-    unsafe { be_io_program_args(pointers.len() as i64, pointers.as_ptr()) };
+    be_std::system::io::set_program_args(Some(args.iter().map(Into::into).collect()));
     let result = f();
-    unsafe { be_io_program_args(-1, std::ptr::null()) };
+    be_std::system::io::set_program_args(None);
     result
 }

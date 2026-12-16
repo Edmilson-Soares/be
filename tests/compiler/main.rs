@@ -145,9 +145,15 @@ impl Native {
             names.join(", ")
         );
         let path = be::driver::executable_name(self.dir.path("programs"));
-        let mut inputs = vec![self.dir.write("programs_main.c", &main), self.dir.write("be_rt.c", be::frontend::runtime::SOURCE)];
+        let mut inputs = vec![self.dir.write("programs_main.c", &main)];
         inputs.extend_from_slice(&self.objects[1..]);
-        be::driver::toolchain::find().unwrap().link(&self.objects[0], &inputs, &path).unwrap();
+        let compiler = be::driver::toolchain::find().unwrap();
+        for (name, content) in be::driver::prebuilt::files(compiler.prebuilt()).unwrap() {
+            let library = self.dir.path(name);
+            std::fs::write(&library, content).unwrap();
+            inputs.push(library);
+        }
+        compiler.link(&self.objects[0], &inputs, &path).unwrap();
         Executable { path, _dir: self.dir }
     }
 }

@@ -2,18 +2,24 @@
 # Compiles crates/be-std for the targets of `be build` and leaves prebuilt/std.pack, which goes inside the compiler.
 # usage: scripts/std.sh          this machine and the other targets that rustup has
 #        scripts/std.sh --all    every target, as in the downloads (rustup adds what is missing)
+#        scripts/std.sh --ready  it is already there (CI makes it once for every system)
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
 all="x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnu x86_64-pc-windows-msvc"
-if [ "${1:-}" = --all ]; then
+if [ "${1:-}" = --ready ]; then
+    ls -l prebuilt/std.pack
+    exit 0
+elif [ "${1:-}" = --all ]; then
     rustup target add $all
     targets=$all
 else
     targets=
     for t in $all; do
-        [ ! -d "$(rustc --print sysroot)/lib/rustlib/$t/lib" ] || targets="$targets $t"
+        [ -d "$(rustc --print sysroot)/lib/rustlib/$t/lib" ] || continue
+        case $t in *-windows-gnu) command -v zig x86_64-w64-mingw32-dlltool >/dev/null || continue ;; esac
+        targets="$targets $t"
     done
 fi
 export MACOSX_DEPLOYMENT_TARGET=11.0
@@ -23,6 +29,16 @@ for t in $targets; do
     flags=
     library=$out/libbe_std.a
     case $t in
+      # the index of the libraries of the system: MinGW has a program for it, and zig too
+      *-windows-gnu)
+        if ! command -v x86_64-w64-mingw32-dlltool >/dev/null; then
+            command -v zig >/dev/null || { echo "std.sh: $t needs zig or MinGW" >&2; exit 1; }
+            mkdir -p target/be-std
+            printf '#!/bin/sh\nexec zig dlltool "$@"\n' > target/be-std/dlltool
+            chmod +x target/be-std/dlltool
+            # also for the libraries that this one uses
+            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C dlltool=$here/target/be-std/dlltool"
+        fi ;;
       *-musl) set -- "$@" "$t/libunwind.a=$(rustc --print sysroot)/lib/rustlib/$t/lib/self-contained/libunwind.a" ;;
       *-msvc) flags="-C target-feature=+crt-static" library=$out/be_std.lib ;;
     esac

@@ -19,11 +19,8 @@ path = "src/lib.rs"
 name = "be"
 path = "src/main.rs"
 
-[build-dependencies]
-cc = "1"
-
 [dependencies]
-# the native side of be:*, for `be jit`; the programs get it from prebuilt/std.pack (scripts/std.sh)
+# the runtime and the native side of be:*, for `be jit`; the programs get it from prebuilt/std.pack (scripts/std.sh)
 be-std = { path = "crates/be-std" }
 # checksums of the packages (src/driver/packages.rs)
 sha2 = "0.11"

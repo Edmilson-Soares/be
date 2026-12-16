@@ -6,7 +6,7 @@ pub mod project;
 pub mod semver;
 pub mod tests;
 pub mod native;
-mod prebuilt;
+pub mod prebuilt;
 mod target;
 pub mod toolchain;
 
@@ -192,17 +192,10 @@ fn build_executable_for(ir: &ir::Module, opt: u8, target: Option<&'static target
     let obj = out.with_extension("o");
     with_llvm_for(ir, opt, compiler.triple, |m, machine| llvm::write_object(m, machine, &obj))?;
     // the runtime is only linked when the program uses it
-    let uses = |prefix: &str| ir.funcs.iter().any(|f| f.external && f.name.contains(prefix));
-    let mut files: Vec<(PathBuf, std::borrow::Cow<[u8]>)> = Vec::new();
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     if ir.funcs.iter().any(|f| f.external && (f.name.starts_with("be_") || f.name.starts_with("__be_"))) {
-        files.push((out.with_extension("be_rt.c"), crate::frontend::runtime::SOURCE.as_bytes().into()));
-        for module in crate::frontend::stdlib::MODULES.iter().filter(|m| uses(m.prefix)) {
-            if let Some(c) = module.c {
-                files.push((out.with_extension(format!("{}.c", module.prefix)), c.as_bytes().into()));
-            }
-        }
         for (name, content) in prebuilt::files(compiler.prebuilt())? {
-            files.push((out.with_extension(name), content.into()));
+            files.push((out.with_extension(name), content));
         }
     }
     let written = files.iter().try_for_each(|(file, content)| std::fs::write(file, content).map_err(|e| format!("{}: {e}", file.display())));

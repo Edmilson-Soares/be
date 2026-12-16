@@ -10,8 +10,28 @@ on:
 permissions:
   contents: read
 
+env:
+  BE_STD: --ready # what the job `std` made
+
 jobs:
+  # the runtime and the standard modules, for every target: they go inside each compiler
+  std:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-mingw-w64-x86-64
+          rustup toolchain install stable --profile minimal && rustup default stable
+          scripts/std.sh --all
+      - uses: actions/upload-artifact@v7
+        with:
+          name: std-pack
+          path: prebuilt/std.pack
+          if-no-files-found: error
+
   build:
+    needs: std
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +45,10 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: std-pack
+          path: prebuilt
 
       - name: LLVM 19 (Linux)
         if: runner.os == 'Linux'
@@ -84,6 +108,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    needs: std
     uses: ./.github/workflows/windows.yml
 
   # `be build --target`: programs compiled on Linux that run on the other systems
