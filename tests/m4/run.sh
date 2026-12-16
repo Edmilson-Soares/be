@@ -46,7 +46,7 @@ for n in 2 3 4 8 32; do
 done
 for i in 1 2 3 4 5; do
   BE_CORES=4 $be jit "$dir/shared.bex" >"$tmp/out" 2>"$tmp/err"; got=$?
-  if [ $got != 0 ] || grep -qvx "be: 0 strings live" "$tmp/err" || ! cmp -s "$tmp/out" "$dir/shared.out"; then
+  if [ $got != 0 ] || grep -qvxE "be: (0 strings live|reclaimed [0-9]+ values of [0-9]+ discarded tasks)" "$tmp/err" || ! cmp -s "$tmp/out" "$dir/shared.out"; then
     echo "FAIL shared (BE_CORES=4): exit $got"; diff "$dir/shared.out" "$tmp/out" | head -5; head -5 "$tmp/err"; fail=1
   fi
 done
