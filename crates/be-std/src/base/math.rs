@@ -29,7 +29,17 @@ from_c! {
 macro_rules! exact {
     ($($name:ident $method:ident;)+) => { $(#[no_mangle] pub extern "C" fn $name(x: f64) -> f64 { x.$method() })+ };
 }
-exact! { be_math_sqrt sqrt; be_math_floor floor; be_math_ceil ceil; be_math_trunc trunc; be_math_round round; }
+exact! { be_math_sqrt sqrt; be_math_floor floor; be_math_ceil ceil; be_math_trunc trunc; }
+
+/// To the nearest integer, and half away from zero. Not `f64::round`: in programs made for Windows it is
+/// the one of MinGW, which adds 0.5 first and takes 0.49999999999999994 to 1.
+#[no_mangle]
+pub extern "C" fn be_math_round(x: f64) -> f64 {
+    let whole = x.trunc();
+    // the subtraction is exact
+    if (x - whole).abs() >= 0.5 { whole + 1f64.copysign(x) } else { whole }
+}
+
 
 #[no_mangle]
 pub extern "C" fn be_math_band(a: i64, b: i64) -> i64 {
@@ -137,4 +147,21 @@ pub extern "C" fn be_math_random_int(lo: i64, hi: i64) -> i64 {
         r %= count;
     }
     (lo as u64).wrapping_add(r) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn round_is_exact() {
+        let below_half = 0.5f64.next_down();
+        for (x, expected) in [
+            (below_half, 0.0), (-below_half, -0.0), (0.5, 1.0), (-0.5, -1.0), (2.5, 3.0), (-2.5, -3.0), (2.4, 2.0),
+            (4503599627370495.5, 4503599627370496.0), (9007199254740991.0, 9007199254740991.0), (1e300, 1e300), (-0.0, -0.0),
+            (f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ] {
+            let got = super::be_math_round(x);
+            assert_eq!((got, got.is_sign_negative()), (expected, f64::is_sign_negative(expected)), "{x:?}");
+        }
+        assert!(super::be_math_round(f64::NAN).is_nan());
+    }
 }
