@@ -490,6 +490,15 @@ fn current() -> Result<Project, String> {
     project::find(&here)?.ok_or(format!("this is not a project (no {}): run 'be init' first", project::MANIFEST))
 }
 
+/// The packages of `be.lock`: the name, the folder, and whether it was downloaded.
+pub(super) fn installed(p: &Project) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    let package = |(name, l): (String, Locked)| {
+        let downloaded = !matches!(Source::parse(&l.source)?, Source::Folder { .. });
+        Ok((name.clone(), l.folder(&name, &p.root)?, downloaded))
+    };
+    read_lock(&p.root)?.into_iter().map(package).collect()
+}
+
 fn describe(name: &str, l: &Locked) -> String {
     let id = if l.commit.is_empty() { &l.sha256 } else { &l.commit };
     let id = id.get(..12).map(|i| format!(" ({i})")).unwrap_or_default();

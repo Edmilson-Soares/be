@@ -319,7 +319,9 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             Ok(0)
         }
         ("jit", _) => {
-            let run = || with_llvm(&module, opts.opt, |m, _| llvm::jit_main(m, opts.opt));
+            // `be test` already built them
+            let libraries = native::load(&module, &opts.input, opts.test.is_some())?;
+            let run = || with_llvm(&module, opts.opt, |m, _| llvm::jit_main_with(m, opts.opt, libraries.as_ref()));
             let code = crate::frontend::runtime::with_program_args(&opts.args, run)?;
             if opts.test.is_none() {
                 eprintln!("[be] jit: main returned {code}");
@@ -328,7 +330,7 @@ fn execute(opts: &Opts) -> Result<u8, String> {
         }
         ("build", "exe") => {
             let out = executable_name_for(opts.output.clone().unwrap_or_else(|| opts.input.with_extension("")), opts.target);
-            build_executable_for(&module, opts.opt, opts.target, &out)?;
+            build_executable_for(&module, opts.opt, opts.target, Some(&opts.input), &out)?;
             eprintln!("wrote {}", out.display());
             Ok(0)
         }
@@ -336,7 +338,7 @@ fn execute(opts: &Opts) -> Result<u8, String> {
             let dir = std::env::temp_dir().join(format!("be-run-{}", std::process::id()));
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let exe = dir.join(if cfg!(windows) { "a.exe" } else { "a.out" });
-            let built = build_executable(&module, opts.opt, &exe);
+            let built = build_executable_for(&module, opts.opt, None, Some(&opts.input), &exe);
             let status = built.and_then(|_| Command::new(&exe).args(&opts.args).status().map_err(|e| e.to_string()));
             let _ = std::fs::remove_dir_all(&dir);
             let status = status?;

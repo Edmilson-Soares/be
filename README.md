@@ -24,7 +24,7 @@ The language is in development. What exists today is described by milestone:
 | `docs/M4.md` | tasks, channels, `select` |
 | `docs/M5.md` | `main` and modules |
 | `docs/STDLIB.md` | the standard modules: `be:math`, `be:io`, `be:json`, `be:net`, `be:time`, `be:test` |
-| `docs/PACKAGES.md` | projects, `be add` and libraries from git |
+| `docs/PACKAGES.md` | projects, `be add`, libraries from git, and code in C, Rust, Zig or Go (`[link]`) |
 
 Where it is going: `docs/SPECIFICATION.md` and `docs/PLAN.md`. How the compiler works: `docs/ARCHITECTURE.md` and `docs/PIPELINE.md`.
 

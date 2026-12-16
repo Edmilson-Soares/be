@@ -218,3 +218,114 @@ fn package_mistakes() {
     w.main("import { a } from \"/etc/a\"\nfn main() { }\n");
     w.fails("app", &["check"], "a module path starts with './' or '../'");
 }
+
+const ADD: &str = "extern fn native_add(a: int, b: int): int\nexport fn add(a: int, b: int): int { unsafe { return native_add(a, b) } }\n";
+const ADD_C: &str = "#include \"add.h\"\nlong long native_add(long long a, long long b) { return a + b + EXTRA; }\n";
+
+impl World {
+    fn prints(&self, at: &str, text: &str) {
+        for mode in ["run", "jit"] {
+            assert_eq!(self.ok(at, &[mode]).replace('\r', ""), text, "{mode}");
+        }
+    }
+}
+
+#[test]
+fn links_c() {
+    let w = World::new("native_c");
+    let manifest = |link: &str| w.write("app/be.toml", &format!("name = \"app\"\n[link]\n{link}\n"));
+    w.write("app/src/add.bex", ADD);
+    w.write("app/src/main.bex", "import { add } from \"./add\"\nfn main() { print(add(2, 3)) }\n");
+    w.write("app/c/add.c", ADD_C);
+    w.write("app/c/add.h", "#define EXTRA 0\n");
+
+    manifest("add = \"./c\"");
+    w.prints("app", "5\n");
+    w.ok("app", &["build"]);
+    manifest("add = \"./c/add.c\"");
+    w.prints("app", "5\n");
+    // a header that changes compiles the file again
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    w.write("app/c/add.h", "#define EXTRA 1\n");
+    w.prints("app", "6\n");
+    w.write("app/tests/a.test.bex", "import { equal } from \"be:test\"\nimport { add } from \"../src/add\"\nfn test_one() { equal(add(1, 1), 3) }\nfn test_two() { equal(add(2, 2), 5) }\n");
+    assert!(w.ok("app", &["test"]).contains("2 passed, 0 failed"));
+
+    manifest("add = \"./other\"");
+    w.fails("app", &["run"], "[link] add:");
+    manifest("add = \"libadd\"");
+    w.fails("app", &["run"], "unknown source 'libadd'");
+    manifest("add = \"./src\"");
+    w.fails("app", &["run"], "no Cargo.toml, go.mod or .c files");
+    manifest("add = \"package\"");
+    w.fails("app", &["run"], "there is no package with this name");
+    w.write("app/empty/x.c", "int unused;\n");
+    manifest("add = \"./empty\"");
+    for mode in ["run", "jit"] {
+        w.fails("app", &[mode], "no library has a function");
+    }
+    // checking needs no library
+    w.ok("app", &["check"]);
+}
+
+#[test]
+fn links_the_c_of_a_package_if_the_project_allows_it() {
+    let w = World::new("native_package");
+    let main = "import { add } from \"sum\"\nfn main() { print(add(2, 3)) }\n";
+    for (file, text) in [("be.toml", "name = \"sum\"\nentry = \"src/lib.bex\"\n[link]\nadd = \"./c\"\n"), ("src/lib.bex", ADD), ("c/add.c", ADD_C), ("c/add.h", "#define EXTRA 0\n")] {
+        w.write(&format!("sum/{file}"), text);
+    }
+    w.git("sum", &["init", "-q"]);
+    w.git("sum", &["add", "."]);
+    w.git("sum", &["commit", "-qm", "one"]);
+    w.write("app/src/main.bex", main);
+    let folder = w.dir.path("sum").display().to_string().replace('\\', "/");
+    let url = if folder.starts_with('/') { format!("git+file://{folder}") } else { format!("git+file:///{folder}") };
+    w.ok("app", &["add", &format!("sum@{url}")]);
+    let manifest = w.read("app/be.toml");
+
+    for mode in ["run", "jit", "build"] {
+        w.fails("app", &[mode], "the package 'sum' has native code");
+    }
+    w.write("app/be.toml", &format!("{manifest}\n[link]\nsum = \"package\"\n"));
+    w.prints("app", "5\n");
+    // the store did not change
+    w.ok("app", &["install", "--frozen"]);
+
+    // a local folder is code of the same person
+    w.write("app/be.toml", "name = \"app\"\n[dependencies]\nsum = \"../sum\"\n");
+    w.ok("app", &["install"]);
+    w.prints("app", "5\n");
+}
+
+/// Only where the languages are installed.
+#[test]
+fn links_zig_and_go() {
+    let w = World::new("native_others");
+    let has = |program: &str, argument: &str| Command::new(program).arg(argument).output().is_ok_and(|o| o.status.success());
+    // their caches: the home folder may not be there, or be read-only
+    let be = |args: &[&str]| {
+        let mut command = Command::new(&w.be);
+        for name in ["GOCACHE", "GOPATH", "ZIG_GLOBAL_CACHE_DIR", "BE_HOME"] {
+            command.env(name, w.dir.path("cache").join(name));
+        }
+        let o = command.args(args).current_dir(w.dir.path("app")).output().unwrap();
+        assert_eq!(code(&o), 0, "{args:?}: {}", stderr(&o));
+        stdout(&o).replace('\r', "")
+    };
+    w.write("app/src/main.bex", "extern fn native_add(a: int, b: int): int\nfn main() { unsafe { print(native_add(2, 3)) } }\n");
+    w.write("app/add.zig", "export fn native_add(a: i64, b: i64) i64 {\n    return a + b;\n}\n");
+    w.write("app/go/go.mod", "module add\n\ngo 1.21\n");
+    w.write("app/go/add.go", "package main\n\nimport \"C\"\n\n//export native_add\nfunc native_add(a int64, b int64) int64 { return a + b }\n\nfunc main() {}\n");
+    for (program, argument, source) in [("zig", "version", "./add.zig"), ("go", "version", "./go")] {
+        if !has(program, argument) {
+            eprintln!("skipped: no {program} here");
+            continue;
+        }
+        w.write("app/be.toml", &format!("name = \"app\"\n[link]\nadd = \"{source}\"\n"));
+        for mode in [&["run"][..], &["jit"]] {
+            assert_eq!(be(mode), "5\n", "{program} {mode:?}");
+        }
+        be(&["build"]);
+    }
+}

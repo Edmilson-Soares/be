@@ -464,6 +464,11 @@ fn c_function(name: &str) -> Option<usize> {
 
 /// Runs `main` directly through the LLVM Execution Engine.
 pub fn jit_main(module: &Module<'_>, opt: u8) -> Result<i32, String> {
+    jit_main_with(module, opt, None)
+}
+
+/// With the functions of the libraries of `[link]`.
+pub fn jit_main_with(module: &Module<'_>, opt: u8, native: Option<&crate::driver::native::Loaded>) -> Result<i32, String> {
     Target::initialize_native(&InitializationConfig::default())?;
     #[cfg(windows)]
     windows_symbols();
@@ -473,8 +478,13 @@ pub fn jit_main(module: &Module<'_>, opt: u8) -> Result<i32, String> {
             ee.add_global_mapping(&f, addr);
         }
     }
+    for (name, address) in native.iter().flat_map(|n| &n.functions) {
+        if let Some(f) = module.get_function(name) {
+            ee.add_global_mapping(&f, *address);
+        }
+    }
     #[cfg(windows)]
-    for f in module.get_functions().filter(|f| f.count_basic_blocks() == 0) {
+    for f in module.get_functions().filter(|_| native.is_none()).filter(|f| f.count_basic_blocks() == 0) {
         let name = f.get_name().to_string_lossy();
         if !name.starts_with("be_") && !name.starts_with("llvm.") {
             if let Some(address) = c_function(&name) {
@@ -488,6 +498,10 @@ pub fn jit_main(module: &Module<'_>, opt: u8) -> Result<i32, String> {
             .map_err(|e| format!("JIT: {e}"))?;
         main.call()
     };
+    if let Some(n) = native {
+        let flush: unsafe extern "C" fn() = unsafe { std::mem::transmute(n.flush) };
+        unsafe { flush() };
+    }
     // that library has its own buffers for what the program wrote with its functions
     #[cfg(windows)]
     if let Some(address) = c_function("fflush") {

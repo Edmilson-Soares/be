@@ -71,7 +71,7 @@ Requested: `ssh`, `tls`, `password`, `oidc`, `jwt` and others. The API follows t
 | `be:ssh` | commands, files (SFTP) and tunnels, with keys and `known_hosts` | `be:net` with bytes, a library |
 
 - Protocols and public-key algorithms are not written here: they come from audited libraries.
-- These libraries need a way to link native code: `[link]` in `be.toml`, for C libraries and for Rust ones with functions `extern "C"`. It comes after `be build --target`, because each target needs its own library.
+- These libraries link native code in the way that `[link]` already does for projects (`docs/PACKAGES.md`).
 - A value of bytes is needed before `be:tls` and `be:ssh`: today the data of `be:net` is text.
 
 ### `be:sqlx`
