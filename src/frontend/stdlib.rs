@@ -21,6 +21,7 @@ pub const MODULES: &[Module] = &[
     Module { name: "be:process/stderr", source: include_str!("../../std/process/stderr.bex"), prefix: "be_io_" },
     Module { name: "be:system", source: include_str!("../../std/system.bex"), prefix: "be_io_" },
     Module { name: "be:json", source: include_str!("../../std/json.bex"), prefix: "be_json_" },
+    Module { name: "be:http", source: include_str!("../../std/http.bex"), prefix: "be_http_" },
     Module { name: "be:net", source: include_str!("../../std/net.bex"), prefix: "be_net_" },
     Module { name: "be:net/tcp", source: include_str!("../../std/net/tcp.bex"), prefix: "be_net_" },
     Module { name: "be:net/udp", source: include_str!("../../std/net/udp.bex"), prefix: "be_net_" },

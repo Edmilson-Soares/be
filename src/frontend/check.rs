@@ -637,6 +637,10 @@ pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
     for f in &prog.functions {
         names_in(&f.body, f.params.iter().map(|p| p.name.clone()).collect(), &mut shared);
     }
+    // `new` uses the default values in any place
+    for d in prog.structs.iter().flat_map(|s| &s.fields).filter_map(|f| f.default.as_ref()) {
+        names_in_expr(d, &HashSet::new(), &mut shared);
+    }
     shared.extend(prog.inner_names.iter().cloned());
     let mut hints = HashMap::new();
     let mut promoted = Vec::new();
@@ -688,23 +692,23 @@ pub fn check(source: &Program, notes: &super::Seen) -> R<TProgram> {
 /// determines the type of each field.
 fn methods(source: &Program, names: &[&'static str]) -> R<(Program, Vec<StructInfo>)> {
     // a method changes `self` if it writes to it or calls on it a method that does
-    let mut mutating: HashSet<&str> = HashSet::new();
-    // functions with `&mut` parameters: passing `self` to them changes it
+    let mut mutating: HashSet<(&str, &str)> = HashSet::new();
+    let mut takes_mut: HashMap<&str, HashSet<usize>> = HashMap::new();
     for f in source.functions.iter().chain(source.structs.iter().flat_map(|s| &s.methods)) {
-        if f.params.iter().any(|p| p.ty.as_ref().is_some_and(|t| t.0.starts_with("&mut "))) {
-            mutating.insert(&f.name);
-        }
+        let places = f.params.iter().enumerate().filter(|(_, p)| p.ty.as_ref().is_some_and(|t| t.0.starts_with("&mut "))).map(|(i, _)| i);
+        takes_mut.entry(&f.name).or_default().extend(places);
     }
     loop {
-        let before = mutating.len();
-        for m in source.structs.iter().flat_map(|s| &s.methods) {
-            if writes_self(&m.body, &mutating) {
-                mutating.insert(&m.name);
-            }
+        let mut more = Vec::new();
+        for st in &source.structs {
+            let writes = Writes { structs: &source.structs, this: &st.name, mutating: &mutating, takes_mut: &takes_mut };
+            let found = st.methods.iter().filter(|m| !mutating.contains(&(&st.name, &m.name)) && writes.any(&m.body));
+            more.extend(found.map(|m| (st.name.as_str(), m.name.as_str())));
         }
-        if mutating.len() == before {
+        if more.is_empty() {
             break;
         }
+        mutating.extend(more);
     }
     let mut prog = source.clone();
     let mut infos = Vec::new();
@@ -757,7 +761,7 @@ fn methods(source: &Program, names: &[&'static str]) -> R<(Program, Vec<StructIn
         let ctor = st.ctor.as_ref().map(|f| add(f, true));
         let mut table = HashMap::new();
         for m in &st.methods {
-            let mutable = mutating.contains(m.name.as_str());
+            let mutable = mutating.contains(&(st.name.as_str(), m.name.as_str()));
             if fields.iter().any(|x| x.0 == m.name) || table.insert(m.name.clone(), (add(m, mutable), mutable)).is_some() {
                 return fail(format!("'{}' is already declared in '{}'", m.name, st.name), m.span);
             }
@@ -775,109 +779,165 @@ fn rooted_at_self(e: &Expr) -> bool {
     }
 }
 
-fn writes_self(stmts: &[Stmt], mutating: &HashSet<&str>) -> bool {
-    fn expr(e: &Expr, m: &HashSet<&str>) -> bool {
+/// Does a method write to `self`? Before the types are known: those of the fields are enough, and where
+/// they are not, any method with the same name counts.
+struct Writes<'a> {
+    structs: &'a [Struct],
+    this: &'a str,
+    /// Struct and method, of the ones found so far.
+    mutating: &'a HashSet<(&'a str, &'a str)>,
+    /// The parameters that are `&mut`, by the name of the function: passing `self` to them changes it.
+    takes_mut: &'a HashMap<&'a str, HashSet<usize>>,
+}
+
+impl Writes<'_> {
+    /// The type of `self.a.b[i]`, as it is written.
+    fn type_of(&self, e: &Expr) -> Option<&str> {
         match &e.kind {
-            ExprKind::MethodCall(o, name, args) => {
-                ((m.contains(name.as_str()) || name == "push" || name == "pop" || name == "remove") && rooted_at_self(o)) || expr(o, m) || args.iter().any(|a| expr(a, m))
+            ExprKind::Var(n) if n == "self" => Some(self.this),
+            ExprKind::Field(o, name) => {
+                let st = self.type_of(o)?;
+                let field = self.structs.iter().find(|s| s.name == st)?.fields.iter().find(|f| f.name == *name)?;
+                let ty: &str = match (&field.ty, field.default.as_ref().map(|d| &d.kind)) {
+                    (Some((t, _)), _) => t,
+                    (None, Some(ExprKind::New(n, _))) => n,
+                    (None, Some(ExprKind::Str(_) | ExprKind::Template(_))) => "String",
+                    _ => return None,
+                };
+                Some(ty.trim_end_matches('?'))
             }
+            ExprKind::Index(o, _) => {
+                let t = self.type_of(o)?;
+                let element = if let Some(inner) = t.strip_prefix("list<") {
+                    inner.strip_suffix('>')?
+                } else if let Some(inner) = t.strip_prefix("map<") {
+                    // a key has no commas
+                    inner.strip_suffix('>')?.split_once(',')?.1.trim_start()
+                } else {
+                    t.strip_prefix('[')?.rsplit_once(';')?.0
+                };
+                Some(element.trim_end_matches('?'))
+            }
+            _ => None,
+        }
+    }
+
+    fn method(&self, object: &Expr, name: &str) -> bool {
+        match self.type_of(object) {
+            Some(t) if self.structs.iter().any(|s| s.name == t) => self.mutating.contains(&(t, name)),
+            Some(_) => matches!(name, "push" | "pop" | "remove"),
+            None => matches!(name, "push" | "pop" | "remove") || self.mutating.iter().any(|m| m.1 == name),
+        }
+    }
+
+    fn args(&self, name: &str, args: &[Expr]) -> bool {
+        let taken = self.takes_mut.get(name);
+        args.iter().enumerate().any(|(i, a)| (taken.is_some_and(|t| t.contains(&i)) && rooted_at_self(a)) || self.expr(a))
+    }
+
+    fn expr(&self, e: &Expr) -> bool {
+        let all = |v: &[Expr]| v.iter().any(|a| self.expr(a));
+        match &e.kind {
+            ExprKind::MethodCall(o, name, args) => (rooted_at_self(o) && self.method(o, name)) || self.expr(o) || self.args(name, args),
             ExprKind::Ref(true, a) => rooted_at_self(a),
-            ExprKind::Try(a) | ExprKind::Ref(false, a) | ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Deref(a) | ExprKind::Field(a, _) => {
-                expr(a, m)
-            }
-            ExprKind::Binary(_, a, b) => expr(a, m) || expr(b, m),
-            ExprKind::Ternary(a, b, c) => expr(a, m) || expr(b, m) || expr(c, m),
-            ExprKind::Call(name, v) => {
-                v.iter().any(|a| (m.contains(name.as_str()) && rooted_at_self(a)) || expr(a, m))
-            }
-            ExprKind::Template(v) | ExprKind::New(_, v) | ExprKind::List(v) => v.iter().any(|a| expr(a, m)),
-            ExprKind::CallValue(f, v) => expr(f, m) || v.iter().any(|a| expr(a, m)),
-            ExprKind::Index(a, b) => expr(a, m) || expr(b, m),
-            ExprKind::Map(v) => v.iter().any(|(k, a)| expr(k, m) || expr(a, m)),
+            ExprKind::Try(a) | ExprKind::Ref(false, a) | ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Deref(a) | ExprKind::Field(a, _) => self.expr(a),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => self.expr(a) || self.expr(b),
+            ExprKind::Ternary(a, b, c) => self.expr(a) || self.expr(b) || self.expr(c),
+            ExprKind::Call(name, v) => self.args(name, v),
+            ExprKind::Template(v) | ExprKind::New(_, v) | ExprKind::List(v) => all(v),
+            ExprKind::CallValue(f, v) => self.expr(f) || all(v),
+            ExprKind::Map(v) => v.iter().any(|(k, a)| self.expr(k) || self.expr(a)),
             _ => false,
         }
     }
-    let any = |s: &[Stmt]| writes_self(s, mutating);
-    let e = |x: &Expr| expr(x, mutating);
-    stmts.iter().any(|s| match &s.kind {
-        StmtKind::AssignField { object, value, .. } => rooted_at_self(object) || e(value),
-        StmtKind::AssignIndex { object, index, value, .. } => rooted_at_self(object) || e(index) || e(value),
-        StmtKind::ForIn { list, body, .. } => e(list) || any(body),
-        StmtKind::Let { init, .. } => e(init),
-        StmtKind::Assign { value, .. } => e(value),
-        StmtKind::AssignThrough { target, value, .. } => e(target) || e(value),
-        StmtKind::Expr(x) => e(x),
-        StmtKind::If { cond, then, els } => e(cond) || any(then) || any(els),
-        StmtKind::While { cond, body } => e(cond) || any(body),
-        StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::Unsafe(body) => any(body),
-        StmtKind::For { start, end, body, .. } => e(start) || e(end) || any(body),
-        StmtKind::Return(v) => v.as_ref().is_some_and(e),
-        StmtKind::ReturnPair(a, b) => e(a) || e(b),
-        StmtKind::LetPair { init, .. } => e(init),
-        StmtKind::Spawn(x) => e(x),
-        StmtKind::Send { channel, value } => e(channel) || e(value),
-        StmtKind::Select { cases, default } => {
-            cases.iter().any(|c| any(&c.body)) || default.as_ref().is_some_and(|b| any(b))
+
+    fn any(&self, stmts: &[Stmt]) -> bool {
+        let any = |s: &[Stmt]| self.any(s);
+        let e = |x: &Expr| self.expr(x);
+        stmts.iter().any(|s| match &s.kind {
+            StmtKind::AssignField { object, value, .. } => rooted_at_self(object) || e(value),
+            StmtKind::AssignIndex { object, index, value, .. } => rooted_at_self(object) || e(index) || e(value),
+            StmtKind::ForIn { list, body, .. } => e(list) || any(body),
+            StmtKind::Let { init, .. } => e(init),
+            StmtKind::Assign { value, .. } => e(value),
+            StmtKind::AssignThrough { target, value, .. } => e(target) || e(value),
+            StmtKind::Expr(x) => e(x),
+            StmtKind::If { cond, then, els } => e(cond) || any(then) || any(els),
+            StmtKind::While { cond, body } => e(cond) || any(body),
+            StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::Unsafe(body) => any(body),
+            StmtKind::For { start, end, body, .. } => e(start) || e(end) || any(body),
+            StmtKind::Return(v) => v.as_ref().is_some_and(e),
+            StmtKind::ReturnPair(a, b) => e(a) || e(b),
+            StmtKind::LetPair { init, .. } => e(init),
+            StmtKind::Spawn(x) => e(x),
+            StmtKind::Send { channel, value } => e(channel) || e(value),
+            StmtKind::Select { cases, default } => {
+                cases.iter().any(|c| any(&c.body)) || default.as_ref().is_some_and(|b| any(b))
+            }
+            StmtKind::Break | StmtKind::Continue => false,
+        })
+
+    }
+}
+
+fn names_in_expr(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
+    use names_in_expr as expr;
+    match &e.kind {
+        ExprKind::Var(n) => {
+            if !bound.contains(n) {
+                out.insert(n.clone());
+            }
         }
-        StmtKind::Break | StmtKind::Continue => false,
-    })
+        ExprKind::Call(n, v) => {
+            // the variable may be a function
+            if !bound.contains(n) {
+                out.insert(n.clone());
+            }
+            v.iter().for_each(|e| expr(e, bound, out))
+        }
+        ExprKind::Lambda(f) => {
+            names_in(&f.body, bound.iter().cloned().chain(f.params.iter().map(|p| p.name.clone())).collect(), out)
+        }
+        ExprKind::Template(v) | ExprKind::New(_, v) | ExprKind::List(v) => {
+            v.iter().for_each(|e| expr(e, bound, out))
+        }
+        ExprKind::Map(v) => v.iter().for_each(|(k, a)| {
+            expr(k, bound, out);
+            expr(a, bound, out);
+        }),
+        ExprKind::Index(a, b) => {
+            expr(a, bound, out);
+            expr(b, bound, out);
+        }
+        ExprKind::Field(a, _) => expr(a, bound, out),
+        ExprKind::MethodCall(o, _, v) | ExprKind::CallValue(o, v) => {
+            expr(o, bound, out);
+            v.iter().for_each(|e| expr(e, bound, out));
+        }
+        ExprKind::Recv(a)
+        | ExprKind::Try(a)
+        | ExprKind::Neg(a)
+        | ExprKind::Not(a)
+        | ExprKind::Ref(_, a)
+        | ExprKind::Deref(a) => expr(a, bound, out),
+        ExprKind::MakeChan(_, capacity) => capacity.iter().for_each(|a| expr(a, bound, out)),
+        ExprKind::Binary(_, a, b) => {
+            expr(a, bound, out);
+            expr(b, bound, out);
+        }
+        ExprKind::Ternary(a, b, c) => {
+            expr(a, bound, out);
+            expr(b, bound, out);
+            expr(c, bound, out);
+        }
+        _ => {}
+    }
 }
 
 /// Names that a function uses without declaring them (`bound` are those declared so far):
 /// only these refer to top-level variables, which become globals.
 pub fn names_in(stmts: &[Stmt], mut bound: HashSet<String>, out: &mut HashSet<String>) {
-    fn expr(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
-        match &e.kind {
-            ExprKind::Var(n) => {
-                if !bound.contains(n) {
-                    out.insert(n.clone());
-                }
-            }
-            ExprKind::Call(n, v) => {
-                // the variable may be a function
-                if !bound.contains(n) {
-                    out.insert(n.clone());
-                }
-                v.iter().for_each(|e| expr(e, bound, out))
-            }
-            ExprKind::Lambda(f) => {
-                names_in(&f.body, bound.iter().cloned().chain(f.params.iter().map(|p| p.name.clone())).collect(), out)
-            }
-            ExprKind::Template(v) | ExprKind::New(_, v) | ExprKind::List(v) => {
-                v.iter().for_each(|e| expr(e, bound, out))
-            }
-            ExprKind::Map(v) => v.iter().for_each(|(k, a)| {
-                expr(k, bound, out);
-                expr(a, bound, out);
-            }),
-            ExprKind::Index(a, b) => {
-                expr(a, bound, out);
-                expr(b, bound, out);
-            }
-            ExprKind::Field(a, _) => expr(a, bound, out),
-            ExprKind::MethodCall(o, _, v) | ExprKind::CallValue(o, v) => {
-                expr(o, bound, out);
-                v.iter().for_each(|e| expr(e, bound, out));
-            }
-            ExprKind::Recv(a)
-            | ExprKind::Try(a)
-            | ExprKind::Neg(a)
-            | ExprKind::Not(a)
-            | ExprKind::Ref(_, a)
-            | ExprKind::Deref(a) => expr(a, bound, out),
-            ExprKind::MakeChan(_, capacity) => capacity.iter().for_each(|a| expr(a, bound, out)),
-            ExprKind::Binary(_, a, b) => {
-                expr(a, bound, out);
-                expr(b, bound, out);
-            }
-            ExprKind::Ternary(a, b, c) => {
-                expr(a, bound, out);
-                expr(b, bound, out);
-                expr(c, bound, out);
-            }
-            _ => {}
-        }
-    }
+    use names_in_expr as expr;
     for s in stmts {
         match &s.kind {
             StmtKind::Let { name, init, .. } => {
@@ -2947,9 +3007,14 @@ impl<'a> Checker<'a> {
                     if self.depth > 100 {
                         return fail("default values are nested too deeply", span);
                     }
-                    let v = self.value_as(fr, d, *ty)?;
+                    // it is of the place of the struct: the variables around `new` are not seen there
+                    let scopes = std::mem::replace(&mut fr.scopes, vec![HashMap::new()]);
+                    let in_function = std::mem::replace(&mut fr.in_function, true);
+                    let v = self.value_as(fr, d, *ty);
+                    fr.scopes = scopes;
+                    fr.in_function = in_function;
                     self.depth -= 1;
-                    v
+                    v?
                 }
                 None => match ty {
                     Type::String => owned(TExpr { kind: TKind::Str(String::new()), ty: Type::Str, span }),

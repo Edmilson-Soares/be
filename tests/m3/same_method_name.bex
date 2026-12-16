@@ -1,0 +1,40 @@
+// Whether a method changes its struct is of each struct, not of the name.
+struct Door {
+    open: bool = true
+    close() { self.open = false }
+    reset(n: &mut Reader) { n.id = 0 }
+}
+struct Reader {
+    id: int = 3
+    close() { print("reader", self.id) }
+    add(n: int): int { return self.id + n }
+}
+struct Sum {
+    total: int = 0
+    add(n: int): int { self.total += n return self.total }
+}
+struct House {
+    doors: list<Door> = []
+    sums: map<String, Sum> = {}
+    reader: Reader = new Reader()
+    // only reads, although other structs have an `add` and a `close` that write
+    read(): int { self.reader.close() return self.reader.add(1) }
+    // write, through a list and a map
+    shut() { self.doors[0].close() }
+    count(n: int): int { return self.sums["a"].add(n) }
+    both() { self.shut() self.count(1) }
+}
+fn main() {
+    const r = new Reader()
+    r.close()
+    const fixed = new House()
+    print(fixed.read())
+    let h = new House()
+    h.doors.push(new Door())
+    h.sums["a"] = new Sum()
+    h.count(4)
+    h.both()
+    print(h.doors[0].open)
+    print(h.count(0))
+    print(h.read())
+}

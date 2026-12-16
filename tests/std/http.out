@@ -1,0 +1,51 @@
+200 true <h1>olá</h1> text/html; charset=utf-8 true
+201 {"id":1,"name":"Ana \"A\""} /users/1
+{"id":2,"name":"Ana \"A\""}
+Ana "A" 1
+/users/me 200 me
+/users/9 404 {"error":"no user 9"}
+/users/a/b 200 rest a/b
+/users/%C3%A1 404 {"error":"no user á"}
+/nothing 404 {"error":"not found"}
+/private 401 
+/echo?q=a%20b+c&n=1&n=2 200 a b c|2
+/a/../users//me/ 200 me
+/%2e%2e/x 400 {"error":"the path is not valid"}
+/x%2fy 400 {"error":"the path is not valid"}
+/broken 500 {"error":"internal error"}
+/inject 500 
+/old 200 me
+1 2 & abc
+{"error":"invalid JSON at line 1, column 2: expected a key, between quotes"}
+{"error":"JSON: there is no 'name'"}
+413 {"error":"the body has more than 1000 bytes"}
+me
+404 {"error":"no user me"}
+204
+405 GET, DELETE, HEAD
+204 POST, GET, HEAD
+200 0 2
+a=1; Path=/ + b=2 true
+1000000
+error: more than 10 redirects
+a%20b%26c%2F%C3%A1~
+secret
+Bearer x
+1
+80 true
+0
+HTTP/1.1 200 OK/content-type: text/plain; charset=utf-8/content-length: 2//meHTTP/1.1 200 OK/content-type: text/plain; charset=utf-8/content-length: 6/connection: close//nobody/
+HTTP/1.1 200 OK/content-type: text/plain; charset=utf-8/content-length: 2/connection: close//me/
+HTTP/1.1 200 OK/content-type: text/plain; charset=utf-8/content-length: 2/connection: keep-alive//me/
+HTTP/1.1 200 OK/content-type: text/plain; charset=utf-8/content-length: 2//
+HTTP/1.1 100 Continue//
+HTTP/1.1 400 Bad Request/content-type: application/json/content-length: 71/connection: close//{"error":"a message has Content-Length or Transfer-Encoding, not both"}/
+HTTP/1.1 400 Bad Request/content-type: application/json/content-length: 43/connection: close//{"error":"the first line is not a request"}/
+error: "https://a.b/": https is not available yet
+error: "nothing": an address begins with http://
+error: "http://a b/": an address has no spaces or accents: encode them, as %20
+true
+error: the method or a header is not valid
+error: timed out
+4
+true

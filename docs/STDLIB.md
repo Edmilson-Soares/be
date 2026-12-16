@@ -15,7 +15,7 @@ fn main() {
 
 | | |
 |---|---|
-| `be:std` | `io` `json` `math` `net` `signal` `time` |
+| `be:std` | `http` `io` `json` `math` `net` `signal` `time` |
 | `be:io` | `fs` `path` `process` `system`, also `be:fs`, `be:path`, `be:process` and `be:system` |
 | `be:net` | `tcp` `udp`, also `be:net/tcp` and `be:net/udp` |
 | `be:process` | `stdin` `stdout` `stderr` (and `io`, with the three) |
@@ -142,6 +142,78 @@ While a program runs, or the input has nothing, the other tasks go on (on Window
 ### Differences from Fogu
 
 `join` has two arguments, and `basename("..")` is `..` instead of nothing. The options of `run` and `spawn` are fields of `Command`, because there are no optional arguments. There are no streams of files yet.
+
+## `be:http`
+
+A server and a client of HTTP/1.1.
+
+```
+import * as http from "be:http"
+import * as signal from "be:signal"
+
+fn main() {
+    let app = http.server()
+    app.get("/", fn(req) { return http.html("<h1>Hello</h1>"), nil })
+    app.get("/users/:id", fn(req) { return http.text("user " + req.params["id"]), nil })
+    app.listen("127.0.0.1:8080")?
+    signal.wait()           // Ctrl+C
+    app.close()
+}
+```
+
+`examples/http_api.bex` is an API with JSON.
+
+### Server
+
+| | |
+|---|---|
+| `app.get(path, f)` `post` `put` `patch` `delete` `app.on(method, path, f)` | `f` receives a `&http.Request` and returns `(http.Response, error)` |
+| `app.use(f)` | called before every route, in order: `nil, nil` lets the request go on, and an answer or an error ends it |
+| `app.listen(address)` | starts to answer and goes on; with port 0, `app.addr()` says which one it took |
+| `app.close()` | no more connections; waits up to 10 s for the answers that are being made |
+| `app.setMaxBody(bytes)` `app.setTimeout(ms)` | 10 MB and 30 s: the time for a whole request to arrive, and for a connection without any |
+
+In a path, `:id` is one part and `*`, at the end, is the rest: `req.params["id"]`, `req.params["*"]`. The most exact route answers, in whatever order they are: `/users/me`, then `/users/:id`, then `/users/*`. Without a route the answer is 404, or 405 with `Allow` if the path has other methods; `HEAD` uses the route of `GET`.
+
+| Request | |
+|---|---|
+| `method` `path` `params` `query` `headers` `body` `peer` | `path` is decoded, with no `..` and no empty parts; the names of the headers are in lower case |
+| `req.header(name)` | `String?` |
+| `req.json()` | `(json.Json, error)`; that error is answered with 400 |
+| `req.form()` `req.cookies()` | `map<String, String>` |
+
+| Response | |
+|---|---|
+| `http.text(s)` `http.html(s)` `http.json(&value)` | with status 200 |
+| `http.empty(status)` `http.redirect(to)` `http.reply(status, contentType, body)` | |
+| `r.status` `r.headers` `r.cookies` `r.body` | to change before it is returned; each of `cookies` is a `Set-Cookie` |
+
+`return nil, http.problem(404, "no such user")` answers with that status and `{"error": "no such user"}`, also from a function that the handler calls with `?`. Any other error is a 500 without its message, which goes to `stderr`. An error that ends a program (an index out of the list, for example) ends the server.
+
+### Client
+
+| | |
+|---|---|
+| `http.get(url)` `head` `delete` | `(http.Response, error)` |
+| `http.post(url, &value)` `put` `patch` | with a JSON body |
+| `http.request(method, url)` and `http.send(call)` | with `call.headers` and `call.body`, for the others |
+| `http.client(base)` | the same functions as methods, for paths of `base`. It keeps its connections for the next requests |
+| `c.headers` `c.timeout` `c.maxBody` `c.redirects` `c.close()` | the headers go in every request; 30 s, 10 MB and 10 redirects |
+| `r.ok()` `r.status` `r.body` `r.json()` `r.header(name)` `r.cookies` | |
+| `http.encode(text)` | for one part of a path or of a query |
+
+An answer with 4xx or 5xx is not an error; not having an answer is. A redirect to another host does not take `Authorization` or `Cookie` with it.
+
+### Limits
+
+- There is no HTTPS, HTTP/2 or WebSocket. For HTTPS, put the server behind a proxy.
+- Bodies are text: one with a zero byte, as an image, is refused with 415.
+- The headers of a message have up to 64 KB and 100 names.
+- What two servers could read in two ways (a repeated `Content-Length`, or one next to `Transfer-Encoding`) is refused.
+
+### Differences from Fogu
+
+The routes are methods (`app.get`) and not a map, a handler returns a `Response` and not any value, and the options are fields or methods. The client has no cookie jar, forms or files.
 
 ## `be:json`
 

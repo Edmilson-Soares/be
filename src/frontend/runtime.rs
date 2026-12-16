@@ -56,6 +56,9 @@ symbols!(
     be_net_listen, be_net_next_line, be_net_problem, be_net_read, be_net_read_all, be_net_read_bytes,
     be_net_read_line, be_net_receive, be_net_resolve, be_net_send, be_net_sender, be_net_set_timeout,
     be_net_text, be_net_udp_connect, be_net_write,
+    // be:http
+    be_http_encode, be_http_form, be_http_header, be_http_is_quiet, be_http_item, be_http_item_count, be_http_join, be_http_persistent,
+    be_http_problem, be_http_read, be_http_send, be_http_start, be_http_status, be_http_target, be_http_url,
     // be:signal
     be_signal_name, be_signal_next, be_signal_watch,
     // the methods of text

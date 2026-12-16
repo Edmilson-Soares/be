@@ -9,6 +9,7 @@ use crate::system::reason;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read};
+use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -194,7 +195,7 @@ fn until_done<T>(id: i64, writing: bool, what: &str, mut f: impl FnMut(&mut Open
 }
 
 /// What never has to wait also gives the turn, now and then.
-fn count_operation() {
+pub(super) fn count_operation() {
     static COUNT: Global<u32> = Global::new(0);
     let count = unsafe { COUNT.get() };
     *count = count.wrapping_add(1);
@@ -368,7 +369,7 @@ const NO_SIGNAL: i32 = libc::MSG_NOSIGNAL;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const NO_SIGNAL: i32 = 0; // socket2 says it to each socket
 
-fn write(id: i64, mut data: &[u8]) -> Done<i64> {
+pub(super) fn write(id: i64, mut data: &[u8]) -> Done<i64> {
     while !data.is_empty() {
         let part = &data[..data.len().min(1 << 20)];
         let n = until_done(id, true, "write", |o| o.socket.send_with_flags(part, NO_SIGNAL))?;
@@ -401,6 +402,35 @@ fn receive_more(id: i64) -> Done {
         o.ended = n == 0;
         Ok(())
     })
+}
+
+/// For `be:http`: what was received and nobody took.
+pub(super) fn held<'a>(id: i64) -> Done<&'a mut Vec<u8>> {
+    open(id).map(|o| &mut o.buffer)
+}
+
+/// Can it be used for another message? Not if the other side has closed it, or wrote what nobody asked for.
+pub(super) fn is_quiet(id: i64) -> bool {
+    let Some(o) = find(id) else { return false };
+    !o.ended && o.buffer.is_empty() && matches!(o.socket.peek(&mut [MaybeUninit::uninit()]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// More to `held`, with a limit that is only of this time; false at the end.
+pub(super) fn receive_within(id: i64, limit: Option<Duration>) -> Done<bool> {
+    let o = open(id)?;
+    if o.ended {
+        return Ok(false);
+    }
+    let before = o.timeout;
+    if let Some(limit) = limit {
+        o.timeout = limit.as_millis().clamp(1, 1 << 40) as i64;
+    }
+    let done = receive_more(id);
+    if let Some(o) = find(id) {
+        o.timeout = before;
+    }
+    done?;
+    Ok(!open(id)?.ended)
 }
 
 /// The first `n` bytes of the buffer are the text, and `skip` more are left out.

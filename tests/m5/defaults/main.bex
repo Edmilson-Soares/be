@@ -1,0 +1,22 @@
+import * as limits from "./limits"
+
+const START = 7
+struct Counter { n: int = START }
+
+fn show(l: &limits.Limits) {
+    const f = l.f
+    print(l.most, l.low, l.name, l.first, f(1))
+}
+
+fn main() {
+    // it has nothing to do with the one above
+    const START = 100
+    const c = new Counter()
+    print(START, c.n)
+    const a = limits.make()
+    show(&a)
+    const b = new limits.Limits()
+    show(&b)
+    const g = fn() { return new Counter().n }
+    print(g())
+}
